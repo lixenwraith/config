@@ -23,8 +23,9 @@ One worker owns fingerprint/debounce state. Subscriber send/close operations sha
 mutex; stop does not wait for that worker while holding the Config mutex.
 
 Save converts each value to its default's type and atomic values to TOML strings.
-It sets them in a toml Document of the last loaded file's bytes, which a load keeps,
-or marshals them when none is loaded. toml's Format then checks the text, refusing
+It deletes from a toml Document of the last loaded file's bytes, which a load keeps,
+each key no registered path needs, then sets the values in it; with none loaded, it
+marshals them. toml's Format then checks the text, refusing
 a comment that can hide text, and the size limit applies, before a temporary file
 is written, synced and renamed. The codec owns syntax and layout, while Config owns
 source precedence, snapshot isolation and live reload publication.

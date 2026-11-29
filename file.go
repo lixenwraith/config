@@ -190,9 +190,10 @@ func (c *Config) applyFileLocked(root map[string]any, data []byte, path string, 
 	return nil
 }
 
-// Save writes the registered effective values as TOML, each as its default's type.
-// With a file loaded it edits that file's text, so its comments, layout and
-// unregistered keys stay; a file its own load would refuse is never written.
+// Save writes the registered effective values as TOML, each as its default's type,
+// and nothing else. With a file loaded it edits that file's text, keeping comments
+// and layout; a key no registration names goes with its comments. A file its own
+// load would refuse is never written.
 func (c *Config) Save(path string) error { return c.save(path, "") }
 func (c *Config) SaveSource(path string, source Source) error {
 	if !validSource(source) {
@@ -257,12 +258,24 @@ func marshalSaved(saved map[string]any) ([]byte, error) {
 	return toml.Marshal(nested)
 }
 
-// editSaved sets each registered path in the loaded text to its saved value, in
-// path order, and deletes one without; what no path names stays as written
+// editSaved edits the loaded text to hold the saved values alone: each key no
+// saved value needs goes, then each registered path is set, in path order, or
+// deleted when it has no value
 func editSaved(loaded []byte, saved map[string]any) ([]byte, error) {
 	doc, err := toml.ParseDocument(loaded)
 	if err != nil {
 		return nil, err
+	}
+	lives := make(map[string]bool) // the tables a saved value lies under
+	for path, value := range saved {
+		for i := strings.LastIndexByte(path, '.'); value != nil && i > 0; i = strings.LastIndexByte(path[:i], '.') {
+			lives[path[:i]] = true
+		}
+	}
+	for _, key := range strays(doc.Tree(), nil, saved, lives) {
+		if _, err := doc.Delete(key); err != nil {
+			return nil, fmt.Errorf("delete %s: %w", key, err)
+		}
 	}
 	for _, path := range slices.Sorted(maps.Keys(saved)) {
 		key := toml.Key(strings.Split(path, "."))
@@ -276,6 +289,28 @@ func editSaved(loaded []byte, saved map[string]any) ([]byte, error) {
 		}
 	}
 	return doc.Bytes(), nil
+}
+
+// strays lists the keys under prefix that no saved value needs: neither a
+// registered path nor a table one with a value lies under
+func strays(tree map[string]any, prefix []string, saved map[string]any, lives map[string]bool) []toml.Key {
+	var out []toml.Key
+	for _, k := range slices.Sorted(maps.Keys(tree)) {
+		path := append(slices.Clip(prefix), k)
+		name := strings.Join(path, ".")
+		sub, table := tree[k].(map[string]any)
+		_, registered := saved[name]
+		switch {
+		case strings.Contains(k, "."): // no registered segment holds a dot
+			out = append(out, toml.Key(path))
+		case registered:
+		case table && lives[name]:
+			out = append(out, strays(sub, path, saved, lives)...)
+		default:
+			out = append(out, toml.Key(path))
+		}
+	}
+	return out
 }
 
 func fileValue(v reflect.Value, depth int) (any, error) {

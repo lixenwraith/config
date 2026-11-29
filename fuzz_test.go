@@ -44,11 +44,13 @@ func FuzzLoadCLI(f *testing.F) {
 }
 
 // File contents never panic the loader, what LoadFile accepts decodes, and its
-// save loads back as the same values, unless a comment can hide text
+// save, unless a comment can hide text, holds only registered keys and loads back
+// as the same values
 func FuzzLoadFile(f *testing.F) {
 	for _, s := range []string{"name = \"x\"\nport = 1", "tags = \"a,b\"\n[sub]\nlevel = \"debug\"", "ids = [1, 2]\n[meta]\nk = \"v\"", "on = true # c\r\n",
 		"# head\n\nport = 1.0 # one\nx.y = 2\nsub = { level = \"a\" }\n\n[meta]\n\"q k\" = \"v\"\n",
-		"# first\n[[items]]\nname = \"a\" # a\nn = 1\n\n[[items]]\nname = \"b\"\nextra = true\n"} {
+		"# first\n[[items]]\nname = \"a\" # a\nn = 1\n\n[[items]]\nname = \"b\"\nextra = true\n",
+		"# keep\nname = \"x\"\n# stale\nold = 1\nsub = { level = \"a\", gone = 2 }\n\n[retired]\nk = 1\n\"a.b\" = 3\n"} {
 		f.Add([]byte(s))
 	}
 	// One file and one Config per worker: each LoadFile replaces the file source
@@ -79,11 +81,15 @@ func FuzzLoadFile(f *testing.F) {
 		if err := cfg.Save(out); err != nil {
 			t.Fatalf("loaded %q, then its save: %v", data, err)
 		}
+		saved, _ := os.ReadFile(out)
+		if tree, err := toml.NewParser(saved).Parse(); err != nil || len(toml.Unmapped(tree, &fuzzTarget{})) != 0 {
+			t.Fatalf("saved %q as %q, keys no field takes: %v", data, saved, toml.Unmapped(tree, &fuzzTarget{}))
+		}
 		if err := back.LoadFile(out); err != nil {
 			t.Fatalf("saved %q, then its load: %v", data, err)
 		}
-		if saved, _ := back.AsStruct(); !reflect.DeepEqual(saved, loaded) {
-			t.Fatalf("saved %q reads %+v, not %+v", data, saved, loaded)
+		if again, _ := back.AsStruct(); !reflect.DeepEqual(again, loaded) {
+			t.Fatalf("saved %q reads %+v, not %+v", data, again, loaded)
 		}
 	})
 }
