@@ -1,15 +1,14 @@
-// FILE: lixenwraith/config/validator.go
 package config
 
 import (
 	"fmt"
 	"math"
 	"net"
+	"reflect"
 	"regexp"
+	"slices"
 	"strings"
 )
-
-// Common validators for configuration values
 
 // Port validates TCP/UDP port range
 func Port(p int64) error {
@@ -41,7 +40,7 @@ func IPAddress(s string) error {
 		return nil // Allow common defaults
 	}
 	if net.ParseIP(s) == nil {
-		return wrapError(ErrValidation, fmt.Errorf("invalid IP address: %s", s))
+		return wrapError(ErrValidation, fmt.Errorf("invalid IP address: %q", s))
 	}
 	return nil
 }
@@ -53,7 +52,7 @@ func IPv4Address(s string) error {
 	}
 	ip := net.ParseIP(s)
 	if ip == nil || ip.To4() == nil {
-		return wrapError(ErrValidation, fmt.Errorf("invalid IPv4 address: %s", s))
+		return wrapError(ErrValidation, fmt.Errorf("invalid IPv4 address: %q", s))
 	}
 	return nil
 }
@@ -65,11 +64,11 @@ func IPv6Address(s string) error {
 	}
 	ip := net.ParseIP(s)
 	if ip == nil {
-		return wrapError(ErrValidation, fmt.Errorf("invalid IPv6 address: %s", s))
+		return wrapError(ErrValidation, fmt.Errorf("invalid IPv6 address: %q", s))
 	}
 	// Valid net.ParseIP with nil ip.To4 indicates IPv6
 	if ip.To4() != nil {
-		return wrapError(ErrValidation, fmt.Errorf("invalid IPv6 address (is an IPv4 address): %s", s))
+		return wrapError(ErrValidation, fmt.Errorf("invalid IPv6 address (is an IPv4 address): %q", s))
 	}
 	return nil
 }
@@ -77,20 +76,23 @@ func IPv6Address(s string) error {
 // URLPath validates URL path format
 func URLPath(s string) error {
 	if s != "" && !strings.HasPrefix(s, "/") {
-		return wrapError(ErrValidation, fmt.Errorf("must start with /: %s", s))
+		return wrapError(ErrValidation, fmt.Errorf("must start with /: %q", s))
 	}
 	return nil
 }
 
-// OneOf creates a validator for allowed values
+// OneOf creates a validator for allowed values; its error quotes strings, so
+// one echoed from a source shows its control runes escaped
 func OneOf[T comparable](allowed ...T) func(T) error {
+	format := "must be one of %v, got %v"
+	if reflect.TypeFor[T]().Kind() == reflect.String {
+		format = "must be one of %q, got %q"
+	}
 	return func(val T) error {
-		for _, a := range allowed {
-			if val == a {
-				return nil
-			}
+		if slices.Contains(allowed, val) {
+			return nil
 		}
-		return wrapError(ErrValidation, fmt.Errorf("must be one of %v, got %v", allowed, val))
+		return wrapError(ErrValidation, fmt.Errorf(format, allowed, val))
 	}
 }
 

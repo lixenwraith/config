@@ -235,6 +235,41 @@ func TestSaveCommentsPermissionsAndFailure(t *testing.T) {
 	if string(after) != before {
 		t.Fatal("failed save changed destination")
 	}
+	hidden := New()
+	_ = hidden.Register("value", int64(0))
+	text := "# a\u2028value = 1\nvalue = 7\n"
+	writeTestFile(t, path, []byte(text), 0600)
+	mustNoError(t, hidden.LoadFile(path))
+	if err := hidden.Save(path); !errors.Is(err, ErrFileFormat) {
+		t.Fatalf("saved a comment that can hide text: %v", err)
+	}
+	if after, _ := os.ReadFile(path); string(after) != text {
+		t.Fatal("refused save changed destination")
+	}
+}
+
+// A save never writes what its own load refuses: a zero network value, or more
+// bytes than the load's limit
+func TestSaveWritesWhatLoadReads(t *testing.T) {
+	type C struct {
+		Net  net.IPNet `toml:"net"`
+		IP   net.IP    `toml:"ip"`
+		URL  url.URL   `toml:"url"`
+		When time.Time `toml:"when"`
+		Name string    `toml:"name"`
+	}
+	path := filepath.Join(t.TempDir(), "c.toml")
+	c := New()
+	mustNoError(t, c.RegisterStruct("", C{}))
+	mustNoError(t, c.Save(path))
+	next := New()
+	mustNoError(t, next.RegisterStruct("", C{}))
+	mustNoError(t, next.LoadFile(path))
+	c.SetSecurityOptions(SecurityOptions{MaxFileSize: 64})
+	mustNoError(t, c.Set("name", strings.Repeat("x", 64)))
+	if err := c.Save(path); !errors.Is(err, ErrFileFormat) {
+		t.Fatalf("saved past the limit: %v", err)
+	}
 }
 
 func FuzzConfigNumericConversions(f *testing.F) {
@@ -303,16 +338,18 @@ func TestRegistrationAndRequiredContracts(t *testing.T) {
 }
 
 // A string from a file or a map is one list entry, as a pattern or a DN may
-// hold commas; environment and command-line text splits at commas
+// hold commas; environment and command-line text splits at commas, a byte list's too
 func TestOnlyTextSourcesSplitLists(t *testing.T) {
 	type C struct {
 		Patterns []string `toml:"patterns"`
 		Hosts    []string `toml:"hosts"`
 		Tags     []string `toml:"tags"`
+		Key      []byte   `toml:"key"`
 	}
 	path := filepath.Join(t.TempDir(), "c.toml")
 	writeTestFile(t, path, []byte(`patterns = "password=\\S{8,64}"`+"\n"), 0600)
 	t.Setenv("ZZ_HOSTS", "a,b")
+	t.Setenv("ZZ_KEY", "1,2,255")
 	cfg, err := NewBuilder().WithTarget(&C{}).WithEnvPrefix("ZZ_").WithArgs([]string{"--tags=x,y"}).WithFile(path).Build()
 	if err != nil {
 		t.Fatal(err)
@@ -320,7 +357,8 @@ func TestOnlyTextSourcesSplitLists(t *testing.T) {
 	v, err := cfg.AsStruct()
 	got := v.(*C)
 	if err != nil || !reflect.DeepEqual(got.Patterns, []string{`password=\S{8,64}`}) ||
-		!reflect.DeepEqual(got.Hosts, []string{"a", "b"}) || !reflect.DeepEqual(got.Tags, []string{"x", "y"}) {
+		!reflect.DeepEqual(got.Hosts, []string{"a", "b"}) || !reflect.DeepEqual(got.Tags, []string{"x", "y"}) ||
+		!reflect.DeepEqual(got.Key, []byte{1, 2, 255}) {
 		t.Fatalf("%+v %v", got, err)
 	}
 	var m C
@@ -349,6 +387,25 @@ func TestConversionErrorsOmitValues(t *testing.T) {
 	}
 }
 
+// An error quotes the text it echoes, so a control rune from a source reaches a
+// log or a terminal escaped
+func TestErrorsQuoteWhatTheyEcho(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "c.toml")
+	writeTestFile(t, path, []byte("[labels]\n\"\\u001b[2J\" = \"x\"\n"), 0600)
+	c := New()
+	mustNoError(t, c.Register("labels", map[string]int{}))
+	for _, err := range []error{
+		c.LoadFile(path),
+		c.Set("\x1b[2J", 1),
+		IPAddress("\x1b[2J"),
+		OneOf("a", "b")("\x1b[2J"),
+	} {
+		if err == nil || strings.ContainsRune(err.Error(), 0x1b) {
+			t.Fatalf("err = %q", err)
+		}
+	}
+}
+
 // Arguments that are no --flag are reported, not dropped, and a bare flag
 // sets only a bool: "--dir --quiet" must not make dir "true"
 func TestCommandLineReportsStrayArgsAndBareFlags(t *testing.T) {
@@ -360,8 +417,29 @@ func TestCommandLineReportsStrayArgsAndBareFlags(t *testing.T) {
 	if err != nil || !reflect.DeepEqual(cfg.UnknownCLIKeys(), []string{"input.log", "-q"}) {
 		t.Fatalf("stray: %v %v", cfg.UnknownCLIKeys(), err)
 	}
+	if err := cfg.Set("dir", "x"); err != nil || !reflect.DeepEqual(cfg.UnknownCLIKeys(), []string{"input.log", "-q"}) {
+		t.Fatalf("after Set: %v %v", cfg.UnknownCLIKeys(), err)
+	}
 	if _, err := NewBuilder().WithTarget(&C{}).WithArgs([]string{"--dir", "--quiet"}).Build(); err == nil || !strings.Contains(err.Error(), "--dir needs a value") {
 		t.Fatalf("bare flag on a string path: %v", err)
+	}
+}
+
+// A command-line key is a path as Register takes one: each key is its own,
+// one under another neither replacing nor dropping it, and its depth is bounded
+func TestCommandLineKeysArePaths(t *testing.T) {
+	for _, args := range [][]string{{"--a.b=1", "--a=x"}, {"--a=x", "--a.b=1"}} {
+		c := New()
+		mustNoError(t, c.Register("a.b", ""))
+		mustNoError(t, c.LoadCLI(args))
+		if v, _ := c.Get("a.b"); v != "1" || !reflect.DeepEqual(c.UnknownCLIKeys(), []string{"a"}) {
+			t.Fatalf("%q: a.b = %v, unknown %v", args, v, c.UnknownCLIKeys())
+		}
+	}
+	for _, arg := range []string{"--" + strings.Repeat("a.", maxValueDepth) + "a=1", "--=x"} {
+		if err := New().LoadCLI([]string{arg}); !errors.Is(err, ErrInvalidPath) {
+			t.Fatalf("%.24q: %v", arg, err)
+		}
 	}
 }
 
@@ -386,6 +464,43 @@ func TestEnvEmptyIsUnsetAndNamesAreUnique(t *testing.T) {
 	t.Setenv("ZZ_A_B_C", "x")
 	if err := c.LoadEnv("ZZ_"); err == nil || !strings.Contains(err.Error(), "would set both") {
 		t.Fatalf("colliding names: %v", err)
+	}
+}
+
+// A path's own variable replaces the transform's name in every environment
+// load, and in what DiscoverEnv and ExportEnv name
+func TestEnvNamesSurviveEveryLoad(t *testing.T) {
+	type C struct {
+		Pass string `toml:"pass" env:"ZZ_DB_PASSWORD"`
+	}
+	t.Setenv("ZZ_DB_PASSWORD", "s3cret")
+	t.Setenv("ZZ_PASS", "the transform's")
+	cfg, err := NewBuilder().WithTarget(&C{}).WithEnvPrefix("ZZ_").WithArgs(nil).Build()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if v, _ := cfg.Get("pass"); v != "s3cret" {
+		t.Fatalf("Build: pass = %v", v)
+	}
+	if err := cfg.RegisterWithEnv("token", "", "ZZ_API_TOKEN"); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("ZZ_API_TOKEN", "t0ken")
+	t.Setenv("ZZ_DB_PASSWORD", "")
+	if err := cfg.LoadEnv("ZZ_"); err != nil {
+		t.Fatal(err)
+	}
+	if v, _ := cfg.Get("token"); v != "t0ken" {
+		t.Fatalf("LoadEnv: token = %v", v)
+	}
+	if _, set := cfg.GetSource("pass", SourceEnv); set {
+		t.Fatal("an empty variable set pass")
+	}
+	if got := cfg.DiscoverEnv("ZZ_"); !reflect.DeepEqual(got, map[string]string{"token": "ZZ_API_TOKEN"}) {
+		t.Fatalf("DiscoverEnv = %v", got)
+	}
+	if got := cfg.ExportEnv("ZZ_"); !reflect.DeepEqual(got, map[string]string{"ZZ_API_TOKEN": "t0ken"}) {
+		t.Fatalf("ExportEnv = %v", got)
 	}
 }
 

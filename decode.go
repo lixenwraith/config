@@ -54,6 +54,22 @@ func (c *Config) nestedLocked(source Source) map[string]any {
 	return nested
 }
 
+// setNestedValue sets a dot-notation path in a nested map; registered paths
+// never overlap, so no segment on the way holds a value
+func setNestedValue(nested map[string]any, path string, value any) {
+	segments := strings.Split(path, ".")
+	current := nested
+	for _, segment := range segments[:len(segments)-1] {
+		next, ok := current[segment].(map[string]any)
+		if !ok {
+			next = make(map[string]any)
+			current[segment] = next
+		}
+		current = next
+	}
+	current[segments[len(segments)-1]] = value
+}
+
 // decodeConfig stages writes and retains missing struct fields. It never mutates
 // stored configuration or existing destination containers on a failed conversion.
 func decodeConfig(data any, target any) error {
@@ -232,7 +248,7 @@ func decodeInto(data any, dst reflect.Value, depth int) error {
 			seen[key] = true
 			if v, ok := m[key]; ok {
 				if err := decodeInto(v, dst.Field(i), depth+1); err != nil {
-					return fmt.Errorf("%s: %w", key, err)
+					return fmt.Errorf("%s: %w", toml.Key{key}, err)
 				}
 			}
 		}
@@ -248,7 +264,7 @@ func decodeInto(data any, dst reflect.Value, depth int) error {
 		for key, value := range m {
 			v := reflect.New(dst.Type().Elem()).Elem()
 			if err := decodeInto(value, v, depth+1); err != nil {
-				return fmt.Errorf("%s: %w", key, err)
+				return fmt.Errorf("%s: %w", toml.Key{key}, err) // spelled as a file would, control runes escaped
 			}
 			next.SetMapIndex(reflect.ValueOf(key).Convert(dst.Type().Key()), v)
 		}
@@ -315,7 +331,7 @@ func valueless(kind string, err error) error {
 func textList(defaultValue, value any) any {
 	s, ok := value.(string)
 	t := reflect.TypeOf(defaultValue)
-	if !ok || t == nil || t == ipType || t.Kind() != reflect.Slice && t.Kind() != reflect.Array || t.Elem().Kind() == reflect.Uint8 {
+	if !ok || t == nil || t == ipType || t.Kind() != reflect.Slice && t.Kind() != reflect.Array {
 		return value
 	}
 	parts := []any{}
@@ -328,7 +344,7 @@ func textList(defaultValue, value any) any {
 }
 
 func fieldKey(f reflect.StructField) string {
-	key, _, _ := strings.Cut(f.Tag.Get(FormatTOML), ",")
+	key, _, _ := strings.Cut(f.Tag.Get("toml"), ",")
 	if key == "" {
 		key = f.Name
 	}
