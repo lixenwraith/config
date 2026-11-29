@@ -3,11 +3,14 @@ package config
 import (
 	"errors"
 	"fmt"
+	"net"
+	"net/url"
 	"os"
 	"path/filepath"
 	"reflect"
 	"strings"
 	"testing"
+	"time"
 )
 
 func TestFileLoading(t *testing.T) {
@@ -396,23 +399,57 @@ func TestAtomicSave(t *testing.T) {
 	})
 }
 
-func TestExportEnv(t *testing.T) {
-	cfg := New()
-	cfg.Register("server.host", "defaulthost")
-	cfg.Register("server.port", 8080)
-	cfg.Register("feature.enabled", false)
-
-	cfg.Set("server.host", "exporthost")
-	cfg.Set("feature.enabled", true)
-
-	exports := cfg.ExportEnv("APP_")
-
-	if got := len(exports); got != 2 {
-		t.Errorf("length = %d, want %d", got, 2)
+// LoadEnv reads back what ExportEnv gives as the same values; a value with no
+// such text, a table, a list element holding a comma or an empty text, is left out
+func TestExportEnvReadsBack(t *testing.T) {
+	type C struct {
+		Host  string            `toml:"host"`
+		Port  uint16            `toml:"port"`
+		On    bool              `toml:"on"`
+		Ratio float32           `toml:"ratio"`
+		Wait  time.Duration     `toml:"wait"`
+		When  time.Time         `toml:"when"`
+		IP    net.IP            `toml:"ip"`
+		Net   net.IPNet         `toml:"net"`
+		URL   url.URL           `toml:"url"`
+		Tags  []string          `toml:"tags"`
+		IDs   [2]int            `toml:"ids"`
+		Key   []byte            `toml:"key"`
+		Meta  map[string]string `toml:"meta"`
+		Pairs []string          `toml:"pairs"`
+		Note  string            `toml:"note"`
+		Same  int               `toml:"same"`
 	}
-	checkEqual(t, exports["APP_SERVER_HOST"], "exporthost")
-	checkEqual(t, exports["APP_FEATURE_ENABLED"], "true")
-	if _, ok := exports["APP_SERVER_PORT"]; ok {
-		t.Errorf("unexpected map membership for %q", "APP_SERVER_PORT")
-	} // Still default
+	_, network, _ := net.ParseCIDR("10.0.0.0/8")
+	endpoint, _ := url.Parse("https://example.com/a?b=c")
+	c := New()
+	mustNoError(t, c.RegisterStruct("", C{Note: "x"}))
+	for path, value := range map[string]any{"host": "h", "port": 9090, "on": true, "ratio": 0.1,
+		"wait": "90s", "when": "2026-01-02T03:04:05.000000006Z", "ip": "::1", "net": *network,
+		"url": *endpoint, "tags": []string{"a", "b"}, "ids": [2]int{7, 8}, "key": []byte{1, 255},
+		"meta": map[string]string{"k": "v"}, "pairs": []string{"a,b"}, "note": "", "same": 0} {
+		mustNoError(t, c.Set(path, value))
+	}
+	exports := c.ExportEnv("RB_")
+	for _, name := range []string{"RB_META", "RB_PAIRS", "RB_NOTE", "RB_SAME"} {
+		if text, ok := exports[name]; ok {
+			t.Errorf("exported %s = %q", name, text)
+		}
+	}
+	for name, text := range exports {
+		t.Setenv(name, text)
+	}
+	back := New()
+	mustNoError(t, back.RegisterStruct("", C{Note: "x"}))
+	mustNoError(t, back.LoadEnv("RB_"))
+	var want, got C
+	mustNoError(t, c.Scan(&want))
+	mustNoError(t, back.Scan(&got))
+	if len(got.Meta) != 0 || len(got.Pairs) != 0 || got.Note != "x" {
+		t.Fatalf("a value left out was read back: %+v", got)
+	}
+	got.Meta, got.Pairs, want.Meta, want.Pairs, want.Note = nil, nil, nil, nil, "x"
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("read back %+v, want %+v (exports %q)", got, want, exports)
+	}
 }

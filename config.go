@@ -228,12 +228,8 @@ func (c *Config) setSourceLocked(source Source, path string, value any) error {
 	}
 	value = owned
 	if source == SourceDefault {
-		if item.defaultValue != nil {
-			target := reflect.New(reflect.TypeOf(item.defaultValue))
-			if err := decodeConfig(value, target.Interface()); err != nil {
-				return err
-			}
-			value = target.Elem().Interface()
+		if value, err = typedValue(item, value); err != nil {
+			return err
 		}
 		item.defaultValue = value
 	} else {
