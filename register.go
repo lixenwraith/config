@@ -61,6 +61,38 @@ func validatePath(path string) error {
 	return nil
 }
 
+// isValidKeySegment accepts a TOML bare key (A-Za-z0-9_-) that is not a
+// decimal number, which toml refuses as a key
+func isValidKeySegment(s string) bool {
+	if len(s) == 0 {
+		return false
+	}
+	if strings.ContainsRune(s, '.') {
+		return false
+	}
+
+	numeric := strings.TrimLeft(s, "-") != ""
+	for _, r := range strings.TrimLeft(s, "-") {
+		if r < '0' || r > '9' {
+			numeric = false
+		}
+	}
+	if numeric {
+		return false
+	}
+	for _, r := range s {
+		isLetter := (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z')
+		isDigit := r >= '0' && r <= '9'
+		isUnderscore := r == '_'
+		isDash := r == '-'
+
+		if !(isLetter || isDigit || isUnderscore || isDash) {
+			return false
+		}
+	}
+	return true
+}
+
 func (c *Config) registerLocked(path string, value any) error {
 	for existing := range c.items {
 		if existing != path && (strings.HasPrefix(existing, path+".") || strings.HasPrefix(path, existing+".")) {

@@ -360,8 +360,29 @@ func TestCommandLineReportsStrayArgsAndBareFlags(t *testing.T) {
 	if err != nil || !reflect.DeepEqual(cfg.UnknownCLIKeys(), []string{"input.log", "-q"}) {
 		t.Fatalf("stray: %v %v", cfg.UnknownCLIKeys(), err)
 	}
+	if err := cfg.Set("dir", "x"); err != nil || !reflect.DeepEqual(cfg.UnknownCLIKeys(), []string{"input.log", "-q"}) {
+		t.Fatalf("after Set: %v %v", cfg.UnknownCLIKeys(), err)
+	}
 	if _, err := NewBuilder().WithTarget(&C{}).WithArgs([]string{"--dir", "--quiet"}).Build(); err == nil || !strings.Contains(err.Error(), "--dir needs a value") {
 		t.Fatalf("bare flag on a string path: %v", err)
+	}
+}
+
+// A command-line key is a path as Register takes one: each key is its own,
+// one under another neither replacing nor dropping it, and its depth is bounded
+func TestCommandLineKeysArePaths(t *testing.T) {
+	for _, args := range [][]string{{"--a.b=1", "--a=x"}, {"--a=x", "--a.b=1"}} {
+		c := New()
+		mustNoError(t, c.Register("a.b", ""))
+		mustNoError(t, c.LoadCLI(args))
+		if v, _ := c.Get("a.b"); v != "1" || !reflect.DeepEqual(c.UnknownCLIKeys(), []string{"a"}) {
+			t.Fatalf("%q: a.b = %v, unknown %v", args, v, c.UnknownCLIKeys())
+		}
+	}
+	for _, arg := range []string{"--" + strings.Repeat("a.", maxValueDepth) + "a=1", "--=x"} {
+		if err := New().LoadCLI([]string{arg}); !errors.Is(err, ErrInvalidPath) {
+			t.Fatalf("%.24q: %v", arg, err)
+		}
 	}
 }
 

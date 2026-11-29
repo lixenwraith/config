@@ -54,6 +54,22 @@ func (c *Config) nestedLocked(source Source) map[string]any {
 	return nested
 }
 
+// setNestedValue sets a dot-notation path in a nested map; registered paths
+// never overlap, so no segment on the way holds a value
+func setNestedValue(nested map[string]any, path string, value any) {
+	segments := strings.Split(path, ".")
+	current := nested
+	for _, segment := range segments[:len(segments)-1] {
+		next, ok := current[segment].(map[string]any)
+		if !ok {
+			next = make(map[string]any)
+			current[segment] = next
+		}
+		current = next
+	}
+	current[segments[len(segments)-1]] = value
+}
+
 // decodeConfig stages writes and retains missing struct fields. It never mutates
 // stored configuration or existing destination containers on a failed conversion.
 func decodeConfig(data any, target any) error {

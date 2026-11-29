@@ -280,7 +280,9 @@ func TestCLIParsing(t *testing.T) {
 
 	t.Run("InvalidKeySegment", func(t *testing.T) {
 		result, _, err := parseArgs([]string{"--invalid!key=value"})
-		checkErrorContains(t, err, "invalid command-line key segment")
+		if !errors.Is(err, ErrInvalidPath) {
+			t.Errorf("err = %v, want ErrInvalidPath", err)
+		}
 		if got := result; got != nil {
 			t.Errorf("got %v, want nil", got)
 		}

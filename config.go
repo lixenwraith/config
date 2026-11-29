@@ -240,10 +240,6 @@ func (c *Config) setSourceLocked(source Source, path string, value any) error {
 	}
 	item.currentValue = c.computeValue(item)
 	c.items[path] = item
-	if source == SourceCLI {
-		c.unknownCLIKeys = nil
-	}
-
 	c.invalidateCache()
 	return nil
 }

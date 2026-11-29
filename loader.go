@@ -222,7 +222,7 @@ func (c *Config) loadCLI(args []string) error {
 	}
 	c.mutex.Lock()
 	defer c.mutex.Unlock()
-	if err := c.replaceSourceLocked(SourceCLI, flattenMap(parsed, "")); err != nil {
+	if err := c.replaceSourceLocked(SourceCLI, parsed); err != nil {
 		return err
 	}
 	c.unknownCLIKeys = append(c.unknownCLIKeys, stray...)
@@ -290,65 +290,35 @@ func defaultEnvTransform(prefix string) EnvTransformFunc {
 	}
 }
 
-// parseArgs processes command-line arguments into a nested map structure. A
-// bare flag is the bool true, which only a bool path accepts; arguments that
-// are no --flag before "--" come back as stray, for UnknownCLIKeys.
-func parseArgs(args []string) (result map[string]any, stray []string, err error) {
-	result = make(map[string]any)
-	i := 0
-	for i < len(args) {
-		arg := args[i]
-		if !strings.HasPrefix(arg, "--") {
-			stray = append(stray, arg)
-			i++
+// parseArgs maps each --path=value, --path value and bare --path (the bool true,
+// which only a bool path takes) to its path, the last of a repeated one winning;
+// arguments that are no --flag before "--" come back as stray
+func parseArgs(args []string) (map[string]any, []string, error) {
+	result := make(map[string]any)
+	var stray []string
+	for i := 0; i < len(args); i++ {
+		key, isFlag := strings.CutPrefix(args[i], "--")
+		if !isFlag {
+			stray = append(stray, args[i])
 			continue
 		}
-
-		argContent := strings.TrimPrefix(arg, "--")
-		if argContent == "" {
+		if key == "" {
 			break // arguments after the terminator are positional
 		}
-
-		var keyPath string
-		var valueStr string
-		bare := false
-
-		if strings.Contains(argContent, "=") {
-			parts := strings.SplitN(argContent, "=", 2)
-			keyPath = parts[0]
-			valueStr = parts[1]
+		var value any = true
+		if k, v, hasValue := strings.Cut(key, "="); hasValue {
+			key, value = k, v
+		} else if i+1 < len(args) && !strings.HasPrefix(args[i+1], "--") {
 			i++
-		} else {
-			keyPath = argContent
-			if i+1 >= len(args) || strings.HasPrefix(args[i+1], "--") {
-				bare = true
-				i++
-			} else {
-				valueStr = args[i+1]
-				i += 2
-			}
+			value = args[i]
 		}
-
-		if keyPath == "" {
-			continue
+		if err := validatePath(key); err != nil {
+			return nil, nil, fmt.Errorf("command-line key %q: %w", key, err)
 		}
-
-		segments := strings.Split(keyPath, ".")
-		for _, segment := range segments {
-			if !isValidKeySegment(segment) {
-				return nil, nil, wrapError(ErrInvalidPath, fmt.Errorf("invalid command-line key segment %q in path %q", segment, keyPath))
-			}
-		}
-
-		if len(valueStr) > MaxValueSize {
+		if s, ok := value.(string); ok && len(s) > MaxValueSize {
 			return nil, nil, ErrValueSize
 		}
-		if bare {
-			setNestedValue(result, keyPath, true)
-		} else {
-			setNestedValue(result, keyPath, valueStr)
-		}
+		result[key] = value
 	}
-
 	return result, stray, nil
 }
