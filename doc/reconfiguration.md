@@ -24,9 +24,9 @@ Events are changed registered paths, or `file_deleted`, `permissions_changed`,
 the effective value changed; a file value masked by CLI need not notify. With
 VerifyPermissions (on by default), a change of the group/world permission bits is
 reported once as `permissions_changed` and that version is not applied; the next
-change applies under the new mode, unless EnforceFileOwnership refuses a file every
-user can write, which then fails each read. While a watcher runs, a further Watch or
-WatchWithOptions call subscribes to it and its options are ignored.
+change applies under the new mode, unless EnforceFileOwnership refuses a file its
+group or every user can write, which then fails each read. While a watcher runs, a
+further Watch or WatchWithOptions call subscribes to it and its options are ignored.
 
 Notifications are buffered (10 entries) and best effort; a slow subscriber may miss
 events and should read the latest full state. MaxWatchers bounds retained channels.

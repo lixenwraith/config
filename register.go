@@ -116,14 +116,23 @@ func (c *Config) registerLocked(path string, value any) error {
 }
 
 func validateValue(item configItem, value any) error {
-	if item.defaultValue == nil || value == nil {
-		return nil
-	}
-	target := reflect.New(reflect.TypeOf(item.defaultValue)).Interface()
-	if err := decodeConfig(value, target); err != nil {
+	if _, err := typedValue(item, value); err != nil {
 		return wrapError(ErrTypeMismatch, err)
 	}
 	return nil
+}
+
+// typedValue converts value to the type of item's default, which an untyped nil
+// default leaves open
+func typedValue(item configItem, value any) (any, error) {
+	if item.defaultValue == nil {
+		return value, nil
+	}
+	target := reflect.New(reflect.TypeOf(item.defaultValue))
+	if err := decodeConfig(value, target.Interface()); err != nil {
+		return nil, err
+	}
+	return target.Elem().Interface(), nil
 }
 
 func validSource(source Source) bool {

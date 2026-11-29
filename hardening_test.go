@@ -248,6 +248,29 @@ func TestSaveCommentsPermissionsAndFailure(t *testing.T) {
 	}
 }
 
+// A save edits the loaded file's text to hold the registered paths alone: a value
+// is written again where it stands, in its default's type, a missing key joins its
+// table, and a key no registration names goes with its comments; the other
+// comments and blank lines stay as written
+func TestSaveEditsTheLoadedFile(t *testing.T) {
+	src := "# service\n\n[server]\n# the port\nport    = 8080 # inline\n# renamed since\nextra = \"gone\"\n" +
+		"tls = { cert = \"c\", old = 1 }\n\n# retired\n[old]\nx = 1\n\n# end\n"
+	path := filepath.Join(t.TempDir(), "c.toml")
+	writeTestFile(t, path, []byte(src), 0600)
+	c := New()
+	for key, value := range map[string]any{"server.port": 0, "server.host": "localhost", "server.tls.cert": "", "log.level": "info"} {
+		mustNoError(t, c.Register(key, value))
+	}
+	mustNoError(t, c.LoadFile(path))
+	mustNoError(t, c.LoadCLI([]string{"--server.port=9090"}))
+	mustNoError(t, c.Save(path))
+	want := "# service\n\n[server]\n# the port\nport    = 9090 # inline\ntls = { cert = \"c\" }\nhost = \"localhost\"\n\n" +
+		"[log]\nlevel = \"info\"\n\n# end\n"
+	if got, _ := os.ReadFile(path); string(got) != want {
+		t.Fatalf("saved\n%s\nwant\n%s", got, want)
+	}
+}
+
 // A save never writes what its own load refuses: a zero network value, or more
 // bytes than the load's limit
 func TestSaveWritesWhatLoadReads(t *testing.T) {
