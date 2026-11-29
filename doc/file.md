@@ -11,9 +11,10 @@ The file must be regular, checked on the opened descriptor. The open does not bl
 so a FIFO swapped in after the path's check fails at once, and a file whose reads
 would block fails its read. A file holds at most MaxFileSize bytes, or
 DefaultMaxFileSize (10 MiB) when that is zero, checked before and during the read.
-EnforceFileOwnership refuses, on Unix, a file another user owns or every user can
-write, and fails on other platforms. PreventPathTraversal reads the path text only:
-it refuses a relative path climbing through `..`, not a symlink or an absolute path.
+EnforceFileOwnership refuses, on Unix, a file another user owns or its group or
+every user can write, and fails on other platforms. PreventPathTraversal reads the
+path text only: it refuses a relative path climbing through `..`, not a symlink or
+an absolute path.
 
 `Save(path)` writes effective values; `SaveSource(path, source)` writes one source,
 SourceDefault the registered defaults. Each writes a temporary file in the

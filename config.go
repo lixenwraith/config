@@ -34,7 +34,7 @@ type structCache struct {
 // read; Save keeps to MaxFileSize too
 type SecurityOptions struct {
 	PreventPathTraversal bool  // refuse a relative path climbing above the working directory
-	EnforceFileOwnership bool  // Unix only: refuse another user's file, or one every user can write
+	EnforceFileOwnership bool  // Unix only: refuse another user's file, or one writable by its group or all
 	MaxFileSize          int64 // bytes; zero for DefaultMaxFileSize
 }
 
