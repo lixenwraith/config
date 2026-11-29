@@ -52,34 +52,29 @@ missing struct fields retain their existing values. `AsStruct` returns a detache
 snapshot on every call. Build fills `WithTarget` once; subsequent reloads never
 mutate that caller-owned object.
 
-## Migration
+## Values
 
-- Only TOML files and `toml` tags are supported.
-- Numeric conversion rejects overflow, negative unsigned inputs, fractional
-  integer conversion, non-finite floats and integer-to-float precision loss.
-  Float64-to-float32 rounding within range remains supported. Full uint64 is
-  supported in memory; saving a value above MaxInt64 fails without changing the
-  destination file. Use an application-level string representation if needed.
-- Strings can represent decimal numbers, booleans, durations, RFC3339
-  timestamps, IP addresses, CIDR networks and URLs. For a slice or array path,
-  environment and command-line text splits at commas; a string from a file,
-  `Set` or `ScanMap` is one element, since those have native arrays and a pattern
-  may hold a comma. Boolean to string conversion uses `true`/`false`.
-  Conversion errors name the path, never the value; a key from a file is spelled
-  as TOML would, control runes escaped. There are no user decode hooks or automatic
-  `encoding.TextUnmarshaler` calls.
-- Setters and source loads reject values incompatible with registered defaults
-  immediately. Check their errors. Untyped nil defaults leave the value type open;
-  typed nil pointers retain their declared type. Unsupported values, non-finite
-  floats and cyclic/deep graphs are rejected. Configuration value depth is 128.
-- All public values, defaults, options and clones own their mutable containers.
-  Existing references returned from `AsStruct` are snapshots, not live objects.
-- Saves standardize formatting and retain loaded comments as a preamble. Comment
-  positions are not preserved. Existing file permissions are retained; new files
-  use 0600. Only registered paths are saved, so unknown file keys are omitted.
-- Paths use dot-separated ASCII key segments. Numeric-only segments and overlapping
-  registrations such as `server` plus `server.port` are rejected. Embedded fields
-  are not promoted. Recursive struct schemas are unsupported.
+- Only TOML files and `toml` tags. Paths are dot-separated TOML bare keys, at most
+  128 deep; numeric segments and overlapping registrations (`server` beside
+  `server.port`) are refused. Embedded fields are not promoted, and recursive
+  struct schemas are unsupported.
+- A value converts to its path's default type or is refused at once: overflow,
+  negative unsigned input, fractional integers, non-finite floats and
+  integer-to-float precision loss fail, while float64 to float32 may round within
+  range. A uint64 above MaxInt64 is held but cannot be saved.
+- Strings take decimal numbers, booleans, durations, RFC 3339 times, IP addresses,
+  CIDR networks and URLs. For a list path, environment and command-line text
+  splits at commas; a string from a file, `Set` or `ScanMap` is one element, as
+  those have native arrays and a pattern may hold a comma. There are no decode
+  hooks and no `encoding.TextUnmarshaler` calls.
+- Errors name the path, never the value, and quote the text they echo. Untyped nil
+  defaults leave the type open; typed nil pointers keep theirs. Cyclic, deep or
+  unsupported graphs are refused when admitted.
+- Every value, default, option and clone owns its containers; `AsStruct` returns
+  snapshots, never live objects.
+- A file is read up to MaxFileSize, DefaultMaxFileSize (10 MiB) unless set. A save
+  keeps the loaded comments as a preamble, the file's mode (0600 for a new one) and
+  only registered paths, and writes nothing its own load would refuse.
 
 ## Watching
 
@@ -96,17 +91,18 @@ for event := range changes {
 ```
 
 The watcher fingerprints file contents, waits for a quiet debounce interval, then
-validates and publishes. Invalid edits, timeouts, deletion and a permission
-change, reported once before the next edit applies, retain the last valid state. Cancelled, expired or superseded reloads
-cannot publish. Stop closes subscriptions synchronously; a new Watch call can
-restart watching. Notifications are buffered and best effort.
+validates and publishes. Invalid edits, timeouts, deletion and a permission change,
+reported once before the next edit applies, retain the last valid state. Cancelled,
+expired or superseded reloads cannot publish. Stop closes subscriptions
+synchronously; a new Watch call can restart watching. Notifications are buffered and
+best effort.
 
 ## Documentation
 
 - [Quick start](doc/quick-start.md), [builder](doc/builder.md), [access](doc/access.md)
 - [Files and saving](doc/file.md), [environment](doc/env.md), [CLI](doc/cli.md)
 - [Live reconfiguration](doc/reconfiguration.md), [validation](doc/validator.md)
-- [Architecture](doc/architecture.md), [audit evidence](doc/audit.md)
+- [Architecture](doc/architecture.md)
 
 Run `go test -race ./...` and `go vet ./...`. CI also executes the 386 suite,
 cross-compiles for Windows and runs bounded numeric conversion fuzzing.

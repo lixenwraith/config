@@ -9,7 +9,6 @@ assembled under a read lock and decoded after releasing it.
 The decoder handles the limited configuration object model: TOML tags, standard
 containers and atomic duration/time/network values. It delegates numeric conversion
 to lixenwraith/toml and uses explicit decimal parsing for environment/CLI strings.
-No mapstructure or external file parser is used in the runtime dependency graph.
 
 Typed cache metadata uses a second mutex, always acquired after the Config read
 lock. Version changes invalidate its immutable decoded snapshot. Every AsStruct call
