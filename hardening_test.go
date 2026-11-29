@@ -389,6 +389,43 @@ func TestEnvEmptyIsUnsetAndNamesAreUnique(t *testing.T) {
 	}
 }
 
+// A path's own variable replaces the transform's name in every environment
+// load, and in what DiscoverEnv and ExportEnv name
+func TestEnvNamesSurviveEveryLoad(t *testing.T) {
+	type C struct {
+		Pass string `toml:"pass" env:"ZZ_DB_PASSWORD"`
+	}
+	t.Setenv("ZZ_DB_PASSWORD", "s3cret")
+	t.Setenv("ZZ_PASS", "the transform's")
+	cfg, err := NewBuilder().WithTarget(&C{}).WithEnvPrefix("ZZ_").WithArgs(nil).Build()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if v, _ := cfg.Get("pass"); v != "s3cret" {
+		t.Fatalf("Build: pass = %v", v)
+	}
+	if err := cfg.RegisterWithEnv("token", "", "ZZ_API_TOKEN"); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("ZZ_API_TOKEN", "t0ken")
+	t.Setenv("ZZ_DB_PASSWORD", "")
+	if err := cfg.LoadEnv("ZZ_"); err != nil {
+		t.Fatal(err)
+	}
+	if v, _ := cfg.Get("token"); v != "t0ken" {
+		t.Fatalf("LoadEnv: token = %v", v)
+	}
+	if _, set := cfg.GetSource("pass", SourceEnv); set {
+		t.Fatal("an empty variable set pass")
+	}
+	if got := cfg.DiscoverEnv("ZZ_"); !reflect.DeepEqual(got, map[string]string{"token": "ZZ_API_TOKEN"}) {
+		t.Fatalf("DiscoverEnv = %v", got)
+	}
+	if got := cfg.ExportEnv("ZZ_"); !reflect.DeepEqual(got, map[string]string{"ZZ_API_TOKEN": "t0ken"}) {
+		t.Fatalf("ExportEnv = %v", got)
+	}
+}
+
 // Build reports a load error under its source, not as file access
 func TestBuildLabelsErrorsBySource(t *testing.T) {
 	type C struct {

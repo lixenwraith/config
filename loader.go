@@ -128,35 +128,26 @@ func (c *Config) LoadFile(filePath string) error {
 	return nil
 }
 
-// DiscoverEnv maps each registered path whose variable is set to that variable's name
+// DiscoverEnv maps each path whose variable is set to the variable's name
 func (c *Config) DiscoverEnv(prefix string) map[string]string {
 	c.mutex.RLock()
-	transform := c.options.EnvTransform
-	paths := make([]string, 0, len(c.items))
-	for path := range c.items {
-		paths = append(paths, path)
-	}
+	opts := cloneLoadOptions(c.options)
 	c.mutex.RUnlock()
-	if transform == nil {
-		transform = defaultEnvTransform(prefix)
-	}
-
+	opts.EnvPrefix = prefix
 	discovered := make(map[string]string)
-
-	for _, path := range paths {
-		envVar := transform(path)
-		if _, exists := os.LookupEnv(envVar); exists {
-			discovered[path] = envVar
+	for path, name := range c.envNames(opts) {
+		if _, set := lookupEnv(name); set {
+			discovered[path] = name
 		}
 	}
-
 	return discovered
 }
 
-// ExportEnv formats, by variable name, each effective value that differs from its default
+// ExportEnv formats each effective value that differs from its default, by the
+// variable LoadEnv reads it from
 func (c *Config) ExportEnv(prefix string) map[string]string {
 	c.mutex.RLock()
-	transform := c.options.EnvTransform
+	opts := cloneLoadOptions(c.options)
 	changed := make(map[string]any)
 	for path, item := range c.items {
 		if !reflect.DeepEqual(item.currentValue, item.defaultValue) {
@@ -164,40 +155,25 @@ func (c *Config) ExportEnv(prefix string) map[string]string {
 		}
 	}
 	c.mutex.RUnlock()
-	if transform == nil {
-		transform = defaultEnvTransform(prefix)
-	}
-
+	opts.EnvPrefix = prefix
 	exports := make(map[string]string)
-
-	for path, value := range changed {
-		exports[transform(path)] = fmt.Sprintf("%v", value)
+	for path, name := range c.envNames(opts) {
+		if value, ok := changed[path]; ok {
+			exports[name] = fmt.Sprintf("%v", value)
+		}
 	}
-
 	return exports
 }
 
-// loadEnv replaces the complete environment source, including removed variables.
+// loadEnv replaces the environment source, so a variable unset since the last
+// load takes its value away
 func (c *Config) loadEnv(opts LoadOptions) error {
-	transform := opts.EnvTransform
-	if transform == nil {
-		transform = defaultEnvTransform(opts.EnvPrefix)
-	}
-	c.mutex.RLock()
-	paths := make([]string, 0, len(c.items))
-	for path := range c.items {
-		paths = append(paths, path)
-	}
-	c.mutex.RUnlock()
+	names := c.envNames(opts)
 	values := make(map[string]any)
-	byVar := make(map[string]string, len(paths))
-	for _, path := range paths {
-		if opts.EnvWhitelist != nil && !opts.EnvWhitelist[path] {
-			continue
-		}
-		name := transform(path)
-		// Empty counts as unset, so a template may leave a variable blank
-		if value, ok := os.LookupEnv(name); ok && value != "" {
+	byVar := make(map[string]string, len(names))
+	for _, path := range slices.Sorted(maps.Keys(names)) {
+		name := names[path]
+		if value, set := lookupEnv(name); set {
 			if other, dup := byVar[name]; dup {
 				return fmt.Errorf("%s would set both %s and %s", name, other, path)
 			}
@@ -208,6 +184,35 @@ func (c *Config) loadEnv(opts LoadOptions) error {
 	c.mutex.Lock()
 	defer c.mutex.Unlock()
 	return c.replaceSourceLocked(SourceEnv, values)
+}
+
+// envNames maps each path the whitelist admits to its variable: its own, else
+// the transform's, run outside the lock since a transform may read the Config
+func (c *Config) envNames(opts LoadOptions) map[string]string {
+	c.mutex.RLock()
+	names := make(map[string]string, len(c.items))
+	for path, item := range c.items {
+		if opts.EnvWhitelist == nil || opts.EnvWhitelist[path] {
+			names[path] = item.envName
+		}
+	}
+	c.mutex.RUnlock()
+	transform := opts.EnvTransform
+	if transform == nil {
+		transform = defaultEnvTransform(opts.EnvPrefix)
+	}
+	for path, name := range names {
+		if name == "" {
+			names[path] = transform(path)
+		}
+	}
+	return names
+}
+
+// lookupEnv takes an empty variable as unset, so a template may leave one blank
+func lookupEnv(name string) (string, bool) {
+	value, ok := os.LookupEnv(name)
+	return value, ok && value != ""
 }
 
 func (c *Config) loadCLI(args []string) error {

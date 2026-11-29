@@ -193,11 +193,12 @@ func (c *Config) Clone() *Config {
 		clone.securityOpts = &opts
 	}
 	for path, item := range c.items {
-		next := configItem{defaultValue: cloneOwned(item.defaultValue), currentValue: cloneOwned(item.currentValue), values: make(map[Source]any)}
+		next := item
+		next.defaultValue, next.currentValue = cloneOwned(item.defaultValue), cloneOwned(item.currentValue)
+		next.values = make(map[Source]any, len(item.values))
 		for source, value := range item.values {
 			next.values[source] = cloneOwned(value)
 		}
-		next.required = item.required
 		clone.items[path] = next
 	}
 	if c.structCache != nil {

@@ -13,6 +13,7 @@ import (
 
 type configItem struct {
 	required     bool
+	envName      string // the variable LoadEnv reads, in place of the transform's name
 	defaultValue any
 	values       map[Source]any
 	currentValue any // the first value in precedence order

@@ -2,7 +2,6 @@ package config
 
 import (
 	"fmt"
-	"os"
 	"reflect"
 	"strings"
 )
@@ -10,6 +9,22 @@ import (
 // Register makes a dot-separated path known, each segment a TOML bare key; the
 // default's type is the type every later value of the path must convert to
 func (c *Config) Register(path string, defaultValue any) error {
+	return c.register(path, defaultValue, nil)
+}
+
+// RegisterWithEnv registers a path the environment source reads from envVar, in
+// place of the name the transform gives it
+func (c *Config) RegisterWithEnv(path string, defaultValue any, envVar string) error {
+	return c.register(path, defaultValue, func(item *configItem) { item.envName = envVar })
+}
+
+// RegisterRequired registers a path that Validate and Build require a source to set
+func (c *Config) RegisterRequired(path string, defaultValue any) error {
+	return c.register(path, defaultValue, func(item *configItem) { item.required = true })
+}
+
+// register admits path's default, then lets set mark the item, under one lock
+func (c *Config) register(path string, defaultValue any, set func(*configItem)) error {
 	if err := validatePath(path); err != nil {
 		return err
 	}
@@ -19,7 +34,15 @@ func (c *Config) Register(path string, defaultValue any) error {
 	}
 	c.mutex.Lock()
 	defer c.mutex.Unlock()
-	return c.registerLocked(path, owned)
+	if err := c.registerLocked(path, owned); err != nil {
+		return err
+	}
+	if set != nil {
+		item := c.items[path]
+		set(&item)
+		c.items[path] = item
+	}
+	return nil
 }
 
 func validatePath(path string) error {
@@ -73,37 +96,6 @@ func validateValue(item configItem, value any) error {
 
 func validSource(source Source) bool {
 	return source == SourceDefault || source == SourceFile || source == SourceEnv || source == SourceCLI
-}
-
-// RegisterWithEnv registers path and sets it from envVar when that is set
-func (c *Config) RegisterWithEnv(path string, defaultValue any, envVar string) error {
-	if err := c.Register(path, defaultValue); err != nil {
-		return err
-	}
-	if value, exists := os.LookupEnv(envVar); exists {
-		return c.SetSource(SourceEnv, path, value)
-	}
-	return nil
-}
-
-// RegisterRequired registers a path that Validate and Build require a source to set
-func (c *Config) RegisterRequired(path string, defaultValue any) error {
-	if err := validatePath(path); err != nil {
-		return err
-	}
-	owned, err := copyValue(defaultValue)
-	if err != nil {
-		return err
-	}
-	c.mutex.Lock()
-	defer c.mutex.Unlock()
-	if err := c.registerLocked(path, owned); err != nil {
-		return err
-	}
-	item := c.items[path]
-	item.required = true
-	c.items[path] = item
-	return nil
 }
 
 // Unregister removes a path, or every path under it
@@ -241,25 +233,11 @@ func (c *Config) registerFields(v reflect.Value, pathPrefix, fieldPath string, e
 			*errors = append(*errors, fmt.Sprintf("duplicate TOML path %q", currentPath))
 			continue
 		}
-		defaultValue := fieldValue.Interface()
-
-		var err error
-		if required {
-			err = c.RegisterRequired(currentPath, defaultValue)
-		} else {
-			err = c.Register(currentPath, defaultValue)
-		}
-
+		err := c.register(currentPath, fieldValue.Interface(), func(item *configItem) {
+			item.required, item.envName = required, envTag
+		})
 		if err != nil {
 			*errors = append(*errors, fmt.Sprintf("field %s%s (path %s): %v", fieldPath, field.Name, currentPath, err))
-		}
-
-		if envTag != "" && err == nil {
-			if value, exists := os.LookupEnv(envTag); exists {
-				if setErr := c.SetSource(SourceEnv, currentPath, value); setErr != nil {
-					*errors = append(*errors, fmt.Sprintf("field %s%s env %s: %v", fieldPath, field.Name, envTag, setErr))
-				}
-			}
 		}
 	}
 }
