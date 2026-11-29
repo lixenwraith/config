@@ -1,34 +1,37 @@
 # TOML files and saves
 
-`LoadFile(path)` parses TOML regardless of the usual TOML/conf/config extension;
-JSON/YAML extensions are rejected. Only registered paths are applied. Registered map fields accept whole tables.
-Replacing a registered parent table with a scalar is an error. A missing key
-removes that source override, exposing the next source or registered default.
+`LoadFile(path)` parses TOML whatever the extension, refusing only JSON and YAML
+names. Only registered paths are applied; a registered map takes a whole table. A
+scalar over a registered parent table is an error. A missing key removes that
+source's value, exposing the next source or the default.
 
-Loads parse and validate before publication. Syntax errors, incompatible values,
-overflow and read failures leave prior values, comments and the loaded path intact.
-Readers must be regular files, checked on the opened descriptor. The open does not
-block, so a FIFO swapped in after the path's check fails at once, and a file whose
-reads would block fails its read. Security options check ownership of the opened
-file on Unix and enforce size limits both before and during reading. Ownership
-checks fail explicitly on unsupported platforms. PreventPathTraversal checks the
-path text only: it rejects relative paths escaping through `..`, not symlinks or
-absolute paths. A zero MaxFileSize means no configured byte limit.
+Loads parse and validate before publication: syntax errors, incompatible values,
+overflow and read failures leave the prior values, comments and loaded path intact.
+The file must be regular, checked on the opened descriptor. The open does not block,
+so a FIFO swapped in after the path's check fails at once, and a file whose reads
+would block fails its read. A file holds at most MaxFileSize bytes, or
+DefaultMaxFileSize (10 MiB) when that is zero, checked before and during the read.
+EnforceFileOwnership refuses, on Unix, a file another user owns or every user can
+write, and fails on other platforms. PreventPathTraversal reads the path text only:
+it refuses a relative path climbing through `..`, not a symlink or an absolute path.
 
-`Save(path)` writes effective values; `SaveSource(path, source)` writes one source.
-Default selects registered defaults. Both use a temporary file in the destination
-directory, sync it, and rename it over the destination. They preserve an existing
-file's permission bits and use 0600 for a new file. They do not promise portable
-power-loss durability of the directory entry or platform-independent replacement
-of open files. Encoding failures occur before the destination is changed.
+`Save(path)` writes effective values; `SaveSource(path, source)` writes one source,
+SourceDefault the registered defaults. Each writes a temporary file in the
+destination directory, syncs it and renames it over the destination, keeping an
+existing file's permission bits, 0600 for a new one; neither promises the directory
+entry survives power loss. A save never writes what its own load refuses: output
+over the size limit, or a value TOML cannot hold, fails before the destination
+changes.
 
-Loaded comment text, including inline comments, is preserved as a preamble. Hashes
-inside strings are not comments. Formatting and comment positions are standardized,
-and unknown/unregistered keys are omitted. Saves do not merge concurrent edits made
-outside Config after the last successful load. Save does not switch the watched path.
+Loaded comment text, inline comments included, is kept as a preamble; a hash inside
+a string is no comment. A comment holding a rune that can hide text, a bidirectional
+override or isolate or a line break other than LF, fails the save, as toml's Format
+refuses it. Formatting and comment positions are standardized, and unregistered keys
+are omitted. A save merges no edit made outside Config since the last load, and does
+not switch the watched path.
 
-Durations and atomic time/network values are saved as strings and decoded back to
-their registered types. time.Time uses RFC3339Nano; native TOML datetime syntax is
-unsupported. Integers in files have signed 64-bit range. Full uint64 values can be
-held in memory but cannot be saved above MaxInt64. Unsupported TOML syntax and
-numeric key restrictions follow the pinned [toml package](https://github.com/lixenwraith/toml).
+Durations and time and network values are saved as strings and decoded back to
+their registered types; a nil IP and a zero CIDR are left out. time.Time uses
+RFC3339Nano; native TOML datetimes are unsupported. Integers in files have signed
+64-bit range: a uint64 above MaxInt64 can be held but not saved. Unsupported syntax
+and the numeric-key restriction follow the [toml package](https://github.com/lixenwraith/toml).

@@ -3,6 +3,8 @@
 package config
 
 import (
+	"errors"
+	"os"
 	"path/filepath"
 	"syscall"
 	"testing"
@@ -27,4 +29,19 @@ func TestOpenConfigNeverBlocks(t *testing.T) {
 	case <-time.After(2 * time.Second):
 		t.Fatal("open blocked on a FIFO without a writer")
 	}
+}
+
+// An owned file every user can write is refused as another user's is
+func TestOwnershipRefusesWorldWritable(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "c.toml")
+	writeTestFile(t, path, []byte("value = 1\n"), 0600)
+	c := New()
+	mustNoError(t, c.Register("value", int64(0)))
+	c.SetSecurityOptions(SecurityOptions{EnforceFileOwnership: true})
+	mustNoError(t, os.Chmod(path, 0o666))
+	if err := c.LoadFile(path); !errors.Is(err, ErrFileAccess) {
+		t.Fatalf("loaded a world-writable file: %v", err)
+	}
+	mustNoError(t, os.Chmod(path, 0o664))
+	mustNoError(t, c.LoadFile(path))
 }

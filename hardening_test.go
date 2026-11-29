@@ -235,6 +235,41 @@ func TestSaveCommentsPermissionsAndFailure(t *testing.T) {
 	if string(after) != before {
 		t.Fatal("failed save changed destination")
 	}
+	hidden := New()
+	_ = hidden.Register("value", int64(0))
+	text := "# a\u2028value = 1\nvalue = 7\n"
+	writeTestFile(t, path, []byte(text), 0600)
+	mustNoError(t, hidden.LoadFile(path))
+	if err := hidden.Save(path); !errors.Is(err, ErrFileFormat) {
+		t.Fatalf("saved a comment that can hide text: %v", err)
+	}
+	if after, _ := os.ReadFile(path); string(after) != text {
+		t.Fatal("refused save changed destination")
+	}
+}
+
+// A save never writes what its own load refuses: a zero network value, or more
+// bytes than the load's limit
+func TestSaveWritesWhatLoadReads(t *testing.T) {
+	type C struct {
+		Net  net.IPNet `toml:"net"`
+		IP   net.IP    `toml:"ip"`
+		URL  url.URL   `toml:"url"`
+		When time.Time `toml:"when"`
+		Name string    `toml:"name"`
+	}
+	path := filepath.Join(t.TempDir(), "c.toml")
+	c := New()
+	mustNoError(t, c.RegisterStruct("", C{}))
+	mustNoError(t, c.Save(path))
+	next := New()
+	mustNoError(t, next.RegisterStruct("", C{}))
+	mustNoError(t, next.LoadFile(path))
+	c.SetSecurityOptions(SecurityOptions{MaxFileSize: 64})
+	mustNoError(t, c.Set("name", strings.Repeat("x", 64)))
+	if err := c.Save(path); !errors.Is(err, ErrFileFormat) {
+		t.Fatalf("saved past the limit: %v", err)
+	}
 }
 
 func FuzzConfigNumericConversions(f *testing.F) {

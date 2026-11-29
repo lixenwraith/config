@@ -2,6 +2,7 @@ package config
 
 import (
 	"fmt"
+	"os"
 	"path/filepath"
 	"runtime"
 	"testing"
@@ -79,6 +80,11 @@ func TestSecurityOptions(t *testing.T) {
 
 		err := cfg.LoadFile(largePath)
 		checkErrorContains(t, err, "exceeds maximum size")
+
+		sparse := filepath.Join(tmpDir, "sparse.toml")
+		writeTestFile(t, sparse, nil, 0644)
+		mustNoError(t, os.Truncate(sparse, DefaultMaxFileSize+1))
+		checkErrorContains(t, New().LoadFile(sparse), "exceeds maximum size")
 	})
 
 	t.Run("FileOwnership", func(t *testing.T) {

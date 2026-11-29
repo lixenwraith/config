@@ -35,7 +35,8 @@ const (
 const (
 	DefaultMaxWatchers = 100
 	WatchChannelBuffer = 10
-	MaxValueSize       = 1 << 20 // bytes of one string value
+	MaxValueSize       = 1 << 20  // bytes of one string value
+	DefaultMaxFileSize = 10 << 20 // bytes of a file read or saved, unless SecurityOptions set others
 )
 
 // Unspecified addresses the IP validators accept

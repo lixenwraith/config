@@ -30,11 +30,12 @@ type structCache struct {
 	mu         sync.RWMutex
 }
 
-// SecurityOptions are the checks LoadFile and the watcher apply to the file
+// SecurityOptions are the checks LoadFile and the watcher apply to the file they
+// read; Save keeps to MaxFileSize too
 type SecurityOptions struct {
 	PreventPathTraversal bool  // refuse a relative path climbing above the working directory
-	EnforceFileOwnership bool  // Unix only: the file must belong to the effective user
-	MaxFileSize          int64 // bytes; zero for no limit
+	EnforceFileOwnership bool  // Unix only: refuse another user's file, or one every user can write
+	MaxFileSize          int64 // bytes; zero for DefaultMaxFileSize
 }
 
 // Config manages application configuration. It can be used in two primary ways:
