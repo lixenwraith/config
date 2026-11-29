@@ -101,15 +101,9 @@ func (c *Config) WatchWithOptions(opts WatchOptions) <-chan string {
 	}
 	return c.watcher.subscribe()
 }
-func (c *Config) WatchFile(path string, formatHint ...string) error {
-	if len(formatHint) > 1 {
-		return ErrFileFormat
-	}
-	if len(formatHint) == 1 {
-		if err := c.SetFileFormat(formatHint[0]); err != nil {
-			return err
-		}
-	}
+
+// WatchFile loads path and watches it, with the running watcher's options if any
+func (c *Config) WatchFile(path string) error {
 	c.mutex.RLock()
 	opts := DefaultWatchOptions()
 	if c.watcher != nil {
@@ -289,13 +283,4 @@ func (w *watcher) stop() {
 		close(ch)
 		delete(w.watchers, id)
 	}
-}
-func (c *Config) snapshot() map[string]any {
-	c.mutex.RLock()
-	defer c.mutex.RUnlock()
-	out := make(map[string]any, len(c.items))
-	for path, item := range c.items {
-		out[path] = cloneOwned(item.currentValue)
-	}
-	return out
 }

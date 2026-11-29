@@ -1,4 +1,3 @@
-// FILE: lixenwraith/config/loader.go
 package config
 
 import (
@@ -44,13 +43,8 @@ type LoadOptions struct {
 
 	// EnvWhitelist limits which paths are checked for env vars (nil = all)
 	EnvWhitelist map[string]bool
-
-	// Deprecated: SkipValidation is retained for source compatibility and ignored.
-	// Path and value checks are always enforced.
-	SkipValidation bool
 }
 
-// DefaultLoadOptions returns the standard load options
 func DefaultLoadOptions() LoadOptions {
 	return LoadOptions{
 		Sources: []Source{SourceCLI, SourceEnv, SourceFile, SourceDefault},
@@ -66,7 +60,6 @@ func cloneLoadOptions(opts LoadOptions) LoadOptions {
 	return opts
 }
 
-// loadWithOptions loads configuration from multiple sources with custom options
 func (c *Config) loadWithOptions(filePath string, args []string, opts LoadOptions) error {
 	opts = cloneLoadOptions(opts)
 	c.SetLoadOptions(opts)
@@ -74,14 +67,12 @@ func (c *Config) loadWithOptions(filePath string, args []string, opts LoadOption
 	var loadErrors []error
 	var missingFile error
 
-	// Process each source according to precedence (in reverse order for proper layering)
 	for i := len(opts.Sources) - 1; i >= 0; i-- {
 		source := opts.Sources[i]
 
 		switch source {
 		case SourceDefault:
-			// Defaults are already in place from Register calls
-			continue
+			continue // registration placed the defaults
 
 		case SourceFile:
 			if filePath != "" {
@@ -89,7 +80,7 @@ func (c *Config) loadWithOptions(filePath string, args []string, opts LoadOption
 					if errors.Is(err, ErrConfigNotFound) {
 						missingFile = err
 					} else {
-						return wrapError(ErrFileAccess, err) // Fatal error
+						return wrapError(ErrFileAccess, err) // only a missing file is not fatal
 					}
 				}
 			}
@@ -112,7 +103,7 @@ func (c *Config) loadWithOptions(filePath string, args []string, opts LoadOption
 	return missingFile
 }
 
-// LoadEnv loads configuration values from environment variables
+// LoadEnv replaces the environment source with the variables set now
 func (c *Config) LoadEnv(prefix string) error {
 	c.mutex.RLock()
 	opts := cloneLoadOptions(c.options)
@@ -121,7 +112,7 @@ func (c *Config) LoadEnv(prefix string) error {
 	return c.loadEnv(opts)
 }
 
-// LoadCLI loads configuration values from command-line arguments
+// LoadCLI replaces the command-line source with args
 func (c *Config) LoadCLI(args []string) error {
 	if err := c.loadCLI(args); err != nil {
 		return wrapError(ErrCLIParse, err)
@@ -129,7 +120,7 @@ func (c *Config) LoadCLI(args []string) error {
 	return nil
 }
 
-// LoadFile loads configuration values from a TOML file
+// LoadFile replaces the file source with the TOML file at filePath
 func (c *Config) LoadFile(filePath string) error {
 	if err := c.loadFile(filePath); err != nil {
 		return wrapError(ErrFileAccess, err)
@@ -137,8 +128,7 @@ func (c *Config) LoadFile(filePath string) error {
 	return nil
 }
 
-// DiscoverEnv finds all environment variables matching registered paths
-// and returns a map of path -> env var name for found variables
+// DiscoverEnv maps each registered path whose variable is set to that variable's name
 func (c *Config) DiscoverEnv(prefix string) map[string]string {
 	c.mutex.RLock()
 	transform := c.options.EnvTransform
@@ -163,8 +153,7 @@ func (c *Config) DiscoverEnv(prefix string) map[string]string {
 	return discovered
 }
 
-// ExportEnv exports the current configuration as environment variables
-// Only exports paths that have non-default values
+// ExportEnv formats, by variable name, each effective value that differs from its default
 func (c *Config) ExportEnv(prefix string) map[string]string {
 	c.mutex.RLock()
 	transform := c.options.EnvTransform
@@ -276,13 +265,7 @@ func (c *Config) replaceSourceLocked(source Source, values map[string]any, guard
 		item.currentValue = c.computeValue(item)
 		c.items[path] = item
 	}
-	switch source {
-	case SourceFile:
-		c.fileData = accepted
-	case SourceEnv:
-		c.envData = accepted
-	case SourceCLI:
-		c.cliData = accepted
+	if source == SourceCLI {
 		slices.Sort(unknown)
 		c.unknownCLIKeys = unknown
 	}
@@ -290,7 +273,7 @@ func (c *Config) replaceSourceLocked(source Source, values map[string]any, guard
 	return nil
 }
 
-// defaultEnvTransform creates the default environment variable transformer
+// defaultEnvTransform maps server.port to <prefix>SERVER_PORT
 func defaultEnvTransform(prefix string) EnvTransformFunc {
 	return func(path string) string {
 		env := strings.ReplaceAll(path, ".", "_")
@@ -300,25 +283,6 @@ func defaultEnvTransform(prefix string) EnvTransformFunc {
 		}
 		return env
 	}
-}
-
-// parseValue attempts to parse a string into appropriate types
-// Only basic parse, complex parsing is deferred to typed decoding
-func parseValue(s string) any {
-	if s == "true" {
-		return true
-	}
-	if s == "false" {
-		return false
-	}
-
-	// Remove quotes if present
-	if len(s) >= 2 && s[0] == '"' && s[len(s)-1] == '"' {
-		return s[1 : len(s)-1]
-	}
-
-	// Return as string - typed decoding converts as needed
-	return s
 }
 
 // parseArgs processes command-line arguments into a nested map structure. A
@@ -337,40 +301,33 @@ func parseArgs(args []string) (result map[string]any, stray []string, err error)
 
 		argContent := strings.TrimPrefix(arg, "--")
 		if argContent == "" {
-			// Arguments after the terminator are positional.
-			break
+			break // arguments after the terminator are positional
 		}
 
 		var keyPath string
 		var valueStr string
 		bare := false
 
-		// Check for "--key=value" format
 		if strings.Contains(argContent, "=") {
 			parts := strings.SplitN(argContent, "=", 2)
 			keyPath = parts[0]
 			valueStr = parts[1]
-			i++ // Consume only this argument
+			i++
 		} else {
-			// Handle "--key value" or "--booleanflag"
 			keyPath = argContent
-			// Check if it's a boolean flag (next arg is another flag or end of args)
 			if i+1 >= len(args) || strings.HasPrefix(args[i+1], "--") {
 				bare = true
-				i++ // Consume only the flag argument
+				i++
 			} else {
-				// It's a key-value pair with a space
 				valueStr = args[i+1]
-				i += 2 // Consume both flag and value arguments
+				i += 2
 			}
 		}
 
 		if keyPath == "" {
-			// Skip invalid flags like --=value
 			continue
 		}
 
-		// Validate keyPath segments
 		segments := strings.Split(keyPath, ".")
 		for _, segment := range segments {
 			if !isValidKeySegment(segment) {
@@ -378,7 +335,6 @@ func parseArgs(args []string) (result map[string]any, stray []string, err error)
 			}
 		}
 
-		// Always store as a string. Let Scan handle final type conversion.
 		if len(valueStr) > MaxValueSize {
 			return nil, nil, ErrValueSize
 		}

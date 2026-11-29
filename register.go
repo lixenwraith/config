@@ -1,4 +1,3 @@
-// FILE: lixenwraith/config/register.go
 package config
 
 import (
@@ -8,10 +7,8 @@ import (
 	"strings"
 )
 
-// Register makes a configuration path known to the Config instance
-// The path should be dot-separated (e.g., "server.port", "debug")
-// Each segment of the path must be a valid TOML key identifier
-// defaultValue is the value returned by Get if no specific value has been set
+// Register makes a dot-separated path known, each segment a TOML bare key; the
+// default's type is the type every later value of the path must convert to
 func (c *Config) Register(path string, defaultValue any) error {
 	if err := validatePath(path); err != nil {
 		return err
@@ -78,22 +75,18 @@ func validSource(source Source) bool {
 	return source == SourceDefault || source == SourceFile || source == SourceEnv || source == SourceCLI
 }
 
-// RegisterWithEnv registers a path with an explicit environment variable mapping
+// RegisterWithEnv registers path and sets it from envVar when that is set
 func (c *Config) RegisterWithEnv(path string, defaultValue any, envVar string) error {
 	if err := c.Register(path, defaultValue); err != nil {
 		return err
 	}
-
-	// Check if the environment variable exists and load it
 	if value, exists := os.LookupEnv(envVar); exists {
-		return c.SetSource(SourceEnv, path, value) // Already wrapped with error category in SetSource
+		return c.SetSource(SourceEnv, path, value)
 	}
-
 	return nil
 }
 
-// RegisterRequired registers a path and marks it as required
-// The configuration will fail validation if this value is not provided
+// RegisterRequired registers a path that Validate and Build require a source to set
 func (c *Config) RegisterRequired(path string, defaultValue any) error {
 	if err := validatePath(path); err != nil {
 		return err
@@ -113,14 +106,12 @@ func (c *Config) RegisterRequired(path string, defaultValue any) error {
 	return nil
 }
 
-// Unregister removes a configuration path and all its children
+// Unregister removes a path, or every path under it
 func (c *Config) Unregister(path string) error {
 	c.mutex.Lock()
 	defer c.mutex.Unlock()
 
-	// Check if the exact path exists before proceeding
 	if _, exists := c.items[path]; !exists {
-		// Check if it's a prefix for other registered paths
 		hasChildren := false
 		prefix := path + "."
 		for childPath := range c.items {
@@ -129,72 +120,42 @@ func (c *Config) Unregister(path string) error {
 				break
 			}
 		}
-		// If neither the path nor any children exist, return error
 		if !hasChildren {
 			return wrapError(ErrPathNotRegistered, fmt.Errorf("path not registered: %s", path))
 		}
 	}
 
-	// Remove the path itself if it exists
 	delete(c.items, path)
-	delete(c.fileData, path)
-	delete(c.envData, path)
-	delete(c.cliData, path)
-
 	c.invalidateCache()
-
-	// Remove any child paths
 	prefix := path + "."
 	for childPath := range c.items {
 		if strings.HasPrefix(childPath, prefix) {
 			delete(c.items, childPath)
-			delete(c.fileData, childPath)
-			delete(c.envData, childPath)
-			delete(c.cliData, childPath)
 		}
 	}
 
 	return nil
 }
 
-// RegisterStruct registers configuration values derived from a struct
-// It uses struct tags (`toml:"..."`) to determine the configuration paths
-// The prefix is prepended to all paths (e.g., "log."). An empty prefix is allowed
+// RegisterStruct registers a path per field, named by its toml tag under prefix
+// ("log." or ""), the field's value its default; tags `env:"NAME"` and
+// `required:"true"` act as RegisterWithEnv and RegisterRequired. All fields
+// register or none do.
 func (c *Config) RegisterStruct(prefix string, structWithDefaults any) error {
-	return c.RegisterStructWithTags(prefix, structWithDefaults, FormatTOML)
-}
-
-// RegisterStructWithTags is like RegisterStruct but allows custom tag names
-func (c *Config) RegisterStructWithTags(prefix string, structWithDefaults any, tagName string) error {
 	v := reflect.ValueOf(structWithDefaults)
-
-	// Handle pointer or direct struct value
-	if v.Kind() == reflect.Ptr {
+	if v.Kind() == reflect.Pointer {
 		if v.IsNil() {
-			return wrapError(ErrTypeMismatch, fmt.Errorf("RegisterStructWithTags requires a non-nil struct pointer or value"))
+			return wrapError(ErrTypeMismatch, fmt.Errorf("RegisterStruct requires a non-nil struct pointer or value"))
 		}
 		v = v.Elem()
 	}
-
 	if v.Kind() != reflect.Struct {
-		return wrapError(ErrTypeMismatch, fmt.Errorf("RegisterStructWithTags requires a struct or struct pointer, got %T", structWithDefaults))
-	}
-
-	// Validate tag name
-	switch tagName {
-	case FormatTOML:
-		// Supported tags
-	default:
-		return wrapError(ErrTypeMismatch, fmt.Errorf("unsupported tag name %q, must be one of: toml", tagName))
+		return wrapError(ErrTypeMismatch, fmt.Errorf("RegisterStruct requires a struct or struct pointer, got %T", structWithDefaults))
 	}
 
 	var errors []string
-
-	// Use helper function for recursive registration with specified tag
-	// Stage registrations and explicit env values so failures do not leave a partial schema.
 	staged := New()
-	staged.registerFields(v, prefix, "", &errors, tagName)
-
+	staged.registerFields(v, prefix, "", &errors)
 	if len(errors) > 0 {
 		return wrapError(ErrTypeMismatch, fmt.Errorf("failed to register %d field(s): %s", len(errors), strings.Join(errors, "; ")))
 	}
@@ -230,8 +191,7 @@ func (c *Config) RegisterStructWithTags(prefix string, structWithDefaults any, t
 	return nil
 }
 
-// registerFields is a helper function that handles the recursive field registration
-func (c *Config) registerFields(v reflect.Value, pathPrefix, fieldPath string, errors *[]string, tagName string) {
+func (c *Config) registerFields(v reflect.Value, pathPrefix, fieldPath string, errors *[]string) {
 	if strings.Count(pathPrefix, ".") > maxValueDepth {
 		*errors = append(*errors, "recursive struct exceeds maximum depth")
 		return
@@ -245,27 +205,13 @@ func (c *Config) registerFields(v reflect.Value, pathPrefix, fieldPath string, e
 		if !field.IsExported() {
 			continue
 		}
-
-		// Get tag value based on tagName parameter
-		tag := field.Tag.Get(tagName)
-		if strings.Split(tag, ",")[0] == "-" {
+		key := fieldKey(field)
+		if key == "-" {
 			continue
 		}
-
-		// Fall back to field name if no tag
-		key := field.Name
-		if tag != "" {
-			parts := strings.Split(tag, ",")
-			if parts[0] != "" {
-				key = parts[0]
-			}
-		}
-
-		// Check for additional tags
-		envTag := field.Tag.Get("env") // Explicit env var name
+		envTag := field.Tag.Get("env")
 		required := field.Tag.Get("required") == "true"
 
-		// Build full path
 		currentPath := key
 		if pathPrefix != "" {
 			if !strings.HasSuffix(pathPrefix, ".") {
@@ -274,36 +220,23 @@ func (c *Config) registerFields(v reflect.Value, pathPrefix, fieldPath string, e
 			currentPath = pathPrefix + key
 		}
 
-		// Handle nested structs recursively
+		// A struct is a table of paths, unless its type is one atomic value
 		fieldType := fieldValue.Type()
 		isStruct := fieldValue.Kind() == reflect.Struct
-		isPtrToStruct := fieldValue.Kind() == reflect.Ptr && fieldType.Elem().Kind() == reflect.Struct
-
-		if isStruct || isPtrToStruct {
-			// Check if the field's TYPE is one that should be treated as a single value,
-			// even though it's a struct. These types have custom decode hooks
-			isAtomicStruct := atomicType(fieldValue.Type())
-
-			// Only recurse if it's a "normal" struct, not an atomic one
-			if !isAtomicStruct {
-				nestedValue := fieldValue
-				if isPtrToStruct {
-					if fieldValue.IsNil() {
-						nestedValue = reflect.New(fieldType.Elem()).Elem()
-					}
-					if !fieldValue.IsNil() {
-						nestedValue = fieldValue.Elem()
-					}
+		isPtrToStruct := fieldValue.Kind() == reflect.Pointer && fieldType.Elem().Kind() == reflect.Struct
+		if (isStruct || isPtrToStruct) && !atomicType(fieldType) {
+			nestedValue := fieldValue
+			if isPtrToStruct {
+				if fieldValue.IsNil() {
+					nestedValue = reflect.New(fieldType.Elem()).Elem()
+				} else {
+					nestedValue = fieldValue.Elem()
 				}
-
-				nestedPrefix := currentPath + "."
-				c.registerFields(nestedValue, nestedPrefix, fieldPath+field.Name+".", errors, tagName)
-				continue
 			}
-			// If it is an atomic struct, we fall through and register it as a single value
+			c.registerFields(nestedValue, currentPath+".", fieldPath+field.Name+".", errors)
+			continue
 		}
 
-		// Register non-struct fields
 		if _, exists := c.items[currentPath]; exists {
 			*errors = append(*errors, fmt.Sprintf("duplicate TOML path %q", currentPath))
 			continue
@@ -321,7 +254,6 @@ func (c *Config) registerFields(v reflect.Value, pathPrefix, fieldPath string, e
 			*errors = append(*errors, fmt.Sprintf("field %s%s (path %s): %v", fieldPath, field.Name, currentPath, err))
 		}
 
-		// Handle explicit env tag
 		if envTag != "" && err == nil {
 			if value, exists := os.LookupEnv(envTag); exists {
 				if setErr := c.SetSource(SourceEnv, currentPath, value); setErr != nil {
@@ -332,7 +264,7 @@ func (c *Config) registerFields(v reflect.Value, pathPrefix, fieldPath string, e
 	}
 }
 
-// GetRegisteredPaths returns all registered configuration paths with the specified prefix
+// GetRegisteredPaths returns the registered paths starting with prefix
 func (c *Config) GetRegisteredPaths(prefix ...string) map[string]bool {
 	p := ""
 	if len(prefix) > 0 {
@@ -352,7 +284,7 @@ func (c *Config) GetRegisteredPaths(prefix ...string) map[string]bool {
 	return result
 }
 
-// GetRegisteredPathsWithDefaults returns paths with their default values
+// GetRegisteredPathsWithDefaults returns copies of the defaults of the paths starting with prefix
 func (c *Config) GetRegisteredPathsWithDefaults(prefix ...string) map[string]any {
 	p := ""
 	if len(prefix) > 0 {
@@ -372,12 +304,12 @@ func (c *Config) GetRegisteredPathsWithDefaults(prefix ...string) map[string]any
 	return result
 }
 
-// Scan decodes configuration into target using the unified unmarshal function
+// Scan decodes the effective values under basePath, all by default, into target
 func (c *Config) Scan(target any, basePath ...string) error {
 	return c.unmarshal("", target, basePath...)
 }
 
-// ScanSource decodes configuration from specific source using unified unmarshal
+// ScanSource decodes source's values under basePath into target
 func (c *Config) ScanSource(source Source, target any, basePath ...string) error {
 	return c.unmarshal(source, target, basePath...)
 }

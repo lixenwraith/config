@@ -328,7 +328,7 @@ func textList(defaultValue, value any) any {
 }
 
 func fieldKey(f reflect.StructField) string {
-	key, _, _ := strings.Cut(f.Tag.Get(FormatTOML), ",")
+	key, _, _ := strings.Cut(f.Tag.Get("toml"), ",")
 	if key == "" {
 		key = f.Name
 	}

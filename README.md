@@ -54,9 +54,7 @@ mutate that caller-owned object.
 
 ## Migration
 
-- Only TOML files and `toml` tags are supported. JSON/YAML parsers, format constants
-  and alternate tag modes are removed. Existing format/tag option methods accept
-  only `toml` (`auto` remains an alias for TOML for file options).
+- Only TOML files and `toml` tags are supported.
 - Numeric conversion rejects overflow, negative unsigned inputs, fractional
   integer conversion, non-finite floats and integer-to-float precision loss.
   Float64-to-float32 rounding within range remains supported. Full uint64 is

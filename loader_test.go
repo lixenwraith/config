@@ -1,4 +1,3 @@
-// FILE: lixenwraith/config/loader_test.go
 package config
 
 import (
@@ -11,7 +10,6 @@ import (
 	"testing"
 )
 
-// TestFileLoading tests TOML file loading
 func TestFileLoading(t *testing.T) {
 	tmpDir := t.TempDir()
 
@@ -35,7 +33,6 @@ tags = ["primary", "replica"]
 		writeTestFile(t, configFile, []byte(content), 0644)
 
 		cfg := New()
-		// Register all paths
 		cfg.Register("server.host", "localhost")
 		cfg.Register("server.port", 8080)
 		cfg.Register("server.enabled", false)
@@ -47,7 +44,6 @@ tags = ["primary", "replica"]
 		err := cfg.LoadFile(configFile)
 		mustNoError(t, err)
 
-		// Verify loaded values
 		host, _ := cfg.Get("server.host")
 		checkEqual(t, host, "example.com")
 
@@ -111,7 +107,6 @@ unregistered = "ignored"
 	})
 }
 
-// TestEnvironmentLoading tests environment variable loading
 func TestEnvironmentLoading(t *testing.T) {
 	t.Run("DefaultEnvTransform", func(t *testing.T) {
 		cfg := New()
@@ -203,7 +198,6 @@ func TestEnvironmentLoading(t *testing.T) {
 	})
 }
 
-// TestCLIParsing tests command-line argument parsing
 func TestCLIParsing(t *testing.T) {
 	tests := []struct {
 		name     string
@@ -272,7 +266,6 @@ func TestCLIParsing(t *testing.T) {
 			err := cfg.LoadCLI(tt.args)
 			mustNoError(t, err)
 
-			// Verify values
 			for path, expected := range tt.expected {
 				if path != "" {
 					val, exists := cfg.Get(path)
@@ -294,7 +287,6 @@ func TestCLIParsing(t *testing.T) {
 	})
 }
 
-// TestLoadWithOptions tests complete loading with multiple sources
 func TestLoadWithOptions(t *testing.T) {
 	tmpDir := t.TempDir()
 	configFile := filepath.Join(tmpDir, "config.toml")
@@ -321,22 +313,18 @@ port = 8080
 	err := cfg.loadWithOptions(configFile, args, opts)
 	mustNoError(t, err)
 
-	// CLI should win
 	port, _ := cfg.Get("server.port")
 	checkEqual(t, port, "7070")
 
-	// ENV should win over file
 	host, _ := cfg.Get("server.host")
 	checkEqual(t, host, "envhost")
 
-	// Test source inspection
 	sources := cfg.GetSources("server.port")
 	checkEqual(t, sources[SourceCLI], "7070")
 	checkEqual(t, sources[SourceEnv], "9090")
 	checkEqual(t, sources[SourceFile], int64(8080))
 }
 
-// TestAtomicSave tests atomic file saving
 func TestAtomicSave(t *testing.T) {
 	tmpDir := t.TempDir()
 
@@ -345,7 +333,6 @@ func TestAtomicSave(t *testing.T) {
 	cfg.Register("server.port", 8080)
 	cfg.Register("database.url", "postgres://localhost/db")
 
-	// Set some values
 	cfg.Set("server.host", "savehost")
 	cfg.Set("server.port", 9999)
 
@@ -354,7 +341,6 @@ func TestAtomicSave(t *testing.T) {
 		err := cfg.Save(savePath)
 		mustNoError(t, err)
 
-		// Verify file exists and is readable
 		content, err := os.ReadFile(savePath)
 		mustNoError(t, err)
 		if got := string(content); !strings.Contains(got, "savehost") {
@@ -364,7 +350,6 @@ func TestAtomicSave(t *testing.T) {
 			t.Errorf("unexpected substring membership: %q in %q", "9999", got)
 		}
 
-		// Load into new config to verify
 		cfg2 := New()
 		cfg2.Register("server.host", "")
 		cfg2.Register("server.port", 0)
@@ -402,7 +387,6 @@ func TestAtomicSave(t *testing.T) {
 		err := cfg.Save(savePath)
 		mustNoError(t, err)
 
-		// Verify file was created
 		_, err = os.Stat(savePath)
 		if err != nil {
 			t.Errorf("unexpected error: %v", err)
@@ -410,14 +394,12 @@ func TestAtomicSave(t *testing.T) {
 	})
 }
 
-// TestExportEnv tests environment variable export
 func TestExportEnv(t *testing.T) {
 	cfg := New()
 	cfg.Register("server.host", "defaulthost")
 	cfg.Register("server.port", 8080)
 	cfg.Register("feature.enabled", false)
 
-	// Only export non-default values
 	cfg.Set("server.host", "exporthost")
 	cfg.Set("feature.enabled", true)
 

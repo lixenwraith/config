@@ -1,9 +1,7 @@
 # TOML files and saves
 
 `LoadFile(path)` parses TOML regardless of the usual TOML/conf/config extension;
-JSON/YAML extensions are rejected. `SetFileFormat` and `WithFileFormat` accept
-`toml` and the compatibility alias `auto`; neither enables format detection.
-Only registered paths are applied. Registered map fields accept whole tables.
+JSON/YAML extensions are rejected. Only registered paths are applied. Registered map fields accept whole tables.
 Replacing a registered parent table with a scalar is an error. A missing key
 removes that source override, exposing the next source or registered default.
 

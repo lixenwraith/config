@@ -8,20 +8,6 @@ import (
 )
 
 func TestTOMLOnly(t *testing.T) {
-	for _, format := range []string{"json", "yaml", "other"} {
-		c := New()
-		if err := c.SetFileFormat(format); err == nil {
-			t.Fatalf("expected an error")
-		}
-		_, err := NewBuilder().WithTagName(format).Build()
-		if err == nil {
-			t.Fatalf("expected an error")
-		}
-		var dst struct{ Value string }
-		if err := ScanMap(nil, &dst, format); err == nil {
-			t.Fatalf("expected an error")
-		}
-	}
 	for _, tc := range []struct{ ext, content string }{
 		{".toml", `value = "toml"`}, {".conf", `value = "toml"`}, {".config", `value = "toml"`},
 	} {
@@ -53,7 +39,6 @@ func TestSecurityOptions(t *testing.T) {
 			PreventPathTraversal: true,
 		})
 
-		// Test various malicious paths
 		maliciousPaths := []string{
 			"../../../etc/passwd",
 			"./../etc/passwd",
@@ -69,7 +54,6 @@ func TestSecurityOptions(t *testing.T) {
 			checkErrorContains(t, err, "path traversal")
 		}
 
-		// Valid paths should work
 		validPath := filepath.Join(tmpDir, "config.toml")
 		writeTestFile(t, validPath, []byte(`test = "value"`), 0644)
 		cfg.Register("test", "")
@@ -86,7 +70,6 @@ func TestSecurityOptions(t *testing.T) {
 			MaxFileSize: 100, // 100 bytes limit
 		})
 
-		// Create large file
 		largePath := filepath.Join(tmpDir, "large.toml")
 		largeContent := make([]byte, 1024)
 		for i := range largeContent {
@@ -108,7 +91,6 @@ func TestSecurityOptions(t *testing.T) {
 			EnforceFileOwnership: true,
 		})
 
-		// Create file owned by current user (should succeed)
 		ownedPath := filepath.Join(tmpDir, "owned.toml")
 		writeTestFile(t, ownedPath, []byte(`test = "value"`), 0644)
 

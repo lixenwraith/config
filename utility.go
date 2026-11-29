@@ -1,4 +1,3 @@
-// FILE: lixenwraith/config/utility.go
 package config
 
 import (
@@ -10,19 +9,17 @@ import (
 	"strings"
 )
 
-// Quick creates a fully configured Config instance with a single call
-// This is the recommended way to initialize configuration for most applications
+// Quick registers structDefaults and loads configFile, the environment under
+// envPrefix and os.Args, in the default precedence
 func Quick(structDefaults any, envPrefix, configFile string) (*Config, error) {
 	cfg := New()
 
-	// Register defaults from struct if provided
 	if structDefaults != nil {
 		if err := cfg.RegisterStruct("", structDefaults); err != nil {
 			return nil, wrapError(ErrTypeMismatch, fmt.Errorf("failed to register defaults: %w", err))
 		}
 	}
 
-	// Load with standard precedence: CLI > Env > File > Default
 	opts := DefaultLoadOptions()
 	opts.EnvPrefix = envPrefix
 
@@ -30,11 +27,9 @@ func Quick(structDefaults any, envPrefix, configFile string) (*Config, error) {
 	return cfg, err
 }
 
-// QuickCustom creates a Config with custom options
+// QuickCustom is Quick with opts in place of the default precedence and prefix
 func QuickCustom(structDefaults any, opts LoadOptions, configFile string) (*Config, error) {
 	cfg := NewWithOptions(opts)
-
-	// Register defaults from struct if provided
 	if structDefaults != nil {
 		if err := cfg.RegisterStruct("", structDefaults); err != nil {
 			return nil, wrapError(ErrTypeMismatch, fmt.Errorf("failed to register defaults: %w", err))
@@ -45,7 +40,7 @@ func QuickCustom(structDefaults any, opts LoadOptions, configFile string) (*Conf
 	return cfg, err
 }
 
-// MustQuick is like Quick but panics on error
+// MustQuick is Quick, panicking on any error but a missing file
 func MustQuick(structDefaults any, envPrefix, configFile string) *Config {
 	cfg, err := Quick(structDefaults, envPrefix, configFile)
 	if err != nil && !errors.Is(err, ErrConfigNotFound) {
@@ -54,7 +49,7 @@ func MustQuick(structDefaults any, envPrefix, configFile string) *Config {
 	return cfg
 }
 
-// GenerateFlags creates flag.FlagSet entries for all registered paths
+// GenerateFlags returns a flag set with a flag per registered path, its default the path's
 func (c *Config) GenerateFlags() *flag.FlagSet {
 	fs := flag.NewFlagSet("config", flag.ContinueOnError)
 
@@ -62,7 +57,6 @@ func (c *Config) GenerateFlags() *flag.FlagSet {
 	defer c.mutex.RUnlock()
 
 	for path, item := range c.items {
-		// Create flag based on default value type
 		switch v := item.defaultValue.(type) {
 		case bool:
 			fs.Bool(path, v, fmt.Sprintf("Config: %s", path))
@@ -75,7 +69,6 @@ func (c *Config) GenerateFlags() *flag.FlagSet {
 		case string:
 			fs.String(path, v, fmt.Sprintf("Config: %s", path))
 		default:
-			// For other types, use string flag
 			fs.String(path, fmt.Sprintf("%v", v), fmt.Sprintf("Config: %s", path))
 		}
 	}
@@ -83,7 +76,7 @@ func (c *Config) GenerateFlags() *flag.FlagSet {
 	return fs
 }
 
-// BindFlags updates configuration from parsed flag.FlagSet
+// BindFlags replaces the command-line source with the flags fs parsed
 func (c *Config) BindFlags(fs *flag.FlagSet) error {
 	if fs == nil {
 		return wrapError(ErrCLIParse, fmt.Errorf("nil flag set"))
@@ -103,8 +96,8 @@ func (c *Config) BindFlags(fs *flag.FlagSet) error {
 	return nil
 }
 
-// Validate checks that all required configuration values are set
-// A value is considered "set" if it differs from its default value
+// Validate requires each named path, else each required one, to be set by a
+// source that outranks the defaults, even to the default's value
 func (c *Config) Validate(required ...string) error {
 	c.mutex.RLock()
 	defer c.mutex.RUnlock()
@@ -125,9 +118,7 @@ func (c *Config) Validate(required ...string) error {
 			continue
 		}
 
-		// Check if value equals default (indicating not set)
 		if reflect.DeepEqual(item.currentValue, item.defaultValue) {
-			// Check if any source provided a value
 			hasValue := false
 			for _, source := range c.options.Sources {
 				if source == SourceDefault {
@@ -152,7 +143,7 @@ func (c *Config) Validate(required ...string) error {
 	return nil
 }
 
-// Debug returns a formatted string showing all configuration values and their sources
+// Debug lists every path's effective, default and source values, unredacted
 func (c *Config) Debug() string {
 	c.mutex.RLock()
 	defer c.mutex.RUnlock()
@@ -175,7 +166,7 @@ func (c *Config) Debug() string {
 	return b.String()
 }
 
-// Dump writes the current configuration to stdout in TOML format
+// Dump writes the effective values to stdout as TOML
 func (c *Config) Dump() error {
 	c.mutex.RLock()
 	nestedData := c.nestedLocked("")
@@ -189,12 +180,11 @@ func (c *Config) Dump() error {
 	return err
 }
 
-// Clone creates a deep copy of the configuration
+// Clone deep-copies the configuration, not its watcher or subscriptions
 func (c *Config) Clone() *Config {
 	c.mutex.RLock()
 	defer c.mutex.RUnlock()
 	clone := NewWithOptions(c.options)
-	clone.tagName, clone.fileFormat = c.tagName, c.fileFormat
 	clone.configFilePath = c.configFilePath
 	clone.fileComments = append([]string(nil), c.fileComments...)
 	clone.unknownCLIKeys = append([]string(nil), c.unknownCLIKeys...)
@@ -210,22 +200,13 @@ func (c *Config) Clone() *Config {
 		next.required = item.required
 		clone.items[path] = next
 	}
-	for k, v := range c.fileData {
-		clone.fileData[k] = cloneOwned(v)
-	}
-	for k, v := range c.envData {
-		clone.envData[k] = cloneOwned(v)
-	}
-	for k, v := range c.cliData {
-		clone.cliData[k] = cloneOwned(v)
-	}
 	if c.structCache != nil {
 		clone.structCache = &structCache{targetType: c.structCache.targetType, prefix: c.structCache.prefix}
 	}
 	return clone
 }
 
-// QuickTyped creates a fully configured Config with a typed target
+// QuickTyped builds a Config for target, as NewBuilder().WithTarget does
 func QuickTyped[T any](target *T, envPrefix, configFile string) (*Config, error) {
 	return NewBuilder().
 		WithTarget(target).
@@ -234,9 +215,7 @@ func QuickTyped[T any](target *T, envPrefix, configFile string) (*Config, error)
 		Build()
 }
 
-// GetTyped retrieves a configuration value and decodes it into the specified type T
-// It leverages the same decoding hooks as the Scan and AsStruct methods,
-// providing type conversion from strings, numbers, etc.
+// GetTyped converts path's effective value to T, as Scan converts
 func GetTyped[T any](c *Config, path string) (T, error) {
 	var zero T
 
@@ -252,9 +231,8 @@ func GetTyped[T any](c *Config, path string) (T, error) {
 	return target, nil
 }
 
-// GetTypedWithDefault retrieves a configuration value with a default fallback
-// If the path doesn't exist or isn't set, it sets and returns the default value
-// For simple cases where explicit defaults aren't pre-registered
+// GetTypedWithDefault is GetTyped, registering path with defaultValue first when
+// no registration has made it
 func GetTypedWithDefault[T any](c *Config, path string, defaultValue T) (T, error) {
 	c.mutex.Lock()
 	if item, exists := c.items[path]; exists {
@@ -283,8 +261,7 @@ func GetTypedWithDefault[T any](c *Config, path string, defaultValue T) (T, erro
 	return result, err
 }
 
-// ScanTyped is a generic wrapper around Scan. It allocates a new instance of type T,
-// populates it with configuration data from the given base path, and returns a pointer to it
+// ScanTyped is Scan into a new T
 func ScanTyped[T any](c *Config, basePath ...string) (*T, error) {
 	var target T
 	if err := c.Scan(&target, basePath...); err != nil {
@@ -293,12 +270,7 @@ func ScanTyped[T any](c *Config, basePath ...string) (*T, error) {
 	return &target, nil
 }
 
-// ScanMap decodes a configuration map directly into a target struct
-// without requiring a full Config instance. This is useful for plugin
-// initialization where config data arrives as a map[string]any.
-func ScanMap(configMap map[string]any, target any, tagName ...string) error {
-	if len(tagName) > 1 || len(tagName) == 1 && tagName[0] != "" && tagName[0] != FormatTOML {
-		return wrapError(ErrTypeMismatch, fmt.Errorf("only toml tags are supported"))
-	}
+// ScanMap decodes configMap into target with Scan's conversions, no Config needed
+func ScanMap(configMap map[string]any, target any) error {
 	return decodeConfig(configMap, target)
 }

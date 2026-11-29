@@ -1,4 +1,3 @@
-// FILE: lixenwraith/config/validator.go
 package config
 
 import (
@@ -8,8 +7,6 @@ import (
 	"regexp"
 	"strings"
 )
-
-// Common validators for configuration values
 
 // Port validates TCP/UDP port range
 func Port(p int64) error {

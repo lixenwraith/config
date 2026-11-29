@@ -1,4 +1,3 @@
-// FILE: lixenwraith/config/builder_test.go
 package config
 
 import (
@@ -7,7 +6,6 @@ import (
 	"testing"
 )
 
-// TestBuilder tests the builder pattern
 func TestBuilder(t *testing.T) {
 	t.Run("BasicBuilder", func(t *testing.T) {
 		type Config struct {
@@ -52,14 +50,12 @@ func TestBuilder(t *testing.T) {
 			Port: 3000,
 		}
 
-		// Custom env transform
 		envTransform := func(path string) string {
 			return "CUSTOM_" + path
 		}
 
 		cfg, err := NewBuilder().
 			WithDefaults(defaults).
-			WithTagName("toml").
 			WithPrefix("server").
 			WithEnvPrefix("APP_").
 			WithFile(configFile).
@@ -71,7 +67,6 @@ func TestBuilder(t *testing.T) {
 
 		mustNoError(t, err)
 
-		// CLI should take precedence
 		val, _ := cfg.Get("server.hostname")
 		checkEqual(t, val, "clihost")
 	})
@@ -98,7 +93,6 @@ func TestBuilder(t *testing.T) {
 
 		mustNoError(t, err)
 
-		// Verify paths were registered
 		paths := cfg.GetRegisteredPaths()
 		if !paths["db.host"] {
 			t.Errorf("paths[\"db.host\"] should be true")
@@ -110,7 +104,6 @@ func TestBuilder(t *testing.T) {
 			t.Errorf("paths[\"cache.ttl\"] should be true")
 		}
 
-		// Test AsStruct
 		result, err := cfg.AsStruct()
 		mustNoError(t, err)
 		checkEqual(t, result, target)
@@ -145,7 +138,6 @@ func TestBuilder(t *testing.T) {
 			return nil
 		}
 
-		// Valid case
 		cfg, err := NewBuilder().
 			WithDefaults(&UserConfig{Port: 8080}).
 			WithValidator(validator).
@@ -159,7 +151,6 @@ func TestBuilder(t *testing.T) {
 			t.Errorf("validatorCalled should be true")
 		}
 
-		// Invalid case
 		validatorCalled = false
 		cfg2, err := NewBuilder().
 			WithDefaults(&UserConfig{Port: 80}).
@@ -176,15 +167,13 @@ func TestBuilder(t *testing.T) {
 	})
 
 	t.Run("BuilderErrorAccumulation", func(t *testing.T) {
-		// Unsupported tag name
 		_, err := NewBuilder().
-			WithTagName("xml").
+			WithSources(Source("xml")).
 			WithDefaults(struct{}{}).
 			Build()
 
-		checkErrorContains(t, err, "unsupported tag name")
+		checkErrorContains(t, err, "invalid source")
 
-		// Invalid target
 		_, err = NewBuilder().
 			WithTarget("not-a-pointer").
 			Build()
@@ -193,7 +182,6 @@ func TestBuilder(t *testing.T) {
 	})
 
 	t.Run("MustBuildPanic", func(t *testing.T) {
-		// Should not panic with valid config
 		{
 			cfg := NewBuilder().
 				WithDefaults(struct{ Port int }{Port: 8080}).
@@ -203,20 +191,17 @@ func TestBuilder(t *testing.T) {
 			}
 		}
 
-		// Should panic with error
 		mustPanic(t, func() {
 			NewBuilder().
-				WithTagName("invalid").
+				WithTarget("not-a-pointer").
 				MustBuild()
 		})
 	})
 }
 
-// TestFileDiscovery tests automatic config file discovery
 func TestFileDiscovery(t *testing.T) {
 	t.Run("DiscoveryWithCLIFlag", func(t *testing.T) {
 		tmpDir := t.TempDir()
-		// Use .toml extension for TOML content
 		configFile := filepath.Join(tmpDir, "custom.toml")
 		writeTestFile(t, configFile, []byte(`test = "value"`), 0644)
 
@@ -232,7 +217,6 @@ func TestFileDiscovery(t *testing.T) {
 
 		mustNoError(t, err)
 
-		// Verify file was loaded
 		val, _ := cfg.Get("test")
 		checkEqual(t, val, "value")
 	})
@@ -287,13 +271,11 @@ func TestFileDiscovery(t *testing.T) {
 	t.Run("DiscoveryPrecedence", func(t *testing.T) {
 		tmpDir := t.TempDir()
 
-		// Create multiple config files
 		cliFile := filepath.Join(tmpDir, "cli.toml")
 		envFile := filepath.Join(tmpDir, "env.toml")
 		writeTestFile(t, cliFile, []byte(`test = "clifile"`), 0644)
 		writeTestFile(t, envFile, []byte(`test = "envfile"`), 0644)
 
-		// CLI should take precedence over env
 		t.Setenv("MYAPP_CONFIG", envFile)
 
 		opts := DefaultDiscoveryOptions("myapp")
@@ -318,7 +300,6 @@ func TestBuilderWithTypedValidator(t *testing.T) {
 		Port int `toml:"port"`
 	}
 
-	// Case 1: Valid configuration
 	t.Run("ValidTyped", func(t *testing.T) {
 		target := &Cfg{Port: 8080}
 		validator := func(c *Cfg) error {
@@ -336,7 +317,6 @@ func TestBuilderWithTypedValidator(t *testing.T) {
 		mustNoError(t, err)
 	})
 
-	// Case 2: Invalid configuration
 	t.Run("InvalidTyped", func(t *testing.T) {
 		target := &Cfg{Port: 80}
 		validator := func(c *Cfg) error {
@@ -357,7 +337,6 @@ func TestBuilderWithTypedValidator(t *testing.T) {
 		checkErrorContains(t, err, "typed configuration validation failed: port too low")
 	})
 
-	// Case 3: Mismatched validator signature
 	t.Run("MismatchedSignature", func(t *testing.T) {
 		target := &Cfg{}
 		validator := func(c *struct{ Name string }) error { // Different type

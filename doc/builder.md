@@ -19,9 +19,6 @@ only when other loading and validation succeeds.
 | `WithValidator(fn)` | Build-time validation using Config accessors |
 | `WithTypedValidator(func(*T) error)` | Build-time validation of the target snapshot |
 
-Only TOML tags and file format are supported. WithTagName accepts `toml`;
-WithFileFormat accepts `toml` or `auto`. JSON/YAML modes are removed.
-
 Use a builder from one goroutine during initialization. Runtime updates go through
 Config methods. `AsStruct` returns independent snapshots and never mutates the
 original target after Build. Validators run during Build, not on every later Set
