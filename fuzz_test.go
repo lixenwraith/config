@@ -3,8 +3,11 @@ package config
 import (
 	"os"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"testing"
+
+	"github.com/lixenwraith/toml"
 )
 
 type fuzzTarget struct {
@@ -18,6 +21,10 @@ type fuzzTarget struct {
 	Sub   struct {
 		Level string `toml:"level"`
 	} `toml:"sub"`
+	Items []struct {
+		Name string `toml:"name"`
+		N    int64  `toml:"n"`
+	} `toml:"items"`
 }
 
 // Arguments never panic the parser, and what a load accepts decodes
@@ -36,14 +43,22 @@ func FuzzLoadCLI(f *testing.F) {
 	})
 }
 
-// File contents never panic the loader, and what LoadFile accepts decodes
+// File contents never panic the loader, what LoadFile accepts decodes, and its
+// save loads back as the same values, unless a comment can hide text
 func FuzzLoadFile(f *testing.F) {
-	for _, s := range []string{"name = \"x\"\nport = 1", "tags = \"a,b\"\n[sub]\nlevel = \"debug\"", "ids = [1, 2]\n[meta]\nk = \"v\"", "on = true # c\r\n"} {
+	for _, s := range []string{"name = \"x\"\nport = 1", "tags = \"a,b\"\n[sub]\nlevel = \"debug\"", "ids = [1, 2]\n[meta]\nk = \"v\"", "on = true # c\r\n",
+		"# head\n\nport = 1.0 # one\nx.y = 2\nsub = { level = \"a\" }\n\n[meta]\n\"q k\" = \"v\"\n",
+		"# first\n[[items]]\nname = \"a\" # a\nn = 1\n\n[[items]]\nname = \"b\"\nextra = true\n"} {
 		f.Add([]byte(s))
 	}
 	// One file and one Config per worker: each LoadFile replaces the file source
-	path := filepath.Join(f.TempDir(), "c.toml")
-	cfg, err := NewBuilder().WithTarget(&fuzzTarget{}).Build()
+	dir := f.TempDir()
+	path, out := filepath.Join(dir, "c.toml"), filepath.Join(dir, "out.toml")
+	cfg, err := NewBuilder().WithTarget(&fuzzTarget{}).WithArgs(nil).Build()
+	if err != nil {
+		f.Fatal(err)
+	}
+	back, err := NewBuilder().WithTarget(&fuzzTarget{}).WithArgs(nil).Build()
 	if err != nil {
 		f.Fatal(err)
 	}
@@ -54,8 +69,21 @@ func FuzzLoadFile(f *testing.F) {
 		if cfg.LoadFile(path) != nil {
 			return
 		}
-		if _, err := cfg.AsStruct(); err != nil {
+		loaded, err := cfg.AsStruct()
+		if err != nil {
 			t.Fatalf("accepted %q, then: %v", data, err)
+		}
+		if _, err := toml.Format(data); err != nil {
+			return
+		}
+		if err := cfg.Save(out); err != nil {
+			t.Fatalf("loaded %q, then its save: %v", data, err)
+		}
+		if err := back.LoadFile(out); err != nil {
+			t.Fatalf("saved %q, then its load: %v", data, err)
+		}
+		if saved, _ := back.AsStruct(); !reflect.DeepEqual(saved, loaded) {
+			t.Fatalf("saved %q reads %+v, not %+v", data, saved, loaded)
 		}
 	})
 }

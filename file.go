@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"math"
 	"net"
 	"net/url"
@@ -130,26 +131,12 @@ func openConfig(path string) (*os.File, error) {
 	return os.OpenFile(path, os.O_RDONLY|openNonBlock, 0)
 }
 
-func parseFile(snapshot *fileSnapshot) (map[string]any, []string, error) {
+func parseFile(snapshot *fileSnapshot) (map[string]any, error) {
 	root, err := toml.NewParser(snapshot.data).Parse()
 	if err != nil {
-		return nil, nil, wrapError(ErrDecode, fmt.Errorf("failed to parse TOML: %w", err))
+		return nil, wrapError(ErrDecode, fmt.Errorf("failed to parse TOML: %w", err))
 	}
-	var comments []string
-	lexer := toml.NewLexer(snapshot.data)
-	for {
-		token := lexer.NextToken()
-		if token.Type == toml.TokenEOF {
-			break
-		}
-		if token.Type == toml.TokenError {
-			return nil, nil, wrapError(ErrDecode, fmt.Errorf("%s", token.Literal))
-		}
-		if token.Type == toml.TokenComment {
-			comments = append(comments, token.Literal)
-		}
-	}
-	return root, comments, nil
+	return root, nil
 }
 
 func (c *Config) loadFile(path string) error {
@@ -160,13 +147,13 @@ func (c *Config) loadFile(path string) error {
 	if err != nil {
 		return err
 	}
-	root, comments, err := parseFile(snapshot)
+	root, err := parseFile(snapshot)
 	if err != nil {
 		return err
 	}
 	c.mutex.Lock()
 	defer c.mutex.Unlock()
-	if err := c.applyFileLocked(root, comments, path); err != nil {
+	if err := c.applyFileLocked(root, snapshot.data, path); err != nil {
 		return err
 	}
 	if c.watcher != nil && c.watcher.filePath != path {
@@ -176,7 +163,7 @@ func (c *Config) loadFile(path string) error {
 	return nil
 }
 
-func (c *Config) applyFileLocked(root map[string]any, comments []string, path string, guard ...func() error) error {
+func (c *Config) applyFileLocked(root map[string]any, data []byte, path string, guard ...func() error) error {
 	values := make(map[string]any)
 	for registered := range c.items {
 		var current any = root
@@ -198,14 +185,14 @@ func (c *Config) applyFileLocked(root map[string]any, comments []string, path st
 	if err := c.replaceSourceLocked(SourceFile, values, guard...); err != nil {
 		return err
 	}
-	c.configFilePath, c.fileComments = path, comments
+	c.configFilePath, c.loadedFile = path, data
 	c.fileGeneration++
 	return nil
 }
 
-// Save writes registered effective values as TOML. Comments from the loaded file
-// are retained as a preamble; their original positions and whitespace are not.
-// A file its own load would refuse is never written.
+// Save writes the registered effective values as TOML, each as its default's type.
+// With a file loaded it edits that file's text, so its comments, layout and
+// unregistered keys stay; a file its own load would refuse is never written.
 func (c *Config) Save(path string) error { return c.save(path, "") }
 func (c *Config) SaveSource(path string, source Source) error {
 	if !validSource(source) {
@@ -215,39 +202,80 @@ func (c *Config) SaveSource(path string, source Source) error {
 }
 func (c *Config) save(path string, source Source) error {
 	c.mutex.RLock()
-	nested := c.nestedLocked(source)
-	comments := slices.Clone(c.fileComments)
-	limit := c.fileSettingsLocked().limit()
+	saved, err := c.savedLocked(source)
+	loaded, limit := c.loadedFile, c.fileSettingsLocked().limit()
 	c.mutex.RUnlock()
-	data, err := marshalConfig(nested)
+	var data []byte
+	if err == nil && loaded == nil {
+		data, err = marshalSaved(saved)
+	} else if err == nil {
+		data, err = editSaved(loaded, saved)
+	}
+	if err == nil {
+		// Format refuses a comment holding a rune that can hide text, and text
+		// that would not parse
+		_, err = toml.Format(data)
+	}
 	if err != nil {
-		return err
-	}
-	var doc []byte
-	for _, comment := range comments {
-		doc = append(append(append(doc, '#'), comment...), '\n')
-	}
-	// Format refuses a comment holding a rune that can hide text, and a result
-	// that would not read back as the values
-	if doc, err = toml.Format(append(doc, data...)); err != nil {
 		return wrapError(ErrFileFormat, err)
 	}
-	if int64(len(doc)) > limit {
+	if int64(len(data)) > limit {
 		return wrapError(ErrFileFormat, fmt.Errorf("config would exceed maximum size %d", limit))
 	}
-	return atomicWriteFile(path, doc)
+	return atomicWriteFile(path, data)
 }
 
-func marshalConfig(value any) ([]byte, error) {
-	normalized, err := fileValue(reflect.ValueOf(value), 0)
-	if err != nil {
-		return nil, wrapError(ErrFileFormat, err)
+// savedLocked gives each registered path the value source holds, as a file holds
+// it and in its default's type, so the text "9090" saves as 9090; nil for none
+func (c *Config) savedLocked(source Source) (map[string]any, error) {
+	saved := make(map[string]any, len(c.items))
+	for path, item := range c.items {
+		value, ok := sourceValue(item, source)
+		if !ok || value == nil {
+			saved[path] = nil
+			continue
+		}
+		value, err := typedValue(item, value)
+		if err == nil {
+			value, err = fileValue(reflect.ValueOf(value), 0)
+		}
+		if err != nil {
+			return nil, fmt.Errorf("%s: %w", path, err)
+		}
+		saved[path] = value
 	}
-	data, err := toml.Marshal(normalized)
-	if err != nil {
-		return nil, wrapError(ErrFileFormat, err)
+	return saved, nil
+}
+
+func marshalSaved(saved map[string]any) ([]byte, error) {
+	nested := make(map[string]any)
+	for path, value := range saved {
+		if value != nil {
+			setNestedValue(nested, path, value)
+		}
 	}
-	return data, nil
+	return toml.Marshal(nested)
+}
+
+// editSaved sets each registered path in the loaded text to its saved value, in
+// path order, and deletes one without; what no path names stays as written
+func editSaved(loaded []byte, saved map[string]any) ([]byte, error) {
+	doc, err := toml.ParseDocument(loaded)
+	if err != nil {
+		return nil, err
+	}
+	for _, path := range slices.Sorted(maps.Keys(saved)) {
+		key := toml.Key(strings.Split(path, "."))
+		if saved[path] != nil {
+			err = doc.Set(key, saved[path])
+		} else if _, err = doc.Delete(key); err != nil {
+			err = fmt.Errorf("delete %s: %w", key, err)
+		}
+		if err != nil {
+			return nil, err
+		}
+	}
+	return doc.Bytes(), nil
 }
 
 func fileValue(v reflect.Value, depth int) (any, error) {

@@ -198,7 +198,7 @@ func (w *watcher) checkAndReload(c *Config) {
 		}
 		return
 	}
-	root, comments, err := parseFile(snapshot)
+	root, err := parseFile(snapshot)
 	if err != nil {
 		w.notifyWatchers(EventReloadError + ":" + err.Error())
 		w.handled = key
@@ -217,7 +217,7 @@ func (w *watcher) checkAndReload(c *Config) {
 	for path, item := range c.items {
 		old[path] = item.currentValue
 	}
-	if err := c.applyFileLocked(root, comments, w.filePath, ctx.Err); err != nil {
+	if err := c.applyFileLocked(root, snapshot.data, w.filePath, ctx.Err); err != nil {
 		if errors.Is(err, context.DeadlineExceeded) {
 			w.notifyTimeout(key)
 		} else {

@@ -37,21 +37,23 @@ func (c *Config) unmarshal(source Source, target any, basePath ...string) error 
 func (c *Config) nestedLocked(source Source) map[string]any {
 	nested := make(map[string]any)
 	for path, item := range c.items {
-		var value any
-		var ok bool
-		switch source {
-		case "":
-			value, ok = item.currentValue, true
-		case SourceDefault:
-			value, ok = item.defaultValue, true
-		default:
-			value, ok = item.values[source]
-		}
-		if ok {
+		if value, ok := sourceValue(item, source); ok {
 			setNestedValue(nested, path, value)
 		}
 	}
 	return nested
+}
+
+// sourceValue is what source holds for item, "" naming the effective value
+func sourceValue(item configItem, source Source) (any, bool) {
+	switch source {
+	case "":
+		return item.currentValue, true
+	case SourceDefault:
+		return item.defaultValue, true
+	}
+	value, ok := item.values[source]
+	return value, ok
 }
 
 // setNestedValue sets a dot-notation path in a nested map; registered paths

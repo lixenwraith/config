@@ -46,7 +46,7 @@ type Config struct {
 	securityOpts   *SecurityOptions
 	mutex          sync.RWMutex
 	options        LoadOptions
-	fileComments   []string
+	loadedFile     []byte // the last file loaded, whose text a save edits
 	fileGeneration uint64 // invalidates staged watcher reloads
 	version        atomic.Int64
 	structCache    *structCache

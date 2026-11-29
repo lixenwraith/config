@@ -248,6 +248,26 @@ func TestSaveCommentsPermissionsAndFailure(t *testing.T) {
 	}
 }
 
+// A save edits the loaded file's text: a value is written again where it stands,
+// in its default's type, a missing key joins its table, and every comment, blank
+// line and unregistered key stays as written
+func TestSaveEditsTheLoadedFile(t *testing.T) {
+	src := "# service\n\n[server]\n# the port\nport    = 8080 # inline\nextra = \"kept\"\n\n# end\n"
+	path := filepath.Join(t.TempDir(), "c.toml")
+	writeTestFile(t, path, []byte(src), 0600)
+	c := New()
+	mustNoError(t, c.Register("server.port", 0))
+	mustNoError(t, c.Register("server.host", "localhost"))
+	mustNoError(t, c.Register("log.level", "info"))
+	mustNoError(t, c.LoadFile(path))
+	mustNoError(t, c.LoadCLI([]string{"--server.port=9090"}))
+	mustNoError(t, c.Save(path))
+	want := "# service\n\n[server]\n# the port\nport    = 9090 # inline\nextra = \"kept\"\nhost = \"localhost\"\n\n[log]\nlevel = \"info\"\n\n# end\n"
+	if got, _ := os.ReadFile(path); string(got) != want {
+		t.Fatalf("saved\n%s\nwant\n%s", got, want)
+	}
+}
+
 // A save never writes what its own load refuses: a zero network value, or more
 // bytes than the load's limit
 func TestSaveWritesWhatLoadReads(t *testing.T) {

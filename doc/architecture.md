@@ -22,9 +22,9 @@ The watcher additionally verifies cancellation, timeout and generation at commit
 One worker owns fingerprint/debounce state. Subscriber send/close operations share a
 mutex; stop does not wait for that worker while holding the Config mutex.
 
-Save normalizes atomic application values to TOML strings and marshals them under
-the comment text lexer tokens captured at load. toml's Format then checks the whole,
-refusing a comment that can hide text and a result that would read otherwise, and
-the size limit applies, before a temporary file is written, synced and renamed. The
-codec owns syntax, while Config owns source precedence, snapshot isolation and live
-reload publication.
+Save converts each value to its default's type and atomic values to TOML strings.
+It sets them in a toml Document of the last loaded file's bytes, which a load keeps,
+or marshals them when none is loaded. toml's Format then checks the text, refusing
+a comment that can hide text, and the size limit applies, before a temporary file
+is written, synced and renamed. The codec owns syntax and layout, while Config owns
+source precedence, snapshot isolation and live reload publication.

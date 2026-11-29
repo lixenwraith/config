@@ -73,8 +73,9 @@ mutate that caller-owned object.
 - Every value, default, option and clone owns its containers; `AsStruct` returns
   snapshots, never live objects.
 - A file is read up to MaxFileSize, DefaultMaxFileSize (10 MiB) unless set. A save
-  keeps the loaded comments as a preamble, the file's mode (0600 for a new one) and
-  only registered paths, and writes nothing its own load would refuse.
+  edits the loaded file's text in place, keeping its comments, layout and the keys
+  no registration names, keeps the file's mode (0600 for a new one), and writes
+  nothing its own load would refuse.
 
 ## Watching
 
