@@ -248,7 +248,7 @@ func decodeInto(data any, dst reflect.Value, depth int) error {
 			seen[key] = true
 			if v, ok := m[key]; ok {
 				if err := decodeInto(v, dst.Field(i), depth+1); err != nil {
-					return fmt.Errorf("%s: %w", key, err)
+					return fmt.Errorf("%s: %w", toml.Key{key}, err)
 				}
 			}
 		}
@@ -264,7 +264,7 @@ func decodeInto(data any, dst reflect.Value, depth int) error {
 		for key, value := range m {
 			v := reflect.New(dst.Type().Elem()).Elem()
 			if err := decodeInto(value, v, depth+1); err != nil {
-				return fmt.Errorf("%s: %w", key, err)
+				return fmt.Errorf("%s: %w", toml.Key{key}, err) // spelled as a file would, control runes escaped
 			}
 			next.SetMapIndex(reflect.ValueOf(key).Convert(dst.Type().Key()), v)
 		}
@@ -331,7 +331,7 @@ func valueless(kind string, err error) error {
 func textList(defaultValue, value any) any {
 	s, ok := value.(string)
 	t := reflect.TypeOf(defaultValue)
-	if !ok || t == nil || t == ipType || t.Kind() != reflect.Slice && t.Kind() != reflect.Array || t.Elem().Kind() == reflect.Uint8 {
+	if !ok || t == nil || t == ipType || t.Kind() != reflect.Slice && t.Kind() != reflect.Array {
 		return value
 	}
 	parts := []any{}

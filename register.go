@@ -145,7 +145,7 @@ func (c *Config) Unregister(path string) error {
 			}
 		}
 		if !hasChildren {
-			return wrapError(ErrPathNotRegistered, fmt.Errorf("path not registered: %s", path))
+			return wrapError(ErrPathNotRegistered, fmt.Errorf("path not registered: %q", path))
 		}
 	}
 

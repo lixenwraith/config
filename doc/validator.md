@@ -19,5 +19,6 @@ snapshot when those constraints must hold after reconfiguration.
 Helpers include Port, Positive, NonNegative, IPAddress, IPv4Address, IPv6Address,
 URLPath, OneOf, Range, Pattern and NonEmpty. Pattern compiles its expression when the
 validator is created and panics on an invalid expression. Network validators allow
-the documented empty/unspecified defaults. Use errors.Is with ErrValidation,
-ErrTypeMismatch and ErrDecode to handle failures.
+the documented empty/unspecified defaults. An error quotes the string it echoes,
+control runes escaped. Use errors.Is with ErrValidation, ErrTypeMismatch and
+ErrDecode to handle failures.

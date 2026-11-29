@@ -94,7 +94,7 @@ func (c *Config) SetPrecedence(sources ...Source) error {
 
 	for _, s := range sources {
 		if _, valid := required[s]; !valid {
-			return wrapError(ErrTypeMismatch, fmt.Errorf("invalid source: %s", s))
+			return wrapError(ErrTypeMismatch, fmt.Errorf("invalid source: %q", s))
 		}
 		required[s] = true
 	}
@@ -202,7 +202,7 @@ func (c *Config) SetSource(source Source, path string, value any) error {
 func (c *Config) setSourceLocked(source Source, path string, value any) error {
 	item, registered := c.items[path]
 	if !registered {
-		return wrapError(ErrPathNotRegistered, fmt.Errorf("path %s is not registered", path))
+		return wrapError(ErrPathNotRegistered, fmt.Errorf("path %q is not registered", path))
 	}
 
 	if str, ok := value.(string); ok && len(str) > MaxValueSize {

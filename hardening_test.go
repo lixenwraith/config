@@ -338,16 +338,18 @@ func TestRegistrationAndRequiredContracts(t *testing.T) {
 }
 
 // A string from a file or a map is one list entry, as a pattern or a DN may
-// hold commas; environment and command-line text splits at commas
+// hold commas; environment and command-line text splits at commas, a byte list's too
 func TestOnlyTextSourcesSplitLists(t *testing.T) {
 	type C struct {
 		Patterns []string `toml:"patterns"`
 		Hosts    []string `toml:"hosts"`
 		Tags     []string `toml:"tags"`
+		Key      []byte   `toml:"key"`
 	}
 	path := filepath.Join(t.TempDir(), "c.toml")
 	writeTestFile(t, path, []byte(`patterns = "password=\\S{8,64}"`+"\n"), 0600)
 	t.Setenv("ZZ_HOSTS", "a,b")
+	t.Setenv("ZZ_KEY", "1,2,255")
 	cfg, err := NewBuilder().WithTarget(&C{}).WithEnvPrefix("ZZ_").WithArgs([]string{"--tags=x,y"}).WithFile(path).Build()
 	if err != nil {
 		t.Fatal(err)
@@ -355,7 +357,8 @@ func TestOnlyTextSourcesSplitLists(t *testing.T) {
 	v, err := cfg.AsStruct()
 	got := v.(*C)
 	if err != nil || !reflect.DeepEqual(got.Patterns, []string{`password=\S{8,64}`}) ||
-		!reflect.DeepEqual(got.Hosts, []string{"a", "b"}) || !reflect.DeepEqual(got.Tags, []string{"x", "y"}) {
+		!reflect.DeepEqual(got.Hosts, []string{"a", "b"}) || !reflect.DeepEqual(got.Tags, []string{"x", "y"}) ||
+		!reflect.DeepEqual(got.Key, []byte{1, 2, 255}) {
 		t.Fatalf("%+v %v", got, err)
 	}
 	var m C
@@ -381,6 +384,25 @@ func TestConversionErrorsOmitValues(t *testing.T) {
 				t.Fatalf("err = %v", err)
 			}
 		})
+	}
+}
+
+// An error quotes the text it echoes, so a control rune from a source reaches a
+// log or a terminal escaped
+func TestErrorsQuoteWhatTheyEcho(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "c.toml")
+	writeTestFile(t, path, []byte("[labels]\n\"\\u001b[2J\" = \"x\"\n"), 0600)
+	c := New()
+	mustNoError(t, c.Register("labels", map[string]int{}))
+	for _, err := range []error{
+		c.LoadFile(path),
+		c.Set("\x1b[2J", 1),
+		IPAddress("\x1b[2J"),
+		OneOf("a", "b")("\x1b[2J"),
+	} {
+		if err == nil || strings.ContainsRune(err.Error(), 0x1b) {
+			t.Fatalf("err = %q", err)
+		}
 	}
 }
 

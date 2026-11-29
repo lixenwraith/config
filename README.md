@@ -65,7 +65,8 @@ mutate that caller-owned object.
   environment and command-line text splits at commas; a string from a file,
   `Set` or `ScanMap` is one element, since those have native arrays and a pattern
   may hold a comma. Boolean to string conversion uses `true`/`false`.
-  Conversion errors name the path, never the value. There are no user decode hooks or automatic
+  Conversion errors name the path, never the value; a key from a file is spelled
+  as TOML would, control runes escaped. There are no user decode hooks or automatic
   `encoding.TextUnmarshaler` calls.
 - Setters and source loads reject values incompatible with registered defaults
   immediately. Check their errors. Untyped nil defaults leave the value type open;
