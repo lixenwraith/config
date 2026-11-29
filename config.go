@@ -11,30 +11,31 @@ import (
 	"sync/atomic"
 )
 
-// configItem holds configuration values from different sources
 type configItem struct {
 	required     bool
+	envName      string // the variable LoadEnv reads, in place of the transform's name
 	defaultValue any
-	values       map[Source]any // Values from each source
-	currentValue any            // Computed value based on precedence
+	values       map[Source]any
+	currentValue any // the first value in precedence order
 }
 
-// structCache manages the typed representation of configuration
+// structCache holds AsStruct's last decode while version matches the Config's
 type structCache struct {
-	target     any          // User-provided struct pointer
-	targetType reflect.Type // Cached type for validation
-	snapshot   any          // Immutable cached result; callers receive copies
+	target     any // the caller's struct, written once by Build
+	targetType reflect.Type
+	snapshot   any // never handed out: AsStruct returns copies
 	prefix     string
-	version    int64 // Version for invalidation
-	populated  bool  // Whether cache is valid
+	version    int64
+	populated  bool
 	mu         sync.RWMutex
 }
 
-// SecurityOptions for enhanced file loading security
+// SecurityOptions are the checks LoadFile and the watcher apply to the file they
+// read; Save keeps to MaxFileSize too
 type SecurityOptions struct {
-	PreventPathTraversal bool  // Prevent ../ in paths
-	EnforceFileOwnership bool  // Unix only: ensure file owned by current user
-	MaxFileSize          int64 // Maximum config file size (0 = no limit)
+	PreventPathTraversal bool  // refuse a relative path climbing above the working directory
+	EnforceFileOwnership bool  // Unix only: refuse another user's file, or one every user can write
+	MaxFileSize          int64 // bytes; zero for DefaultMaxFileSize
 }
 
 // Config manages application configuration. It can be used in two primary ways:
@@ -42,55 +43,37 @@ type SecurityOptions struct {
 // 2. As a source for typed structs, populated via Scan() or AsStruct()
 type Config struct {
 	items          map[string]configItem
-	tagName        string
-	fileFormat     string // Separate from tagName: toml or auto
 	securityOpts   *SecurityOptions
 	mutex          sync.RWMutex
-	options        LoadOptions    // Current load options
-	fileData       map[string]any // Cached file data
+	options        LoadOptions
 	fileComments   []string
-	fileGeneration uint64         // Invalidates staged watcher reloads
-	envData        map[string]any // Cached env data
-	cliData        map[string]any // Cached CLI data
+	fileGeneration uint64 // invalidates staged watcher reloads
 	version        atomic.Int64
 	structCache    *structCache
-
-	// CLI paths that matched no registered path (reset on each CLI load)
-	unknownCLIKeys []string
-
-	// File watching support
+	unknownCLIKeys []string // the last CLI load's unregistered paths and strays
 	watcher        *watcher
-	configFilePath string // Track loaded file path
+	configFilePath string
 }
 
-// New creates and initializes a new Config instance
 func New() *Config {
 	return &Config{
-		items:      make(map[string]configItem),
-		tagName:    FormatTOML,
-		fileFormat: FormatAuto,
-		options:    DefaultLoadOptions(),
-		fileData:   make(map[string]any),
-		envData:    make(map[string]any),
-		cliData:    make(map[string]any),
+		items:   make(map[string]configItem),
+		options: DefaultLoadOptions(),
 	}
 }
 
-// NewWithOptions creates a new Config instance with custom load options
 func NewWithOptions(opts LoadOptions) *Config {
 	c := New()
 	c.options = cloneLoadOptions(opts)
 	return c
 }
 
-// SetLoadOptions updates the load options and recomputes current values
+// SetLoadOptions replaces the load options and recomputes every effective value
 func (c *Config) SetLoadOptions(opts LoadOptions) {
 	c.mutex.Lock()
 	defer c.mutex.Unlock()
 
 	c.options = cloneLoadOptions(opts)
-
-	// Recompute all current values based on new precedence
 	for path, item := range c.items {
 		item.currentValue = c.computeValue(item)
 		c.items[path] = item
@@ -98,10 +81,10 @@ func (c *Config) SetLoadOptions(opts LoadOptions) {
 	c.invalidateCache()
 }
 
-// SetPrecedence updates source precedence with validation
+// SetPrecedence orders the sources, first wins; SourceDefault is appended when
+// missing, and each path whose effective value changes is notified
 func (c *Config) SetPrecedence(sources ...Source) error {
 	sources = slices.Clone(sources)
-	// Validate all required sources present
 	required := map[Source]bool{
 		SourceDefault: false,
 		SourceFile:    false,
@@ -111,12 +94,11 @@ func (c *Config) SetPrecedence(sources ...Source) error {
 
 	for _, s := range sources {
 		if _, valid := required[s]; !valid {
-			return wrapError(ErrNotConfigured, fmt.Errorf("invalid source: %s", s))
+			return wrapError(ErrTypeMismatch, fmt.Errorf("invalid source: %q", s))
 		}
 		required[s] = true
 	}
 
-	// Ensure SourceDefault is included
 	if !required[SourceDefault] {
 		sources = append(sources, SourceDefault)
 	}
@@ -124,22 +106,18 @@ func (c *Config) SetPrecedence(sources ...Source) error {
 	c.mutex.Lock()
 	defer c.mutex.Unlock()
 
-	// Check if precedence actually changed
 	oldPrecedence := c.options.Sources
 	if reflect.DeepEqual(oldPrecedence, sources) {
-		return nil // No change needed
+		return nil
 	}
 
-	// Track value changes before updating precedence
 	oldValues := make(map[string]any)
 	for path, item := range c.items {
 		oldValues[path] = item.currentValue
 	}
 
-	// Update precedence
 	c.options.Sources = sources
 
-	// Recompute values and track changes
 	changedPaths := make([]string, 0)
 	for path, item := range c.items {
 		item.currentValue = c.computeValue(item)
@@ -149,7 +127,6 @@ func (c *Config) SetPrecedence(sources ...Source) error {
 		c.items[path] = item
 	}
 
-	// Notify watchers of precedence change
 	if c.watcher != nil && len(changedPaths) > 0 {
 		for _, path := range changedPaths {
 			c.watcher.notifyWatchers(fmt.Sprintf("%s:%s", EventPrecedenceChanged, path))
@@ -160,7 +137,6 @@ func (c *Config) SetPrecedence(sources ...Source) error {
 	return nil
 }
 
-// GetPrecedence returns current source precedence
 func (c *Config) GetPrecedence() []Source {
 	c.mutex.RLock()
 	defer c.mutex.RUnlock()
@@ -170,24 +146,7 @@ func (c *Config) GetPrecedence() []Source {
 	return result
 }
 
-// SetFileFormat sets the expected format for configuration files
-// Use "auto" to detect based on file extension
-func (c *Config) SetFileFormat(format string) error {
-	switch format {
-	case FormatTOML, FormatAuto:
-		// Valid formats
-	default:
-		return wrapError(ErrFileFormat, fmt.Errorf("unsupported file format %q, must be one of: toml, auto", format))
-	}
-
-	c.mutex.Lock()
-	defer c.mutex.Unlock()
-
-	c.fileFormat = format
-	return nil
-}
-
-// SetSecurityOptions configures security checks for file loading
+// SetSecurityOptions applies to the next load and makes a pending watcher reload stale
 func (c *Config) SetSecurityOptions(opts SecurityOptions) {
 	c.mutex.Lock()
 	defer c.mutex.Unlock()
@@ -195,7 +154,7 @@ func (c *Config) SetSecurityOptions(opts SecurityOptions) {
 	c.fileGeneration++
 }
 
-// Get retrieves a configuration value using the path and indicator if the path was registered
+// Get returns a copy of path's effective value and whether path is registered
 func (c *Config) Get(path string) (any, bool) {
 	c.mutex.RLock()
 	defer c.mutex.RUnlock()
@@ -208,7 +167,8 @@ func (c *Config) Get(path string) (any, bool) {
 	return cloneOwned(item.currentValue), true
 }
 
-// GetSource retrieves a value from a specific source
+// GetSource returns a copy of path's value from source; SourceDefault gives the
+// registered default
 func (c *Config) GetSource(path string, source Source) (any, bool) {
 	c.mutex.RLock()
 	defer c.mutex.RUnlock()
@@ -225,17 +185,14 @@ func (c *Config) GetSource(path string, source Source) (any, bool) {
 	return cloneOwned(val), exists
 }
 
-// Set updates a configuration value for the given path
-// It sets the value in the highest priority source from the configured Sources
-// By default, this is SourceCLI. Returns an error if the path is not registered
-// To set a value in a specific source, use SetSource instead
+// Set writes value to the first source in precedence, SourceCLI by default;
+// the next load of that source replaces it
 func (c *Config) Set(path string, value any) error {
 	c.mutex.Lock()
 	defer c.mutex.Unlock()
 	return c.setSourceLocked(c.options.Sources[0], path, value)
 }
 
-// SetSource sets a value for a specific source
 func (c *Config) SetSource(source Source, path string, value any) error {
 	c.mutex.Lock()
 	defer c.mutex.Unlock()
@@ -245,7 +202,7 @@ func (c *Config) SetSource(source Source, path string, value any) error {
 func (c *Config) setSourceLocked(source Source, path string, value any) error {
 	item, registered := c.items[path]
 	if !registered {
-		return wrapError(ErrPathNotRegistered, fmt.Errorf("path %s is not registered", path))
+		return wrapError(ErrPathNotRegistered, fmt.Errorf("path %q is not registered", path))
 	}
 
 	if str, ok := value.(string); ok && len(str) > MaxValueSize {
@@ -284,23 +241,11 @@ func (c *Config) setSourceLocked(source Source, path string, value any) error {
 	}
 	item.currentValue = c.computeValue(item)
 	c.items[path] = item
-
-	// Update source cache
-	switch source {
-	case SourceFile:
-		c.fileData[path] = value
-	case SourceEnv:
-		c.envData[path] = value
-	case SourceCLI:
-		c.cliData[path] = value
-		c.unknownCLIKeys = nil
-	}
-
-	c.invalidateCache() // Invalidate cache after changes
+	c.invalidateCache()
 	return nil
 }
 
-// GetSources returns all sources that have a value for the given path
+// GetSources returns copies of path's values, by the sources that set one
 func (c *Config) GetSources(path string) map[Source]any {
 	c.mutex.RLock()
 	defer c.mutex.RUnlock()
@@ -317,56 +262,42 @@ func (c *Config) GetSources(path string) map[Source]any {
 	return result
 }
 
-// Reset clears all non-default values and resets to defaults
+// Reset clears every source, leaving the registered defaults
 func (c *Config) Reset() {
 	c.mutex.Lock()
 	defer c.mutex.Unlock()
 
-	// Clear source caches
-	c.fileData = make(map[string]any)
-	c.envData = make(map[string]any)
-	c.cliData = make(map[string]any)
 	c.unknownCLIKeys = nil
 	c.fileGeneration++
-
-	// Reset all items to default values
 	for path, item := range c.items {
 		item.values = make(map[Source]any)
 		item.currentValue = item.defaultValue
 		c.items[path] = item
 	}
 
-	c.invalidateCache() // Invalidate cache after changes
+	c.invalidateCache()
 }
 
-// ResetSource clears all values from a specific source
 func (c *Config) ResetSource(source Source) {
 	c.mutex.Lock()
 	defer c.mutex.Unlock()
 
-	// Clear source cache
 	switch source {
 	case SourceFile:
-		c.fileData = make(map[string]any)
 		c.fileGeneration++
-	case SourceEnv:
-		c.envData = make(map[string]any)
 	case SourceCLI:
-		c.cliData = make(map[string]any)
 		c.unknownCLIKeys = nil
 	}
-
-	// Remove source values from all items
 	for path, item := range c.items {
 		delete(item.values, source)
 		item.currentValue = c.computeValue(item)
 		c.items[path] = item
 	}
 
-	c.invalidateCache() // Invalidate cache after changes
+	c.invalidateCache()
 }
 
-// AsStruct returns the populated struct if in type-aware mode
+// AsStruct decodes the effective values into a new copy of the target type
 func (c *Config) AsStruct() (any, error) {
 	c.mutex.RLock()
 	defer c.mutex.RUnlock()
@@ -395,9 +326,7 @@ func (c *Config) UnknownCLIKeys() []string {
 	return slices.Clone(c.unknownCLIKeys)
 }
 
-// computeValue determines the current value based on precedence
 func (c *Config) computeValue(item configItem) any {
-	// Check sources in precedence order
 	for _, source := range c.options.Sources {
 		if source == SourceDefault {
 			return item.defaultValue
@@ -406,12 +335,10 @@ func (c *Config) computeValue(item configItem) any {
 			return val
 		}
 	}
-
-	// No source had a value, use default
 	return item.defaultValue
 }
 
-// invalidateCache override Set methods to invalidate cache
+// invalidateCache moves the version AsStruct's cache is valid for
 func (c *Config) invalidateCache() {
 	c.version.Add(1)
 }

@@ -7,18 +7,17 @@ Options are copied. Custom transforms run outside Config locks and may inspect C
 
 Environment values are stored as strings and validated against registered types
 before any part of the replacement is published. Numbers use decimal text; durations
-use Go duration syntax; timestamps use RFC3339Nano-compatible text. Slices and arrays
-use comma-separated elements without an escaping convention. An empty variable is
-unset, so a template may leave one blank. Two paths whose names map to one set
-variable (`a.b_c` and `a_b.c` both to `APP_A_B_C`) fail the load. Values larger than
-MaxValueSize are rejected.
+use Go duration syntax; timestamps use RFC3339Nano-compatible text. Slices and
+arrays, byte lists too, use comma-separated elements without an escaping convention.
+An empty variable is unset, so a template may leave one blank. Two paths whose
+names map to one set variable (`a.b_c` and `a_b.c` both to `APP_A_B_C`) fail the
+load. Values larger than MaxValueSize are rejected.
 
-`RegisterWithEnv` and a struct field's `env` tag load an explicitly named variable
-during registration. Later `LoadEnv` calls use the configured transform/whitelist,
-so explicit registration-time mappings are not automatically repeated on reload.
+`RegisterWithEnv` and a struct field's `env` tag give a path its own variable,
+which every environment load reads in place of the transform's name: LoadEnv,
+Build and Quick. Registration reads no variable, and the whitelist still applies.
 
-`DiscoverEnv(prefix)` returns registered paths with present variable names.
-`ExportEnv(prefix)` returns formatted effective values that differ from defaults;
-it safely handles containers. It is diagnostic output, not a general lossless
-serialization format for maps, slices or strings containing delimiters. Use Save
-for round-trip persistence.
+`DiscoverEnv(prefix)` returns, by path, the name of each variable that is set.
+`ExportEnv(prefix)` returns the effective values that differ from their defaults,
+by the variable LoadEnv reads, formatted with `%v`: diagnostic output, not a
+lossless format for maps, slices or strings holding delimiters. Save round-trips.
