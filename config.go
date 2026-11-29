@@ -34,7 +34,7 @@ type structCache struct {
 // read; Save keeps to MaxFileSize too
 type SecurityOptions struct {
 	PreventPathTraversal bool  // refuse a relative path climbing above the working directory
-	EnforceFileOwnership bool  // Unix only: refuse another user's file, or one every user can write
+	EnforceFileOwnership bool  // Unix only: refuse another user's file, or one writable by its group or all
 	MaxFileSize          int64 // bytes; zero for DefaultMaxFileSize
 }
 
@@ -46,7 +46,7 @@ type Config struct {
 	securityOpts   *SecurityOptions
 	mutex          sync.RWMutex
 	options        LoadOptions
-	fileComments   []string
+	loadedFile     []byte // the last file loaded, whose text a save edits
 	fileGeneration uint64 // invalidates staged watcher reloads
 	version        atomic.Int64
 	structCache    *structCache
@@ -228,12 +228,8 @@ func (c *Config) setSourceLocked(source Source, path string, value any) error {
 	}
 	value = owned
 	if source == SourceDefault {
-		if item.defaultValue != nil {
-			target := reflect.New(reflect.TypeOf(item.defaultValue))
-			if err := decodeConfig(value, target.Interface()); err != nil {
-				return err
-			}
-			value = target.Elem().Interface()
+		if value, err = typedValue(item, value); err != nil {
+			return err
 		}
 		item.defaultValue = value
 	} else {

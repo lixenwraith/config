@@ -31,17 +31,19 @@ func TestOpenConfigNeverBlocks(t *testing.T) {
 	}
 }
 
-// An owned file every user can write is refused as another user's is
-func TestOwnershipRefusesWorldWritable(t *testing.T) {
+// An owned file its group or every user can write is refused as another user's is
+func TestOwnershipRefusesFilesOthersCanWrite(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "c.toml")
 	writeTestFile(t, path, []byte("value = 1\n"), 0600)
 	c := New()
 	mustNoError(t, c.Register("value", int64(0)))
 	c.SetSecurityOptions(SecurityOptions{EnforceFileOwnership: true})
-	mustNoError(t, os.Chmod(path, 0o666))
-	if err := c.LoadFile(path); !errors.Is(err, ErrFileAccess) {
-		t.Fatalf("loaded a world-writable file: %v", err)
+	for _, mode := range []os.FileMode{0o666, 0o664, 0o646} {
+		mustNoError(t, os.Chmod(path, mode))
+		if err := c.LoadFile(path); !errors.Is(err, ErrFileAccess) {
+			t.Fatalf("loaded a file of mode %o: %v", mode, err)
+		}
 	}
-	mustNoError(t, os.Chmod(path, 0o664))
+	mustNoError(t, os.Chmod(path, 0o644))
 	mustNoError(t, c.LoadFile(path))
 }

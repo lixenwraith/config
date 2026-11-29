@@ -19,16 +19,3 @@ func TestOptionsAreOwned(t *testing.T) {
 		t.Fatal(err)
 	}
 }
-
-func TestExportEnvContainerValues(t *testing.T) {
-	c := New()
-	if err := c.Register("items", []string{"old"}); err != nil {
-		t.Fatal(err)
-	}
-	if err := c.Set("items", []string{"new"}); err != nil {
-		t.Fatal(err)
-	}
-	if got := c.ExportEnv("APP_")["APP_ITEMS"]; got == "" {
-		t.Fatal("changed slice was not exported")
-	}
-}

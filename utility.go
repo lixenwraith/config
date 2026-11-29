@@ -175,12 +175,14 @@ func debugText(v any) string {
 // Dump writes the effective values to stdout as TOML
 func (c *Config) Dump() error {
 	c.mutex.RLock()
-	nestedData := c.nestedLocked("")
+	saved, err := c.savedLocked("")
 	c.mutex.RUnlock()
-
-	data, err := marshalConfig(nestedData)
 	if err != nil {
-		return err
+		return wrapError(ErrFileFormat, err)
+	}
+	data, err := marshalSaved(saved)
+	if err != nil {
+		return wrapError(ErrFileFormat, err)
 	}
 	_, err = os.Stdout.Write(data)
 	return err
@@ -192,7 +194,7 @@ func (c *Config) Clone() *Config {
 	defer c.mutex.RUnlock()
 	clone := NewWithOptions(c.options)
 	clone.configFilePath = c.configFilePath
-	clone.fileComments = append([]string(nil), c.fileComments...)
+	clone.loadedFile = c.loadedFile // never written into
 	clone.unknownCLIKeys = append([]string(nil), c.unknownCLIKeys...)
 	if c.securityOpts != nil {
 		opts := *c.securityOpts

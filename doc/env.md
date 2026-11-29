@@ -18,6 +18,8 @@ which every environment load reads in place of the transform's name: LoadEnv,
 Build and Quick. Registration reads no variable, and the whitelist still applies.
 
 `DiscoverEnv(prefix)` returns, by path, the name of each variable that is set.
-`ExportEnv(prefix)` returns the effective values that differ from their defaults,
-by the variable LoadEnv reads, formatted with `%v`: diagnostic output, not a
-lossless format for maps, slices or strings holding delimiters. Save round-trips.
+`ExportEnv(prefix)` gives each effective value that differs from its default as the
+variable LoadEnv reads and the text LoadEnv reads back as that value: a scalar, or a
+list's elements joined by commas. A value with no such text is left out: a table, a
+list holding a comma or a table, a list on a path whose default is untyped nil, an
+empty text, which reads as unset, and a NUL.

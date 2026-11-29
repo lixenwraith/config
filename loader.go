@@ -143,26 +143,58 @@ func (c *Config) DiscoverEnv(prefix string) map[string]string {
 	return discovered
 }
 
-// ExportEnv formats each effective value that differs from its default, by the
-// variable LoadEnv reads it from
+// ExportEnv gives each effective value that differs from its default as the
+// variable LoadEnv reads and the text it reads back; a value without one, as a
+// table, is left out
 func (c *Config) ExportEnv(prefix string) map[string]string {
 	c.mutex.RLock()
 	opts := cloneLoadOptions(c.options)
-	changed := make(map[string]any)
+	texts := make(map[string]string)
 	for path, item := range c.items {
-		if !reflect.DeepEqual(item.currentValue, item.defaultValue) {
-			changed[path] = item.currentValue
+		if text, ok := envText(item); ok {
+			texts[path] = text
 		}
 	}
 	c.mutex.RUnlock()
 	opts.EnvPrefix = prefix
 	exports := make(map[string]string)
 	for path, name := range c.envNames(opts) {
-		if value, ok := changed[path]; ok {
-			exports[name] = fmt.Sprintf("%v", value)
+		if text, ok := texts[path]; ok {
+			exports[name] = text
 		}
 	}
 	return exports
+}
+
+// envText is the text LoadEnv reads back as item's effective value when that
+// differs from the default: a scalar, or a list's scalars joined by commas, which
+// none may hold. Empty text reads as unset, and a variable holds no NUL.
+func envText(item configItem) (string, bool) {
+	value, err := typedValue(item, item.currentValue)
+	if err != nil || reflect.DeepEqual(value, item.defaultValue) {
+		return "", false
+	}
+	v, err := fileValue(reflect.ValueOf(value), 0)
+	list, isList := v.([]any)
+	if err != nil || isList && item.defaultValue == nil {
+		return "", false // a path without a type takes its text whole
+	}
+	if !isList {
+		list = []any{v}
+	}
+	parts := make([]string, len(list))
+	for i, x := range list {
+		switch x.(type) {
+		case nil, []any, map[string]any:
+			return "", false
+		}
+		parts[i] = fmt.Sprint(x)
+		if isList && strings.Contains(parts[i], ",") {
+			return "", false
+		}
+	}
+	text := strings.Join(parts, ",")
+	return text, text != "" && !strings.ContainsRune(text, 0)
 }
 
 // loadEnv replaces the environment source, so a variable unset since the last
