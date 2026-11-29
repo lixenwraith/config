@@ -5,22 +5,18 @@ settings. Build registers defaults, loads each configured source, checks require
 paths, runs Config validators and then typed validators. Missing files are nonfatal
 only when other loading and validation succeeds.
 
-| Option | Purpose |
-| --- | --- |
-| `WithDefaults(value)` | Explicit struct defaults |
-| `WithTarget(&value)` | Target type and fallback defaults; filled once by Build |
-| `WithPrefix("section")` | Prefix registered paths and the typed snapshot section |
-| `WithFile(path)` | TOML file; missing path can be watched for later creation |
-| `WithFileDiscovery(options)` | Search CLI, environment and configured directories |
-| `WithEnvPrefix`, `WithEnvTransform`, `WithEnvWhitelist` | Environment mapping |
-| `WithArgs(args)` | Explicit CLI input; nil disables it |
-| `WithSources(...)` | Source precedence; first wins |
-| `WithSecurityOptions(options)` | File traversal, owner and size checks |
-| `WithValidator(fn)` | Build-time validation using Config accessors |
-| `WithTypedValidator(func(*T) error)` | Build-time validation of the target snapshot |
-
-Only TOML tags and file format are supported. WithTagName accepts `toml`;
-WithFileFormat accepts `toml` or `auto`. JSON/YAML modes are removed.
+- `WithDefaults(value)`: explicit struct defaults
+- `WithTarget(&value)`: the target type and fallback defaults; Build fills it once
+- `WithPrefix("section")`: prefixes the registered paths and the snapshot's section
+- `WithFile(path)`: the TOML file; a missing one can be watched for its creation
+- `WithFileDiscovery(options)`: the CLI flag's file, else the variable's, else the
+  first found in the directories; the flag read leaves the arguments
+- `WithEnvPrefix`, `WithEnvTransform`, `WithEnvWhitelist`: environment names
+- `WithArgs(args)`: explicit CLI input; nil reads none
+- `WithSources(...)`: source precedence, first wins
+- `WithSecurityOptions(options)`: traversal, owner and size checks
+- `WithValidator(fn)`: build-time validation through Config accessors
+- `WithTypedValidator(func(*T) error)`: build-time validation of the target snapshot
 
 Use a builder from one goroutine during initialization. Runtime updates go through
 Config methods. `AsStruct` returns independent snapshots and never mutates the

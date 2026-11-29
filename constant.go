@@ -1,38 +1,26 @@
-// FILE: lixenwraith/config/constant.go
 package config
 
 import "time"
 
-// Timing constants for production use
+// Watch timing
 const (
-	SpinWaitInterval     = 5 * time.Millisecond
 	MinPollInterval      = 100 * time.Millisecond
-	ShutdownTimeout      = 100 * time.Millisecond
 	DefaultDebounce      = 500 * time.Millisecond
 	DefaultPollInterval  = time.Second
 	DefaultReloadTimeout = 5 * time.Second
 )
 
-// Network validation limits
+// Text lengths refused before an address, network or URL is parsed
 const (
-	MaxIPv6Length = 45   // Maximum IPv6 address string length
-	MaxCIDRLength = 49   // Maximum IPv6 CIDR string length
-	MaxURLLength  = 2048 // Maximum URL string length
+	MaxIPv6Length = 45
+	MaxCIDRLength = 49
+	MaxURLLength  = 2048
 	MinPortNumber = 1
 	MaxPortNumber = 65535
 )
 
-// File system permissions
-const (
-	DirPermissions  = 0755
-	FilePermissions = 0644
-)
-
-// Format identifiers
-const (
-	FormatTOML = "toml"
-	FormatAuto = "auto"
-)
+// DirPermissions is the mode of the directories Save creates
+const DirPermissions = 0755
 
 // Watch event types
 const (
@@ -47,10 +35,11 @@ const (
 const (
 	DefaultMaxWatchers = 100
 	WatchChannelBuffer = 10
-	MaxValueSize       = 1024 * 1024 // 1MB
+	MaxValueSize       = 1 << 20  // bytes of one string value
+	DefaultMaxFileSize = 10 << 20 // bytes of a file read or saved, unless SecurityOptions set others
 )
 
-// Network defaults
+// Unspecified addresses the IP validators accept
 const (
 	IPv4Any = "0.0.0.0"
 	IPv6Any = "::"

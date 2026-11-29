@@ -6,11 +6,13 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"net"
 	"net/url"
 	"os"
 	"path/filepath"
 	"reflect"
+	"slices"
 	"strings"
 	"time"
 
@@ -22,6 +24,14 @@ type fileSnapshot struct {
 	data   []byte
 	info   os.FileInfo
 	digest [32]byte
+}
+
+// limit is the most bytes a config file holds, read or saved
+func (s fileSettings) limit() int64 {
+	if s.security.MaxFileSize > 0 {
+		return s.security.MaxFileSize
+	}
+	return DefaultMaxFileSize
 }
 
 func (c *Config) fileSettingsLocked() fileSettings {
@@ -85,19 +95,19 @@ func readConfigFile(ctx context.Context, path string, opts fileSettings) (*fileS
 			return nil, err
 		}
 	}
-	limit := opts.security.MaxFileSize
-	if limit > 0 && info.Size() > limit {
+	limit := opts.limit()
+	if info.Size() > limit {
 		return nil, wrapError(ErrFileAccess, fmt.Errorf("config exceeds maximum size %d", limit))
 	}
 	var reader io.Reader = contextReader{ctx, file}
-	if limit > 0 && limit < int64(^uint64(0)>>1) {
+	if limit < math.MaxInt64 {
 		reader = io.LimitReader(reader, limit+1)
 	}
 	data, err := io.ReadAll(reader)
 	if err != nil {
 		return nil, err
 	}
-	if limit > 0 && int64(len(data)) > limit {
+	if int64(len(data)) > limit {
 		return nil, wrapError(ErrFileAccess, fmt.Errorf("config exceeds maximum size %d", limit))
 	}
 	after, err := file.Stat()
@@ -195,6 +205,7 @@ func (c *Config) applyFileLocked(root map[string]any, comments []string, path st
 
 // Save writes registered effective values as TOML. Comments from the loaded file
 // are retained as a preamble; their original positions and whitespace are not.
+// A file its own load would refuse is never written.
 func (c *Config) Save(path string) error { return c.save(path, "") }
 func (c *Config) SaveSource(path string, source Source) error {
 	if !validSource(source) {
@@ -205,19 +216,26 @@ func (c *Config) SaveSource(path string, source Source) error {
 func (c *Config) save(path string, source Source) error {
 	c.mutex.RLock()
 	nested := c.nestedLocked(source)
-	comments := append([]string(nil), c.fileComments...)
+	comments := slices.Clone(c.fileComments)
+	limit := c.fileSettingsLocked().limit()
 	c.mutex.RUnlock()
 	data, err := marshalConfig(nested)
 	if err != nil {
 		return err
 	}
-	var preamble strings.Builder
+	var doc []byte
 	for _, comment := range comments {
-		preamble.WriteByte('#')
-		preamble.WriteString(comment)
-		preamble.WriteByte('\n')
+		doc = append(append(append(doc, '#'), comment...), '\n')
 	}
-	return atomicWriteFile(path, append([]byte(preamble.String()), data...))
+	// Format refuses a comment holding a rune that can hide text, and a result
+	// that would not read back as the values
+	if doc, err = toml.Format(append(doc, data...)); err != nil {
+		return wrapError(ErrFileFormat, err)
+	}
+	if int64(len(doc)) > limit {
+		return wrapError(ErrFileFormat, fmt.Errorf("config would exceed maximum size %d", limit))
+	}
+	return atomicWriteFile(path, doc)
 }
 
 func marshalConfig(value any) ([]byte, error) {
@@ -262,6 +280,9 @@ func fileValue(v reflect.Value, depth int) (any, error) {
 		return ip.String(), nil
 	case ipNetType:
 		network := v.Interface().(net.IPNet)
+		if len(network.IP) == 0 {
+			return nil, nil // String's "<nil>" is no CIDR a load takes
+		}
 		return network.String(), nil
 	case urlType:
 		u := v.Interface().(url.URL)

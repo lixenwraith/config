@@ -1,4 +1,3 @@
-// FILE: lixenwraith/config/config_test.go
 package config
 
 import (
@@ -11,7 +10,6 @@ import (
 	"time"
 )
 
-// TestConfigCreation tests various config creation patterns
 func TestConfigCreation(t *testing.T) {
 	t.Run("NewWithDefaultOptions", func(t *testing.T) {
 		cfg := New()
@@ -38,7 +36,6 @@ func TestConfigCreation(t *testing.T) {
 	})
 }
 
-// TestPathRegistration tests path registration edge cases
 func TestPathRegistration(t *testing.T) {
 	tests := []struct {
 		name        string
@@ -78,7 +75,6 @@ func TestPathRegistration(t *testing.T) {
 	}
 }
 
-// TestComplexStructRegistration tests struct registration with various tag types
 func TestComplexStructRegistration(t *testing.T) {
 	type DatabaseConfig struct {
 		Host        string        `toml:"host" json:"db_host" yaml:"dbHost"`
@@ -113,7 +109,6 @@ func TestComplexStructRegistration(t *testing.T) {
 		err := cfg.RegisterStruct("", defaultConfig)
 		mustNoError(t, err)
 
-		// Verify paths registered with TOML tags
 		paths := cfg.GetRegisteredPaths("")
 		if !paths["name"] {
 			t.Errorf("paths[\"name\"] should be true")
@@ -140,25 +135,8 @@ func TestComplexStructRegistration(t *testing.T) {
 			t.Errorf("paths[\"metadata\"] should be true")
 		}
 
-		// Verify default values
 		val, _ := cfg.Get("db.timeout")
 		checkEqual(t, val, 30*time.Second)
-	})
-
-	t.Run("RejectJSONTags", func(t *testing.T) {
-		cfg := New()
-		if err := cfg.RegisterStructWithTags("", defaultConfig, "json"); err == nil {
-			t.Fatalf("expected an error")
-		}
-		if got := len(cfg.GetRegisteredPaths()); got != 0 {
-			t.Fatalf("length = %d, want %d", got, 0)
-		}
-	})
-
-	t.Run("UnsupportedTag", func(t *testing.T) {
-		cfg := New()
-		err := cfg.RegisterStructWithTags("", defaultConfig, "xml")
-		checkErrorContains(t, err, "unsupported tag name")
 	})
 
 	t.Run("WithPrefix", func(t *testing.T) {
@@ -176,61 +154,50 @@ func TestComplexStructRegistration(t *testing.T) {
 	})
 }
 
-// TestSourcePrecedence tests configuration source precedence
 func TestSourcePrecedence(t *testing.T) {
 	cfg := New()
 	cfg.Register("test.value", "default")
 
-	// Set values in different sources
 	cfg.SetSource(SourceFile, "test.value", "from-file")
 	cfg.SetSource(SourceEnv, "test.value", "from-env")
 	cfg.SetSource(SourceCLI, "test.value", "from-cli")
 
-	// Default precedence: CLI > Env > File > Default
 	val, _ := cfg.Get("test.value")
 	checkEqual(t, val, "from-cli")
 
-	// Remove CLI value
 	cfg.ResetSource(SourceCLI)
 	val, _ = cfg.Get("test.value")
 	checkEqual(t, val, "from-env")
 
-	// Change precedence
 	cfg.SetLoadOptions(LoadOptions{
 		Sources: []Source{SourceFile, SourceEnv, SourceCLI, SourceDefault},
 	})
 	val, _ = cfg.Get("test.value")
 	checkEqual(t, val, "from-file")
 
-	// Test GetSources
 	sources := cfg.GetSources("test.value")
 	checkEqual(t, sources[SourceFile], "from-file")
 	checkEqual(t, sources[SourceEnv], "from-env")
 }
 
-// TestSetPrecedence tests runtime precedence switching
 func TestSetPrecedence(t *testing.T) {
 	t.Run("BasicPrecedenceSwitch", func(t *testing.T) {
 		cfg := New()
 		cfg.Register("test.value", "default")
 
-		// Set different values in each source
 		cfg.SetSource(SourceFile, "test.value", "from-file")
 		cfg.SetSource(SourceEnv, "test.value", "from-env")
 		cfg.SetSource(SourceCLI, "test.value", "from-cli")
 
-		// Default precedence: CLI > Env > File > Default
 		val, _ := cfg.Get("test.value")
 		checkEqual(t, val, "from-cli")
 
-		// Switch to File > CLI > Env > Default
 		err := cfg.SetPrecedence(SourceFile, SourceCLI, SourceEnv, SourceDefault)
 		mustNoError(t, err)
 
 		val, _ = cfg.Get("test.value")
 		checkEqual(t, val, "from-file")
 
-		// Verify precedence was updated
 		precedence := cfg.GetPrecedence()
 		checkEqual(t, precedence, []Source{SourceFile, SourceCLI, SourceEnv, SourceDefault})
 	})
@@ -240,7 +207,6 @@ func TestSetPrecedence(t *testing.T) {
 		cfg.Register("test.value", "default")
 		cfg.SetSource(SourceFile, "test.value", "from-file")
 
-		// Set same precedence
 		initialPrecedence := cfg.GetPrecedence()
 		err := cfg.SetPrecedence(initialPrecedence...)
 		mustNoError(t, err)
@@ -257,7 +223,6 @@ func TestSetPrecedence(t *testing.T) {
 	t.Run("AutoAddDefaultSource", func(t *testing.T) {
 		cfg := New()
 
-		// Set precedence without SourceDefault
 		err := cfg.SetPrecedence(SourceCLI, SourceFile, SourceEnv)
 		mustNoError(t, err)
 
@@ -269,7 +234,6 @@ func TestSetPrecedence(t *testing.T) {
 	t.Run("InvalidSourceError", func(t *testing.T) {
 		cfg := New()
 
-		// Try to set invalid source
 		err := cfg.SetPrecedence("invalid", SourceFile)
 		checkErrorContains(t, err, "invalid source")
 
@@ -288,7 +252,6 @@ func TestSetPrecedence(t *testing.T) {
 		cfg.LoadFile(configFile)
 		cfg.SetSource(SourceCLI, "value", "from-cli")
 
-		// Enable watching
 		opts := WatchOptions{
 			PollInterval: 100 * time.Millisecond,
 			Debounce:     50 * time.Millisecond,
@@ -296,18 +259,14 @@ func TestSetPrecedence(t *testing.T) {
 		cfg.AutoUpdateWithOptions(opts)
 		defer cfg.StopAutoUpdate()
 
-		// Start watching for changes
 		changes := cfg.Watch()
 
-		// Change precedence - should trigger notification
 		mustNoError(t, cfg.SetPrecedence(SourceFile, SourceCLI, SourceEnv, SourceDefault))
 
-		// Wait for precedence change notification
 		select {
 		case change := <-changes:
 			checkEqual(t, change, "precedence:value")
 
-			// Verify value changed
 			val, _ := cfg.Get("value")
 			checkEqual(t, val, "from-file")
 		case <-time.After(500 * time.Millisecond):
@@ -325,14 +284,12 @@ func TestSetPrecedence(t *testing.T) {
 			cfg.SetSource(SourceEnv, path, "env-"+path)
 		}
 
-		// Initial state: Env wins
 		cfg.SetPrecedence(SourceEnv, SourceFile, SourceDefault)
 		for _, path := range paths {
 			val, _ := cfg.Get(path)
 			checkEqual(t, val, "env-"+path)
 		}
 
-		// Switch: File wins
 		err := cfg.SetPrecedence(SourceFile, SourceEnv, SourceDefault)
 		mustNoError(t, err)
 
@@ -351,7 +308,6 @@ func TestSetPrecedence(t *testing.T) {
 		var wg sync.WaitGroup
 		errors := make(chan error, 20)
 
-		// Multiple goroutines changing precedence
 		for i := 0; i < 10; i++ {
 			wg.Add(1)
 			go func(id int) {
@@ -370,7 +326,6 @@ func TestSetPrecedence(t *testing.T) {
 			}(i)
 		}
 
-		// Concurrent reads during precedence changes
 		for i := 0; i < 10; i++ {
 			wg.Add(1)
 			go func() {
@@ -390,7 +345,6 @@ func TestSetPrecedence(t *testing.T) {
 		wg.Wait()
 		close(errors)
 
-		// Check for errors
 		var errs []error
 		for err := range errors {
 			errs = append(errs, err)
@@ -401,12 +355,10 @@ func TestSetPrecedence(t *testing.T) {
 	})
 }
 
-// TestPrecedenceWithAutoUpdate verifies no conflicts between precedence and auto-update
 func TestPrecedenceWithAutoUpdate(t *testing.T) {
 	tmpDir := t.TempDir()
 	configFile := filepath.Join(tmpDir, "test.toml")
 
-	// Initial file content
 	writeTestFile(t, configFile, []byte(`
 	server = "file-server-1"
 	port = 8080
@@ -416,15 +368,12 @@ func TestPrecedenceWithAutoUpdate(t *testing.T) {
 	cfg.Register("server", "default-server")
 	cfg.Register("port", 0)
 
-	// Load with CLI override
 	cfg.LoadFile(configFile)
 	cfg.SetSource(SourceCLI, "server", "cli-server")
 
-	// CLI wins initially
 	val, _ := cfg.Get("server")
 	checkEqual(t, val, "cli-server")
 
-	// Enable auto-update
 	opts := WatchOptions{
 		PollInterval: 100 * time.Millisecond,
 		Debounce:     50 * time.Millisecond,
@@ -432,16 +381,13 @@ func TestPrecedenceWithAutoUpdate(t *testing.T) {
 	cfg.AutoUpdateWithOptions(opts)
 	defer cfg.StopAutoUpdate()
 
-	// Switch precedence to File > CLI
 	err := cfg.SetPrecedence(SourceFile, SourceCLI, SourceEnv, SourceDefault)
 	mustNoError(t, err)
 
-	// File should now win
 	val, _ = cfg.Get("server")
 	checkEqual(t, val, "file-server-1")
 
 	changes := cfg.Watch()
-	// Update file
 	writeTestFile(t, configFile, []byte(`
 	server = "file-server-2"
 	port = 9090
@@ -450,7 +396,6 @@ func TestPrecedenceWithAutoUpdate(t *testing.T) {
 	// The watcher publishes registered-path events after updating the snapshot.
 	_ = receiveWatchEvent(t, changes)
 
-	// File still wins with new value
 	val, _ = cfg.Get("server")
 	checkEqual(t, val, "file-server-2")
 
@@ -461,16 +406,13 @@ func TestPrecedenceWithAutoUpdate(t *testing.T) {
 	}
 	checkEqual(t, cliVal, "cli-server")
 
-	// Switch back to CLI > File
 	err = cfg.SetPrecedence(SourceCLI, SourceFile, SourceEnv, SourceDefault)
 	mustNoError(t, err)
 
-	// CLI wins again
 	val, _ = cfg.Get("server")
 	checkEqual(t, val, "cli-server")
 }
 
-// TestTypeConversion tests automatic type conversion through checked decoding
 func TestTypeConversion(t *testing.T) {
 	type TestConfig struct {
 		IntValue    int64         `toml:"int"`
@@ -500,7 +442,6 @@ func TestTypeConversion(t *testing.T) {
 	err := cfg.RegisterStruct("", defaults)
 	mustNoError(t, err)
 
-	// Test string conversions from environment
 	cfg.SetSource(SourceEnv, "int", "100")
 	cfg.SetSource(SourceEnv, "float", "2.718")
 	cfg.SetSource(SourceEnv, "bool", "false")
@@ -512,7 +453,6 @@ func TestTypeConversion(t *testing.T) {
 	cfg.SetSource(SourceEnv, "strings", "x,y,z")
 	mustNoError(t, cfg.SetSource(SourceEnv, "ints", "7,8,9"))
 
-	// Scan into struct
 	var result TestConfig
 	err = cfg.Scan(&result)
 	mustNoError(t, err)
@@ -526,14 +466,12 @@ func TestTypeConversion(t *testing.T) {
 	checkEqual(t, result.IPNet.String(), "10.0.0.0/8")
 	checkEqual(t, result.URL.String(), "https://example.com:8080/path")
 	checkEqual(t, result.StringSlice, []string{"x", "y", "z"})
-	// Note: String to int slice conversion through env requires handling in the test
+	checkEqual(t, result.IntSlice, []int{7, 8, 9})
 }
 
-// TestConcurrentAccess tests thread safety
 func TestConcurrentAccess(t *testing.T) {
 	cfg := New()
 
-	// Register paths
 	for i := 0; i < 100; i++ {
 		cfg.Register(fmt.Sprintf("path%d", i), i)
 	}
@@ -541,7 +479,6 @@ func TestConcurrentAccess(t *testing.T) {
 	var wg sync.WaitGroup
 	errors := make(chan error, 1000)
 
-	// Concurrent readers
 	for i := 0; i < 10; i++ {
 		wg.Add(1)
 		go func(id int) {
@@ -555,7 +492,6 @@ func TestConcurrentAccess(t *testing.T) {
 		}(i)
 	}
 
-	// Concurrent writers
 	for i := 0; i < 5; i++ {
 		wg.Add(1)
 		go func(id int) {
@@ -570,7 +506,6 @@ func TestConcurrentAccess(t *testing.T) {
 		}(i)
 	}
 
-	// Concurrent source changes
 	for i := 0; i < 3; i++ {
 		wg.Add(1)
 		go func(id int) {
@@ -590,7 +525,6 @@ func TestConcurrentAccess(t *testing.T) {
 	wg.Wait()
 	close(errors)
 
-	// Check for errors
 	var errs []error
 	for err := range errors {
 		errs = append(errs, err)
@@ -600,11 +534,9 @@ func TestConcurrentAccess(t *testing.T) {
 	}
 }
 
-// TestUnregister tests path unregistration
 func TestUnregister(t *testing.T) {
 	cfg := New()
 
-	// Register nested paths
 	cfg.Register("server.host", "localhost")
 	cfg.Register("server.port", 8080)
 	cfg.Register("server.tls.enabled", true)
@@ -621,7 +553,6 @@ func TestUnregister(t *testing.T) {
 			t.Errorf("exists should be false")
 		}
 
-		// Other paths should remain
 		_, exists = cfg.Get("server.host")
 		if !exists {
 			t.Errorf("exists should be true")
@@ -634,7 +565,6 @@ func TestUnregister(t *testing.T) {
 			t.Errorf("unexpected error: %v", err)
 		}
 
-		// All child paths should be removed
 		_, exists := cfg.Get("server.tls.enabled")
 		if exists {
 			t.Errorf("exists should be false")
@@ -644,7 +574,6 @@ func TestUnregister(t *testing.T) {
 			t.Errorf("exists should be false")
 		}
 
-		// Sibling paths should remain
 		_, exists = cfg.Get("server.host")
 		if !exists {
 			t.Errorf("exists should be true")
@@ -657,13 +586,11 @@ func TestUnregister(t *testing.T) {
 	})
 }
 
-// TestResetFunctionality tests reset operations
 func TestResetFunctionality(t *testing.T) {
 	cfg := New()
 	cfg.Register("test1", "default1")
 	cfg.Register("test2", "default2")
 
-	// Set values in different sources
 	cfg.SetSource(SourceFile, "test1", "file1")
 	cfg.SetSource(SourceEnv, "test1", "env1")
 	cfg.SetSource(SourceCLI, "test2", "cli2")
@@ -671,13 +598,11 @@ func TestResetFunctionality(t *testing.T) {
 	t.Run("ResetSingleSource", func(t *testing.T) {
 		cfg.ResetSource(SourceEnv)
 
-		// Env value should be gone
 		_, exists := cfg.GetSource("test1", SourceEnv)
 		if exists {
 			t.Errorf("exists should be false")
 		}
 
-		// Other sources should remain
 		val, exists := cfg.GetSource("test1", SourceFile)
 		if !exists {
 			t.Errorf("exists should be true")
@@ -688,13 +613,11 @@ func TestResetFunctionality(t *testing.T) {
 	t.Run("ResetAll", func(t *testing.T) {
 		cfg.Reset()
 
-		// All values should revert to defaults
 		val1, _ := cfg.Get("test1")
 		val2, _ := cfg.Get("test2")
 		checkEqual(t, val1, "default1")
 		checkEqual(t, val2, "default2")
 
-		// Source values should be cleared
 		sources := cfg.GetSources("test1")
 		if got := len(sources); got != 0 {
 			t.Errorf("length = %d, want %d", got, 0)
@@ -702,12 +625,10 @@ func TestResetFunctionality(t *testing.T) {
 	})
 }
 
-// TestValueSizeLimit tests the MaxValueSize constraint
 func TestValueSizeLimit(t *testing.T) {
 	cfg := New()
 	cfg.Register("test", "")
 
-	// Create a value larger than MaxValueSize
 	largeValue := make([]byte, MaxValueSize+1)
 	for i := range largeValue {
 		largeValue[i] = 'x'
@@ -720,7 +641,6 @@ func TestValueSizeLimit(t *testing.T) {
 	checkEqual(t, err, ErrValueSize)
 }
 
-// TestGetRegisteredPaths tests path listing functionality
 func TestGetRegisteredPaths(t *testing.T) {
 	cfg := New()
 

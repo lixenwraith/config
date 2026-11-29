@@ -1,4 +1,3 @@
-// FILE: lixenwraith/config/utility_test.go
 package config
 
 import (
@@ -10,7 +9,6 @@ import (
 	"time"
 )
 
-// TestQuickFunctions tests the utility Quick* functions
 func TestQuickFunctions(t *testing.T) {
 	tmpDir := t.TempDir()
 	configFile := filepath.Join(tmpDir, "quick.toml")
@@ -32,7 +30,6 @@ port = 7777
 	}
 
 	t.Run("Quick", func(t *testing.T) {
-		// Mock os.Args
 		oldArgs := os.Args
 		os.Args = []string{"cmd", "--port=9999"}
 		t.Cleanup(func() { os.Args = oldArgs })
@@ -40,11 +37,9 @@ port = 7777
 		cfg, err := Quick(defaults, "QUICK_", configFile)
 		mustNoError(t, err)
 
-		// CLI should override
 		port, _ := cfg.Get("port")
 		checkEqual(t, port, "9999")
 
-		// File value
 		host, _ := cfg.Get("host")
 		checkEqual(t, host, "quickhost")
 	})
@@ -58,13 +53,11 @@ port = 7777
 		cfg, err := QuickCustom(defaults, opts, configFile)
 		mustNoError(t, err)
 
-		// Should use file value
 		port, _ := cfg.Get("port")
 		checkEqual(t, port, int64(7777))
 	})
 
 	t.Run("MustQuickPanic", func(t *testing.T) {
-		// Valid case - should not panic
 		{
 			cfg := MustQuick(defaults, "TEST_", configFile)
 			if got := cfg; got == nil {
@@ -72,7 +65,6 @@ port = 7777
 			}
 		}
 
-		// Invalid struct - should panic
 		mustPanic(t, func() {
 			MustQuick("not-a-struct", "TEST_", configFile)
 		})
@@ -88,7 +80,6 @@ port = 7777
 		cfg, err := QuickTyped(target, "TYPED_", configFile)
 		mustNoError(t, err)
 
-		// Should populate from file
 		updated, err := cfg.AsStruct()
 		mustNoError(t, err)
 
@@ -98,7 +89,6 @@ port = 7777
 	})
 }
 
-// TestFlagGeneration tests flag generation and binding
 func TestFlagGeneration(t *testing.T) {
 	cfg := New()
 	cfg.Register("server.host", "localhost")
@@ -114,7 +104,6 @@ func TestFlagGeneration(t *testing.T) {
 			t.Fatalf("got %v, want non-nil", got)
 		}
 
-		// Verify flags exist
 		hostFlag := fs.Lookup("server.host")
 		if got := hostFlag; got == nil {
 			t.Fatalf("got %v, want non-nil", got)
@@ -146,15 +135,12 @@ func TestFlagGeneration(t *testing.T) {
 		fs.Int("server.port", 8080, "")
 		fs.Bool("debug.enabled", false, "")
 
-		// Parse with test values
 		err := fs.Parse([]string{"-server.host=flaghost", "-server.port=5555", "-debug.enabled"})
 		mustNoError(t, err)
 
-		// Bind to config
 		err = cfg.BindFlags(fs)
 		mustNoError(t, err)
 
-		// Verify values were set
 		host, _ := cfg.Get("server.host")
 		checkEqual(t, host, "flaghost")
 
@@ -175,7 +161,6 @@ func TestFlagGeneration(t *testing.T) {
 	})
 }
 
-// TestValidation tests configuration validation
 func TestValidation(t *testing.T) {
 	cfg := New()
 	cfg.Register("required.host", "")
@@ -218,7 +203,6 @@ func TestValidation(t *testing.T) {
 	})
 }
 
-// TestDebugAndDump tests debug output functions
 func TestDebugAndDump(t *testing.T) {
 	cfg := New()
 	cfg.Register("server.host", "localhost")
@@ -235,6 +219,13 @@ func TestDebugAndDump(t *testing.T) {
 			if !strings.Contains(debug, fragment) {
 				t.Errorf("debug output %q is missing %q", debug, fragment)
 			}
+		}
+		if strings.Index(debug, "server.host:") > strings.Index(debug, "server.port:") {
+			t.Errorf("paths out of order: %q", debug)
+		}
+		mustNoError(t, cfg.SetSource(SourceCLI, "server.host", "\x1b[2J"))
+		if strings.ContainsRune(cfg.Debug(), 0x1b) {
+			t.Errorf("debug output holds a raw escape: %q", cfg.Debug())
 		}
 	})
 
@@ -253,7 +244,6 @@ func TestDebugAndDump(t *testing.T) {
 	})
 }
 
-// TestClone tests configuration cloning
 func TestClone(t *testing.T) {
 	cfg := New()
 	cfg.Register("original.value", "default")
@@ -267,7 +257,6 @@ func TestClone(t *testing.T) {
 		t.Fatalf("got %v, want non-nil", got)
 	}
 
-	// Verify values are copied
 	val, exists := clone.Get("original.value")
 	if !exists {
 		t.Errorf("exists should be true")
@@ -280,7 +269,6 @@ func TestClone(t *testing.T) {
 	}
 	checkEqual(t, val, "envvalue")
 
-	// Modify clone should not affect original
 	clone.Set("original.value", "clonevalue")
 
 	originalVal, _ := cfg.Get("original.value")
@@ -289,12 +277,10 @@ func TestClone(t *testing.T) {
 	checkEqual(t, originalVal, "filevalue")
 	checkEqual(t, cloneVal, "clonevalue")
 
-	// Verify source data is copied
 	sources := clone.GetSources("shared.value")
 	checkEqual(t, sources[SourceEnv], "envvalue")
 }
 
-// TestGenericHelpers tests generic helper functions
 func TestGenericHelpers(t *testing.T) {
 	cfg := New()
 	cfg.Register("server.host", "localhost")
@@ -311,7 +297,6 @@ func TestGenericHelpers(t *testing.T) {
 		mustNoError(t, err)
 		checkEqual(t, host, "localhost")
 
-		// Test with custom decode hook type
 		readTimeout, err := GetTyped[time.Duration](cfg, "timeouts.read")
 		mustNoError(t, err)
 		checkEqual(t, readTimeout, 5*time.Second)
@@ -338,17 +323,14 @@ func TestGenericHelpers(t *testing.T) {
 	})
 }
 
-// TestGetTypedWithDefault tests generic helper function with default value fallback
 func TestGetTypedWithDefault(t *testing.T) {
 	t.Run("PathNotSet", func(t *testing.T) {
 		cfg := New()
 
-		// Get with default when path doesn't exist
 		port, err := GetTypedWithDefault(cfg, "server.port", int64(8080))
 		mustNoError(t, err)
 		checkEqual(t, port, int64(8080))
 
-		// Verify it was actually set
 		val, exists := cfg.Get("server.port")
 		if !exists {
 			t.Errorf("exists should be true")
@@ -361,7 +343,6 @@ func TestGetTypedWithDefault(t *testing.T) {
 		cfg.Register("server.host", "localhost")
 		cfg.Set("server.host", "example.com")
 
-		// Should return existing value, not default
 		host, err := GetTypedWithDefault(cfg, "server.host", "default.com")
 		mustNoError(t, err)
 		checkEqual(t, host, "example.com")
@@ -370,7 +351,6 @@ func TestGetTypedWithDefault(t *testing.T) {
 	t.Run("DifferentTypes", func(t *testing.T) {
 		cfg := New()
 
-		// Test with various types
 		timeout, err := GetTypedWithDefault(cfg, "timeouts.read", 30*time.Second)
 		mustNoError(t, err)
 		checkEqual(t, timeout, 30*time.Second)
@@ -387,7 +367,6 @@ func TestGetTypedWithDefault(t *testing.T) {
 	})
 }
 
-// TestScanMap tests the ScanMap utility function
 func TestScanMap(t *testing.T) {
 	type Config struct {
 		Server struct {
@@ -418,13 +397,6 @@ func TestScanMap(t *testing.T) {
 		checkEqual(t, target.LogLevel, "info")
 	})
 
-	t.Run("RejectJSONTags", func(t *testing.T) {
-		var target Config
-		if err := ScanMap(map[string]any{}, &target, "json"); err == nil {
-			t.Fatalf("expected an error")
-		}
-	})
-
 	t.Run("NilMapInput", func(t *testing.T) {
 		var target Config
 		target.LogLevel = "initial"
@@ -433,8 +405,7 @@ func TestScanMap(t *testing.T) {
 		err := ScanMap(nil, &target)
 		mustNoError(t, err)
 
-		// Verify that fields are NOT changed when the map is empty,
-		// reflecting the observed behavior.
+		// A nil map leaves every field as it was
 		checkEqual(t, target.LogLevel, "initial")
 		checkEqual(t, target.Server.Port, 1234)
 		if got := len(target.Server.Host); got != 0 {
@@ -454,9 +425,7 @@ func TestScanMap(t *testing.T) {
 		err := ScanMap(configMap, &target)
 		mustNoError(t, err)
 
-		// Mapped field should be updated
 		checkEqual(t, target.LogLevel, "warn")
-		// Unmapped fields should be untouched
 		checkEqual(t, target.Server.Host, "initial_host", "Unmapped field should be untouched")
 		checkEqual(t, target.Server.Port, 1234, "Unmapped field should be untouched")
 	})
@@ -469,7 +438,6 @@ func TestScanMap(t *testing.T) {
 		if err == nil {
 			t.Errorf("expected an error")
 		}
-		// Invalid targets return a categorized type error.
 		checkErrorContains(t, err, "must be non-nil pointer")
 	})
 }

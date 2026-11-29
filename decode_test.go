@@ -1,4 +1,3 @@
-// FILE: lixenwraith/config/decode_test.go
 package config
 
 import (
@@ -9,7 +8,6 @@ import (
 	"time"
 )
 
-// TestScanWithComplexTypes tests scanning with various complex types
 func TestScanWithComplexTypes(t *testing.T) {
 	type NetworkConfig struct {
 		IP      net.IP        `toml:"ip"`
@@ -31,7 +29,6 @@ func TestScanWithComplexTypes(t *testing.T) {
 
 	cfg := New()
 
-	// Register with defaults
 	defaults := &AppConfig{
 		Network: NetworkConfig{
 			IP:      net.ParseIP("127.0.0.1"),
@@ -47,7 +44,6 @@ func TestScanWithComplexTypes(t *testing.T) {
 	err := cfg.RegisterStruct("", defaults)
 	mustNoError(t, err)
 
-	// Set values from different sources
 	cfg.SetSource(SourceEnv, "network.ip", "192.168.1.100")
 	cfg.SetSource(SourceEnv, "network.subnet", "192.168.1.0/24")
 	cfg.SetSource(SourceEnv, "network.endpoint", "https://api.example.com:8443/v1")
@@ -61,12 +57,10 @@ func TestScanWithComplexTypes(t *testing.T) {
 		"version": "1.2.3",
 	})
 
-	// Scan into struct
 	var result AppConfig
 	err = cfg.Scan(&result)
 	mustNoError(t, err)
 
-	// Verify conversions
 	checkEqual(t, result.Network.IP.String(), "192.168.1.100")
 	checkEqual(t, result.Network.IPNet.String(), "192.168.1.0/24")
 	checkEqual(t, result.Network.URL.String(), "https://api.example.com:8443/v1")
@@ -79,7 +73,6 @@ func TestScanWithComplexTypes(t *testing.T) {
 	checkEqual(t, result.Labels["version"], "1.2.3")
 }
 
-// TestScanWithBasePath tests scanning from nested paths
 func TestScanWithBasePath(t *testing.T) {
 	type ServerConfig struct {
 		Host    string `toml:"host"`
@@ -96,7 +89,6 @@ func TestScanWithBasePath(t *testing.T) {
 	cfg.Set("app.server.host", "appserver")
 	cfg.Set("app.server.port", 9000)
 
-	// Scan only the server section
 	var server ServerConfig
 	err := cfg.Scan(&server, "app.server")
 	mustNoError(t, err)
@@ -105,7 +97,6 @@ func TestScanWithBasePath(t *testing.T) {
 	checkEqual(t, server.Port, 9000)
 	checkEqual(t, server.Enabled, true)
 
-	// Test non-existent base path
 	var empty ServerConfig
 	err = cfg.Scan(&empty, "app.nonexistent")
 	if err != nil {
@@ -115,7 +106,6 @@ func TestScanWithBasePath(t *testing.T) {
 	checkEqual(t, empty.Port, 0)
 }
 
-// TestScanFromSource tests scanning from specific sources
 func TestScanFromSource(t *testing.T) {
 	type Config struct {
 		Value string `toml:"value"`
@@ -148,7 +138,6 @@ func TestScanFromSource(t *testing.T) {
 	}
 }
 
-// TestInvalidScanTargets tests error cases for scanning
 func TestInvalidScanTargets(t *testing.T) {
 	cfg := New()
 	cfg.Register("test", "value")
@@ -171,7 +160,6 @@ func TestInvalidScanTargets(t *testing.T) {
 	}
 }
 
-// TestCustomTypeConversion tests edge cases in type conversion
 func TestCustomTypeConversion(t *testing.T) {
 	for _, tc := range []struct {
 		name     string
@@ -210,15 +198,11 @@ func TestZeroFields(t *testing.T) {
 
 	cfg := New()
 
-	// Register only some fields
 	cfg.Register("keep", "keepdefault")
 	cfg.Register("reset", "resetdefault")
-	// Don't register nested.field
 
 	cfg.Set("keep", "newvalue")
-	// Don't set reset, so it uses default
 
-	// Start with non-zero struct
 	result := Config{
 		KeepValue:  "initial",
 		ResetValue: "initial",
@@ -230,13 +214,11 @@ func TestZeroFields(t *testing.T) {
 	err := cfg.Scan(&result)
 	mustNoError(t, err)
 
-	// ZeroFields should reset all fields before decoding
 	checkEqual(t, result.KeepValue, "newvalue")
 	checkEqual(t, result.ResetValue, "resetdefault")
 	checkEqual(t, result.NestedValue.Field, "initial") // Unregistered, so Scan should not touch it
 }
 
-// TestWeaklyTypedInput tests weak type conversion
 func TestWeaklyTypedInput(t *testing.T) {
 	type Config struct {
 		IntFromString   int     `toml:"int_from_string"`
@@ -250,7 +232,6 @@ func TestWeaklyTypedInput(t *testing.T) {
 	defaults := &Config{}
 	cfg.RegisterStruct("", defaults)
 
-	// Set string values that should convert
 	cfg.Set("int_from_string", "42")
 	cfg.Set("float_from_string", "3.14159")
 	cfg.Set("bool_from_string", "true")

@@ -1,9 +1,9 @@
-// FILE: lixenwraith/config/discovery.go
 package config
 
 import (
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 )
 
@@ -31,11 +31,12 @@ type FileDiscoveryOptions struct {
 	UseCurrentDir bool
 }
 
-// DefaultDiscoveryOptions returns sensible defaults
+// DefaultDiscoveryOptions looks for appName with each DefaultConfigExtensions in
+// the working and XDG directories, after --config and APPNAME_CONFIG
 func DefaultDiscoveryOptions(appName string) FileDiscoveryOptions {
 	return FileDiscoveryOptions{
 		Name:          appName,
-		Extensions:    DefaultConfigExtensions,
+		Extensions:    slices.Clone(DefaultConfigExtensions),
 		EnvVar:        strings.ToUpper(appName) + "_CONFIG",
 		CLIFlag:       "--config",
 		UseXDG:        true,
@@ -43,24 +44,21 @@ func DefaultDiscoveryOptions(appName string) FileDiscoveryOptions {
 	}
 }
 
-// getXDGConfigPaths returns XDG-compliant config search paths
+// getXDGConfigPaths lists appName's directory under the user's XDG config
+// directory, then under each system one
 func getXDGConfigPaths(appName string) []string {
 	var paths []string
-
-	// XDG_CONFIG_HOME
 	if xdgHome := os.Getenv("XDG_CONFIG_HOME"); xdgHome != "" {
 		paths = append(paths, filepath.Join(xdgHome, appName))
 	} else if home := os.Getenv("HOME"); home != "" {
 		paths = append(paths, filepath.Join(home, ".config", appName))
 	}
 
-	// XDG_CONFIG_DIRS
 	if xdgDirs := os.Getenv("XDG_CONFIG_DIRS"); xdgDirs != "" {
 		for _, dir := range filepath.SplitList(xdgDirs) {
 			paths = append(paths, filepath.Join(dir, appName))
 		}
 	} else {
-		// Default system paths
 		for _, dir := range XDGSystemPaths {
 			paths = append(paths, filepath.Join(dir, appName))
 		}
