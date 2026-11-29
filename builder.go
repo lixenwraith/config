@@ -6,6 +6,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"slices"
 	"strings"
 )
 
@@ -209,16 +210,22 @@ func (b *Builder) WithTarget(target any) *Builder {
 }
 
 // WithFileDiscovery picks the file: the CLI flag's value, else the variable's,
-// else the first of Name with an extension in the search paths; none is no error
+// else the first of Name with an extension in the search paths; none is no error.
+// The flag it reads is taken out of the arguments, which are copied first.
 func (b *Builder) WithFileDiscovery(opts FileDiscoveryOptions) *Builder {
-	if opts.CLIFlag != "" && len(b.args) > 0 {
+	if opts.CLIFlag != "" {
 		for i, arg := range b.args {
+			if arg == "--" {
+				break
+			}
 			if arg == opts.CLIFlag && i+1 < len(b.args) {
 				b.file = b.args[i+1]
+				b.args = slices.Delete(slices.Clone(b.args), i, i+2)
 				return b
 			}
-			if strings.HasPrefix(arg, opts.CLIFlag+"=") {
-				b.file = strings.TrimPrefix(arg, opts.CLIFlag+"=")
+			if path, ok := strings.CutPrefix(arg, opts.CLIFlag+"="); ok {
+				b.file = path
+				b.args = slices.Delete(slices.Clone(b.args), i, i+1)
 				return b
 			}
 		}

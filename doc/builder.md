@@ -11,7 +11,7 @@ only when other loading and validation succeeds.
 | `WithTarget(&value)` | Target type and fallback defaults; filled once by Build |
 | `WithPrefix("section")` | Prefix registered paths and the typed snapshot section |
 | `WithFile(path)` | TOML file; missing path can be watched for later creation |
-| `WithFileDiscovery(options)` | Search CLI, environment and configured directories |
+| `WithFileDiscovery(options)` | Search CLI, environment and configured directories; the flag read leaves the arguments |
 | `WithEnvPrefix`, `WithEnvTransform`, `WithEnvWhitelist` | Environment mapping |
 | `WithArgs(args)` | Explicit CLI input; nil disables it |
 | `WithSources(...)` | Source precedence; first wins |

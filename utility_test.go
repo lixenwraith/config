@@ -220,6 +220,13 @@ func TestDebugAndDump(t *testing.T) {
 				t.Errorf("debug output %q is missing %q", debug, fragment)
 			}
 		}
+		if strings.Index(debug, "server.host:") > strings.Index(debug, "server.port:") {
+			t.Errorf("paths out of order: %q", debug)
+		}
+		mustNoError(t, cfg.SetSource(SourceCLI, "server.host", "\x1b[2J"))
+		if strings.ContainsRune(cfg.Debug(), 0x1b) {
+			t.Errorf("debug output holds a raw escape: %q", cfg.Debug())
+		}
 	})
 
 	t.Run("Dump", func(t *testing.T) {

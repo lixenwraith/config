@@ -219,6 +219,9 @@ func TestFileDiscovery(t *testing.T) {
 
 		val, _ := cfg.Get("test")
 		checkEqual(t, val, "value")
+		if unknown := cfg.UnknownCLIKeys(); len(unknown) != 0 {
+			t.Errorf("the flag discovery read is a CLI key: %v", unknown)
+		}
 	})
 
 	t.Run("DiscoveryWithEnvVar", func(t *testing.T) {

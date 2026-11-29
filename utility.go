@@ -4,8 +4,11 @@ import (
 	"errors"
 	"flag"
 	"fmt"
+	"maps"
 	"os"
 	"reflect"
+	"slices"
+	"strconv"
 	"strings"
 )
 
@@ -143,27 +146,30 @@ func (c *Config) Validate(required ...string) error {
 	return nil
 }
 
-// Debug lists every path's effective, default and source values, unredacted
+// Debug lists every path's effective, default and source values in path order,
+// unredacted, their control and hiding runes escaped
 func (c *Config) Debug() string {
 	c.mutex.RLock()
 	defer c.mutex.RUnlock()
 
 	var b strings.Builder
 	b.WriteString("Configuration Debug Info:\n")
-	b.WriteString(fmt.Sprintf("Precedence: %v\n", c.options.Sources))
+	fmt.Fprintf(&b, "Precedence: %v\n", c.options.Sources)
 	b.WriteString("Current values:\n")
-
-	for path, item := range c.items {
-		b.WriteString(fmt.Sprintf("  %s:\n", path))
-		b.WriteString(fmt.Sprintf("    Current: %v\n", item.currentValue))
-		b.WriteString(fmt.Sprintf("    Default: %v\n", item.defaultValue))
-
-		for source, value := range item.values {
-			b.WriteString(fmt.Sprintf("    %s: %v\n", source, value))
+	for _, path := range slices.Sorted(maps.Keys(c.items)) {
+		item := c.items[path]
+		fmt.Fprintf(&b, "  %s:\n    Current: %s\n    Default: %s\n", path, debugText(item.currentValue), debugText(item.defaultValue))
+		for _, source := range slices.Sorted(maps.Keys(item.values)) {
+			fmt.Fprintf(&b, "    %s: %s\n", source, debugText(item.values[source]))
 		}
 	}
-
 	return b.String()
+}
+
+// debugText is v as %v prints it, escaped where strconv.Quote escapes
+func debugText(v any) string {
+	quoted := strconv.Quote(fmt.Sprint(v))
+	return quoted[1 : len(quoted)-1]
 }
 
 // Dump writes the effective values to stdout as TOML
