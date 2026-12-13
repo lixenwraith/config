@@ -1,28 +1,73 @@
 # Builder
 
-`NewBuilder` collects defaults, an optional typed target, file, environment and CLI
-settings. Build registers defaults, loads each configured source, checks required
-paths, runs Config validators and then typed validators. Missing files are nonfatal
-only when other loading and validation succeeds.
+`NewBuilder` collects a schema, its sources and its validators for one `Build`.
+Use it from one goroutine; a second Build on one builder is an error.
 
-- `WithDefaults(value)`: explicit struct defaults
-- `WithTarget(&value)`: the target type and fallback defaults; Build fills it once
-- `WithPrefix("section")`: prefixes the registered paths and the snapshot's section
-- `WithFile(path)`: the TOML file; a missing one can be watched for its creation
-- `WithFileDiscovery(options)`: the CLI flag's file, else the variable's, else the
-  first found in the directories; the flag read leaves the arguments
-- `WithEnvPrefix`, `WithEnvTransform`, `WithEnvWhitelist`: environment names
-- `WithArgs(args)`: explicit CLI input; nil reads none
-- `WithSources(...)`: source precedence, first wins
-- `WithSecurityOptions(options)`: traversal, owner and size checks
-- `WithValidator(fn)`: build-time validation through Config accessors
-- `WithTypedValidator(func(*T) error)`: build-time validation of the target snapshot
+- Schema
+  - `WithTarget(&value)`: the struct Build fills and `AsStruct` copies; its values
+    are the defaults
+  - `WithDefaults(value)`: defaults in place of the target's values, of the same
+    struct type
+  - `WithPrefix("section")`: puts the registered paths, and the target's section,
+    under a prefix
+  - `WithTemplate(doc)`: a TOML [template](document.md) whose values replace the
+    struct's defaults
+- Sources
+  - `WithFile(path)` or `WithStore(store)`: the file source, the later call
+    winning. A missing file is kept, so a watcher finds it later. A store carries
+    its own checks: beside `WithSecurityOptions` it is a Build error.
+  - `WithFileDiscovery(options)`: has Build pick the file, see below
+  - `WithEnvPrefix`, `WithEnvTransform`, `WithEnvWhitelist`: the
+    [environment](env.md)'s names
+  - `WithArgs(args)`: the [command line](cli.md), `os.Args[1:]` by default; nil
+    reads none
+  - `WithFlags(fs, names)`: a parsed `flag.FlagSet` in place of the arguments
+  - `WithSources(...)`: the precedence, first wins; `SourceRuntime` goes first and
+    `SourceDefault` last when the list lacks them
+  - `WithStrictKeys()`: an unknown file or command-line key fails Build and each
+    later load
+  - `WithSecurityOptions(options)`: the checks of the file `WithFile` names
+- [Validators](validator.md): `WithValidator(func(*Config) error)` and
+  `WithTypedValidator(func(*T) error)`, which needs `WithTarget`. A nil one is
+  ignored; a typed one of another signature is a Build error.
 
-Use a builder from one goroutine during initialization. Runtime updates go through
-Config methods. `AsStruct` returns independent snapshots and never mutates the
-original target after Build. Validators run during Build, not on every later Set
-or reload; later changes are always checked against registered value types.
+## Build
 
-Explicit defaults must use the same struct type as the target. `WithDefaults`
-takes precedence over the initial target values. A typed nil validator is ignored;
-signatures must match the target pointer and return error.
+Build is one publication. It registers the defaults, admits the file, the
+environment and the command line into one state, and judges that state once:
+required paths, typed validators, then the other validators. Sources that are
+valid only together therefore load.
+
+- Its error is, in this order: a failing file's alone (anything but a missing
+  one); the environment's and the command line's, a line each; the refusal of a
+  required path or a validator. Each returns no Config.
+- A missing file is returned with the Config when nothing else failed.
+- The target is filled in place once the state passed; a field that is no setting
+  (unexported, or tagged `toml:"-"`) keeps what the caller set. A list or a map of
+  structs is one setting, so its elements are made anew; a pointer field is filled
+  into a new struct, and a nil pointer to a table comes back allocated.
+- After Build, every change runs the same checks; nothing writes the target again.
+
+## File discovery
+
+`WithFileDiscovery(FileDiscoveryOptions)` runs in Build, whatever the order of
+the builder calls, and what it picks replaces `WithFile`'s file and `WithStore`'s
+store; when it picks none they stand.
+
+1. The flag `CLIFlag` names: `--config value` or `--config=value` in the
+   arguments, the last repeat winning, taken out of the command line; with
+   `WithFlags`, the set's flag of that name. A flag without a value fails Build,
+   and a one-dash name needs `WithFlags`.
+2. Else the variable `EnvVar`, when set.
+3. Else the first regular file `Name` with one of `Extensions`
+   (DefaultConfigExtensions when empty), a link followed, searched in
+   - each of `Paths`
+   - the working directory, only with `UseCurrentDir`
+   - with `UseXDG`, the directory `Name` under `os.UserConfigDir`, then, on Unix,
+     under each absolute `XDG_CONFIG_DIRS` entry, `/usr/local/etc` and `/etc`
+
+A file the flag or the variable names is `WithFile` of that path: missing, Build
+returns `config file "<path>" not found` with the Config.
+`DefaultDiscoveryOptions(name)` reads `--config`, then the variable `<NAME>_CONFIG`
+(the name in upper case), then searches with `UseXDG`, never the working
+directory.

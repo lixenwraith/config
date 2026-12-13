@@ -7,62 +7,114 @@ import (
 	"strings"
 )
 
-// FileDiscoveryOptions configures automatic config file discovery
+// FileDiscoveryOptions says how WithFileDiscovery picks the file: the flag's
+// value, else the variable's, else the first regular file a search finds
 type FileDiscoveryOptions struct {
-	// Base name of config file (without extension)
+	// Name is the file's base name, without extension, and its directory's
+	// under the user's and the system's
 	Name string
 
-	// Extensions to try (in order)
+	// Extensions are tried in order; none means DefaultConfigExtensions
 	Extensions []string
 
-	// Custom search paths (in addition to defaults)
+	// Paths are directories searched first, for Name with an extension
 	Paths []string
 
-	// Environment variable to check for explicit path
+	// EnvVar is the variable that names the file; empty, it is unset
 	EnvVar string
 
-	// CLI flag to check (e.g., "--config" or "-c")
+	// CLIFlag names the file: "--config" in the arguments, read as LoadCLI reads
+	// a key that takes a value, or the flag "config" of WithFlags' set
 	CLIFlag string
 
-	// Whether to search in XDG config directories
+	// UseXDG searches Name's directory under os.UserConfigDir's, then, on the
+	// Unix-likes, under each absolute XDG_CONFIG_DIRS entry and XDGSystemPaths
 	UseXDG bool
 
-	// Whether to search in current directory
+	// UseCurrentDir searches the working directory, after Paths
 	UseCurrentDir bool
 }
 
-// DefaultDiscoveryOptions looks for appName with each DefaultConfigExtensions in
-// the working and XDG directories, after --config and APPNAME_CONFIG
+// DefaultDiscoveryOptions looks for appName with each DefaultConfigExtensions
+// under the user's and the system's directories, after --config and
+// APPNAME_CONFIG, and never in the working directory
 func DefaultDiscoveryOptions(appName string) FileDiscoveryOptions {
 	return FileDiscoveryOptions{
-		Name:          appName,
-		Extensions:    slices.Clone(DefaultConfigExtensions),
-		EnvVar:        strings.ToUpper(appName) + "_CONFIG",
-		CLIFlag:       "--config",
-		UseXDG:        true,
-		UseCurrentDir: true,
+		Name:       appName,
+		Extensions: slices.Clone(DefaultConfigExtensions),
+		EnvVar:     strings.ToUpper(appName) + "_CONFIG",
+		CLIFlag:    "--config",
+		UseXDG:     true,
 	}
 }
 
-// getXDGConfigPaths lists appName's directory under the user's XDG config
-// directory, then under each system one
-func getXDGConfigPaths(appName string) []string {
-	var paths []string
-	if xdgHome := os.Getenv("XDG_CONFIG_HOME"); xdgHome != "" {
-		paths = append(paths, filepath.Join(xdgHome, appName))
-	} else if home := os.Getenv("HOME"); home != "" {
-		paths = append(paths, filepath.Join(home, ".config", appName))
-	}
-
-	if xdgDirs := os.Getenv("XDG_CONFIG_DIRS"); xdgDirs != "" {
-		for _, dir := range filepath.SplitList(xdgDirs) {
-			paths = append(paths, filepath.Join(dir, appName))
-		}
-	} else {
-		for _, dir := range XDGSystemPaths {
-			paths = append(paths, filepath.Join(dir, appName))
+// dirs lists the directories a search tries, in order. A relative directory the
+// environment names is left out: it would be the working directory's.
+func (o FileDiscoveryOptions) dirs() []string {
+	dirs := slices.Clone(o.Paths)
+	if o.UseCurrentDir {
+		if cwd, err := os.Getwd(); err == nil {
+			dirs = append(dirs, cwd)
 		}
 	}
+	if !o.UseXDG {
+		return dirs
+	}
+	roots := make([]string, 0, 4)
+	if dir, err := os.UserConfigDir(); err == nil {
+		roots = append(roots, dir)
+	}
+	if systemDirs {
+		roots = append(append(roots, filepath.SplitList(os.Getenv("XDG_CONFIG_DIRS"))...), XDGSystemPaths...)
+	}
+	for _, dir := range roots {
+		if filepath.IsAbs(dir) {
+			dirs = append(dirs, filepath.Join(dir, o.Name))
+		}
+	}
+	return dirs
+}
 
-	return paths
+// find returns the first regular file named Name with an extension in dirs, ""
+// for none: a directory or a pipe of that name is passed over, a link followed
+func (o FileDiscoveryOptions) find() string {
+	if o.Name == "" {
+		return ""
+	}
+	extensions := o.Extensions
+	if len(extensions) == 0 {
+		extensions = DefaultConfigExtensions
+	}
+	for _, dir := range o.dirs() {
+		for _, ext := range extensions {
+			path := filepath.Join(dir, o.Name+ext)
+			if info, err := os.Stat(path); err == nil && info.Mode().IsRegular() {
+				return path
+			}
+		}
+	}
+	return ""
+}
+
+// takeFlag takes flag out of args as parseArgs reads a key that takes a value:
+// --flag=value or --flag value, the last repeat winning, nothing after "--". A
+// flag without a value gives the empty one.
+func takeFlag(args []string, flag string) (value string, given bool, rest []string) {
+	for i := 0; i < len(args); i++ {
+		if args[i] == "--" {
+			rest = append(rest, args[i:]...)
+			break
+		}
+		name, text, hasText := strings.Cut(args[i], "=")
+		if name != flag {
+			rest = append(rest, args[i])
+			continue
+		}
+		if !hasText && i+1 < len(args) && !strings.HasPrefix(args[i+1], "--") {
+			i++
+			text = args[i]
+		}
+		value, given = text, true
+	}
+	return value, given, rest
 }

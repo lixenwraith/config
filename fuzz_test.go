@@ -1,9 +1,13 @@
 package config
 
 import (
+	"bytes"
+	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"reflect"
+	"slices"
 	"strings"
 	"testing"
 
@@ -44,18 +48,14 @@ func FuzzLoadCLI(f *testing.F) {
 }
 
 // File contents never panic the loader, what LoadFile accepts decodes, and its
-// save, unless a comment can hide text, holds only registered keys and loads back
-// as the same values
+// save over the file, unless a comment can hide text, loads back as the same
+// values with every key no field takes still there
 func FuzzLoadFile(f *testing.F) {
-	for _, s := range []string{"name = \"x\"\nport = 1", "tags = \"a,b\"\n[sub]\nlevel = \"debug\"", "ids = [1, 2]\n[meta]\nk = \"v\"", "on = true # c\r\n",
-		"# head\n\nport = 1.0 # one\nx.y = 2\nsub = { level = \"a\" }\n\n[meta]\n\"q k\" = \"v\"\n",
-		"# first\n[[items]]\nname = \"a\" # a\nn = 1\n\n[[items]]\nname = \"b\"\nextra = true\n",
-		"# keep\nname = \"x\"\n# stale\nold = 1\nsub = { level = \"a\", gone = 2 }\n\n[retired]\nk = 1\n\"a.b\" = 3\n"} {
+	for _, s := range fuzzDocuments {
 		f.Add([]byte(s))
 	}
 	// One file and one Config per worker: each LoadFile replaces the file source
-	dir := f.TempDir()
-	path, out := filepath.Join(dir, "c.toml"), filepath.Join(dir, "out.toml")
+	path := filepath.Join(f.TempDir(), "c.toml")
 	cfg, err := NewBuilder().WithTarget(&fuzzTarget{}).WithArgs(nil).Build()
 	if err != nil {
 		f.Fatal(err)
@@ -78,18 +78,100 @@ func FuzzLoadFile(f *testing.F) {
 		if _, err := toml.Format(data); err != nil {
 			return
 		}
-		if err := cfg.Save(out); err != nil {
+		if err := cfg.Save(path); err != nil {
 			t.Fatalf("loaded %q, then its save: %v", data, err)
 		}
-		saved, _ := os.ReadFile(out)
-		if tree, err := toml.NewParser(saved).Parse(); err != nil || len(toml.Unmapped(tree, &fuzzTarget{})) != 0 {
-			t.Fatalf("saved %q as %q, keys no field takes: %v", data, saved, toml.Unmapped(tree, &fuzzTarget{}))
-		}
-		if err := back.LoadFile(out); err != nil {
-			t.Fatalf("saved %q, then its load: %v", data, err)
+		saved, _ := os.ReadFile(path)
+		if err := back.LoadFile(path); err != nil {
+			t.Fatalf("saved %q as %q, then its load: %v", data, saved, err)
 		}
 		if again, _ := back.AsStruct(); !reflect.DeepEqual(again, loaded) {
-			t.Fatalf("saved %q reads %+v, not %+v", data, again, loaded)
+			t.Fatalf("saved %q as %q, which reads %+v, not %+v", data, saved, again, loaded)
+		}
+		if was, now := cfg.UnknownKeys(SourceFile), back.UnknownKeys(SourceFile); !slices.Equal(was, now) {
+			t.Fatalf("saved %q as %q: the keys no field takes were %q and are %q", data, saved, was, now)
+		}
+	})
+}
+
+var fuzzDocuments = []string{"name = \"x\"\nport = 1", "tags = \"a,b\"\n[sub]\nlevel = \"debug\"", "ids = [1, 2]\n[meta]\nk = \"v\"", "on = true # c\r\n",
+	"# head\n\nport = 1.0 # one\nx.y = 2\nsub = { level = \"a\" }\n\n[meta]\n\"q k\" = \"v\"\n",
+	"# first\n[[items]]\nname = \"a\" # a\nn = 1\n\n[[items]]\nname = \"b\"\nextra = true\n",
+	"# keep\nname = \"x\"\n# stale\nold = 1\nsub = { level = \"a\", gone = 2 }\n\n[retired]\nk = 1\n\"a.b\" = 3\n",
+	"name = \"info\"\nport = 70000 # high\nratio = 2\ntags = [\"a\", \"b\", \"c\", \"d\"]\nsub = 5\n[meta]\nbad = \"x\"\n",
+	"items = [{ name = \"a\", n = -1, more = [{ x = 1 }] }]\nmeta = { k = \"v\", q = { r = 1 } }\n[sub]\n# level\nlevel = \"x\"\nlevle = 1\n"}
+
+// fuzzTemplate ships fuzzTarget's defaults, and fuzzRules refuses, each at its
+// key: a port out of range, a ratio above 1, a name that is the level, more
+// than three tags, a meta key "bad" and an item counting below zero
+const fuzzTemplate = "# the name\nname = \"x\"\nport = 80 # http\nratio = 0.5\non = false\ntags = [\"a\"]\nids = [1]\n\n# labels\n[meta]\nk = \"v\"\n\n" +
+	"[sub]\n# how much is logged\nlevel = \"info\"\n\n[[items]]\nname = \"a\"\nn = 1\n"
+
+func fuzzRules(c *fuzzTarget) error {
+	var refused []error
+	refuse := func(when bool, paths ...string) {
+		for _, path := range paths {
+			if when {
+				refused = append(refused, &KeyError{Path: path, Err: errors.New("refused")})
+			}
+		}
+	}
+	refuse(c.Port < 0 || c.Port > 65535, "port")
+	refuse(c.Ratio > 1, "ratio")
+	refuse(c.Name == c.Sub.Level, "name", "sub.level")
+	refuse(len(c.Tags) > 3, "tags")
+	_, bad := c.Meta["bad"]
+	refuse(bad, "meta.bad")
+	for i, item := range c.Items {
+		refuse(item.N < 0, fmt.Sprintf("items[%d].n", i))
+	}
+	return errors.Join(refused...)
+}
+
+// Upgrade never panics, refuses only what does not parse, and leaves a document
+// that loads under StrictKeys and upgrades to itself; one that loaded as it was
+// keeps every value and has none reset
+func FuzzUpgrade(f *testing.F) {
+	for _, s := range fuzzDocuments {
+		f.Add([]byte(s))
+	}
+	build := func(strict bool) *Config {
+		b := NewBuilder().WithTarget(&fuzzTarget{}).WithTemplate([]byte(fuzzTemplate)).WithTypedValidator(fuzzRules).WithArgs(nil)
+		if strict {
+			b.WithStrictKeys()
+		}
+		cfg, err := b.Build()
+		if err != nil {
+			f.Fatal(err)
+		}
+		return cfg
+	}
+	cfg, strict, m := build(false), build(true), &memStore{}
+	f.Fuzz(func(t *testing.T, data []byte) {
+		out, changes, err := cfg.Upgrade(data)
+		if _, syntax := toml.NewParser(data).Parse(); syntax != nil {
+			if !errors.Is(err, ErrDecode) || out != nil {
+				t.Fatalf("%q does not parse (%v) and upgrades to %q, %v", data, syntax, out, err)
+			}
+			return
+		}
+		if err != nil {
+			t.Fatalf("upgrade of %q: %v", data, err)
+		}
+		if again, more, err := cfg.Upgrade(out); err != nil || len(more) != 0 || !bytes.Equal(again, out) {
+			t.Fatalf("%q upgrades to %q, and that to %q with %v, %v", data, out, again, more, err)
+		}
+		m.data, m.held = out, true
+		if err := strict.LoadStore(m); err != nil {
+			t.Fatalf("%q upgrades to %q, which does not load: %v", data, out, err)
+		}
+		if m.data = data; cfg.LoadStore(m) != nil {
+			return
+		}
+		was, _ := cfg.AsStruct()
+		now, _ := strict.AsStruct()
+		if !reflect.DeepEqual(was, now) || slices.ContainsFunc(changes, func(c Change) bool { return c.Kind == ChangeReset }) {
+			t.Fatalf("%q loads as %+v and upgrades to %q, which loads as %+v, with %v", data, was, out, now, changes)
 		}
 	})
 }

@@ -1,24 +1,64 @@
 # Validation
 
-Registration defaults define conversion types. Set, SetSource and complete source
-loads reject incompatible values before publication. Overflow, fractional integer
-conversion, non-finite values and invalid textual duration/time/network values error.
-Untyped nil defaults leave the value type open within the supported value graph.
+A value reaches readers only after its type and the validators accepted the whole
+state it would make. Every change is such a publication: a load of the file, the
+environment or the command line, bound flags, a watcher's reload, `Set`,
+`SetSource`, `SetAll`, `Reset`, `ResetSource`, `SetPrecedence`, `SetLoadOptions`,
+a registration, `Unregister` and `SetTemplate`. A refused one returns the error
+and leaves the prior state.
 
-`Validate(paths...)` requires a registered path to have a supplied value, even if it
-equals the default. `RegisterRequired` and `required:"true"` fields are collected by
-`Validate()` with no arguments and by Build. Defaults alone do not satisfy required
-inputs. Registration of a struct is staged, so a duplicate or invalid field cannot
-leave a partially registered schema.
+## What is checked, in order
 
-Build supports `WithValidator(func(*Config) error)` and a matching
-`WithTypedValidator(func(*T) error)`. They run at initialization. They are not rerun
-on runtime changes: apply application-level constraints before adopting a new
-snapshot when those constraints must hold after reconfiguration.
+1. Each admitted value against its path's default type: overflow, a fractional
+   integer, a non-finite float, text that is no duration, time, address or URL,
+   and a bare number for a duration are refused. An untyped nil default leaves
+   the type open.
+2. The required paths, once Build has run: `RegisterRequired` and
+   `required:"true"` fields must be set by a source that outranks the defaults,
+   even to the default's value. A Config made by `New` checks them only in
+   `Validate()`; `Validate(paths...)` checks the paths it names.
+3. The typed validators, `func(*T) error`, on a struct decoded from the state.
+4. The other validators, a `ValidatorFunc`, each on a Config that answers for
+   the state to publish alone (`Get`, `GetSource`, `SourceOf`, `AsStruct`,
+   `Document`, `UnknownKeys`) and is dropped after the call.
 
-Helpers include Port, Positive, NonNegative, IPAddress, IPv4Address, IPv6Address,
-URLPath, OneOf, Range, Pattern and NonEmpty. Pattern compiles its expression when the
-validator is created and panics on an invalid expression. Network validators allow
-the documented empty/unspecified defaults. An error quotes the string it echoes,
-control runes escaped. Use errors.Is with ErrValidation, ErrTypeMismatch and
-ErrDecode to handle failures.
+## Validators
+
+The Builder installs them (`WithValidator`, `WithTypedValidator`) and they stay
+with the Config and its clones.
+
+- A validator may read the Config it belongs to, which still holds the prior
+  state. It must not change it: a `Set` or a load from inside a validator waits
+  for good.
+- Its error refuses the change and comes back as worded, unprefixed, matching
+  `ErrValidation`; `errors.Unwrap` gives the validator's own error.
+- To name what it refuses it returns a `*KeyError{Path, Err}`, or several joined
+  with `errors.Join`. `Upgrade` resets those paths; a refusal that names none
+  fails it.
+- `Upgrade` and `Persist` also run the validators, on a document's values over
+  the defaults: without the required paths, without the other sources' values,
+  and under no Config lock, so possibly beside a publication's call. A validator
+  therefore guards what it shares, and one that passes only with a value another
+  source gives fails both.
+- `Clone().Set(...)` answers whether a change would pass without making it.
+
+```go
+func portRule(c *config.Config) error {
+	port, err := config.GetTyped[int64](c, "server.port")
+	if err != nil {
+		return err
+	}
+	if port < 1024 {
+		return &config.KeyError{Path: "server.port", Err: errors.New("must be 1024 or above")}
+	}
+	return nil
+}
+```
+
+## Helpers
+
+Port, Positive, NonNegative, IPAddress, IPv4Address, IPv6Address, URLPath, OneOf,
+Range, Pattern and NonEmpty check one value. Pattern compiles its expression when
+made and panics on an invalid one. The address validators accept the empty and
+the unspecified address. An error quotes the string it echoes, control runes
+escaped.

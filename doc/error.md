@@ -1,0 +1,72 @@
+# Errors
+
+Match with `errors.Is` and `errors.As`, never by text.
+
+## Kinds
+
+An error has one kind, the one that says what failed.
+
+- `ErrConfigNotFound`: the file, or a store's document, is not there
+- `ErrFileAccess`: a file that cannot be read or written, or that a check refuses:
+  unreadable, not regular, too large, a climbing path. Three narrower errors each
+  match it too:
+  - `ErrFileOwner`: the file belongs to another user but root
+    (EnforceFileOwnership), or a store would write through a link of another owner
+    or over a file it cannot leave its owner's
+  - `ErrFileMode`: its group or others may write it (EnforceFileOwnership)
+  - `ErrStoreBusy`: the store's lock stayed held by another writer
+- `ErrFileFormat`: a `.json`, `.yaml` or `.yml` name, values TOML cannot hold, a
+  document past the edit budget
+- `ErrDecode`: TOML that does not parse, and a read's conversion: a `Scan`,
+  `ScanMap`, `AsStruct` or `GetTyped` destination that cannot take the stored value
+- `ErrTypeMismatch`: a value refused at a path on its way in; `ErrValueSize`
+  matches too for a string over MaxValueSize (1 MiB)
+- `ErrValidation`: a validator's refusal, a required path no source sets, a key
+  StrictKeys refuses
+- The call's own mistakes: `ErrPathNotRegistered` (Set, Unregister, a whitelist, a
+  flag's mapping, a template's key), `ErrPathNotFound` (a typed read),
+  `ErrInvalidPath` (key syntax, an overlap), `ErrNotConfigured` (a setup that is
+  lacking or contradicts itself: AsStruct or a typed validator without a target, a
+  second Build, a nil store, WithStore beside WithSecurityOptions)
+
+## Origins
+
+Beside its kind, every error of an environment load matches `ErrEnvParse`, and
+every error of a command-line load or of bound flags `ErrCLIParse`, a validator's
+refusal inside that load included. A file or store load carries no origin, nor
+does an error of Build's joint judgment.
+
+## Paths and keys
+
+- `*KeyError{Path, Err}`: a value refused at a registered path, from a type or
+  from a validator. Its text is `path: reason`.
+- `*UnknownKeysError{Source, Keys}`: the load StrictKeys refused, with the keys as
+  `UnknownKeys` lists them. It matches `ErrValidation`.
+
+## Text
+
+config's own errors are one line and start with where the failure is, as the user
+wrote it: the file a FileStore names, the variable, the `--key`, the flag. Control
+runes in a file's name are escaped; a backslash and a quote stay as written.
+Another store's errors carry no place, and a validator's text is its own.
+
+```
+config file "app.toml" not found
+config file "app.toml": failed to parse TOML: unexpected value token Newline at line 2
+config file "app.toml": server.port: cannot convert int64 to uint16
+config file "app.toml": server: not a table
+config file "app.toml": unknown key "prot"
+APP_SERVER_PORT: invalid unsigned integer: invalid syntax
+--server.port: invalid unsigned integer: invalid syntax
+--server.port needs a value
+--prot, --zz: unknown keys
+flag -p: invalid unsigned integer: invalid syntax
+server.port: must be 1024 or above
+```
+
+- A value of a wrong kind or out of range reads `cannot convert <Go type> to <Go
+  type>`; refused text reads `invalid duration: want a number and a unit, as 30s`,
+  `invalid time: want RFC 3339`, `invalid URL`, `invalid IP address`. A list names
+  the element: `links: index 1: invalid URL`.
+- A read's conversion names no path in `GetTyped`, and the fields in `Scan`.
+- Build joins the environment's and the command line's errors, a line each.

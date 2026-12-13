@@ -4,7 +4,9 @@
 package config
 
 import (
+	"errors"
 	"fmt"
+	"maps"
 	"reflect"
 	"slices"
 	"sync"
@@ -21,7 +23,6 @@ type configItem struct {
 
 // structCache holds AsStruct's last decode while version matches the Config's
 type structCache struct {
-	target     any // the caller's struct, written once by Build
 	targetType reflect.Type
 	snapshot   any // never handed out: AsStruct returns copies
 	prefix     string
@@ -30,110 +31,242 @@ type structCache struct {
 	mu         sync.RWMutex
 }
 
-// SecurityOptions are the checks LoadFile and the watcher apply to the file they
-// read; Save keeps to MaxFileSize too
+// SecurityOptions are the checks a FileStore applies to the file it reads and
+// writes; none is on unless set
 type SecurityOptions struct {
 	PreventPathTraversal bool  // refuse a relative path climbing above the working directory
-	EnforceFileOwnership bool  // Unix only: refuse another user's file, or one writable by its group or all
+	EnforceFileOwnership bool  // Unix only: refuse a file of another user but root, or one writable by its group or all
 	MaxFileSize          int64 // bytes; zero for DefaultMaxFileSize
 }
 
-// Config manages application configuration. It can be used in two primary ways:
-// 1. As a dynamic key-value store, accessed via Get() and GetTyped[T]()
-// 2. As a source for typed structs, populated via Scan() or AsStruct()
+// state is what a publication replaces whole. Once published, its items map and
+// each item's values map are never written again: a candidate clones what it changes.
+type state struct {
+	items    map[string]configItem
+	options  LoadOptions
+	store    Store               // where the file source loads from; a watcher follows a FileStore
+	document []byte              // the file source's text as applied, nil while it holds none
+	template []byte              // the document the defaults came from, which Upgrade fills from and a new file starts as
+	sum      [32]byte            // sha256 of what the store held when the file source was last applied
+	unknown  map[Source][]string // by source, what its last load held that no path takes
+	args     []string            // the command line's words that are no flag
+	built    bool                // Build ran: every publication checks the required paths
+}
+
+// Config manages application configuration, read as a dynamic key-value store,
+// Get() and GetTyped[T](), or as typed structs, Scan() and AsStruct(). Every
+// change is one publication: readers see it whole, once its types and the
+// validators accepted the state it makes, or not at all.
 type Config struct {
-	items          map[string]configItem
+	state
+	pub            sync.Mutex   // one publication at a time; taken before mutex, never under it
+	mutex          sync.RWMutex // write-locked for a swap, never across a validator or I/O
 	securityOpts   *SecurityOptions
-	mutex          sync.RWMutex
-	options        LoadOptions
-	loadedFile     []byte // the last file loaded, whose text a save edits
-	fileGeneration uint64 // invalidates staged watcher reloads
+	fileGeneration uint64          // invalidates staged watcher reloads
+	refused        [32]byte        // sha256 of the document a load last refused, which a watcher reports no second time
+	pending        map[string]bool // the paths given a runtime value no Persist has stored; one may hold none by now
+	writing        sync.Mutex      // one Persist or Save at a time, from the values it takes to its store
 	version        atomic.Int64
 	structCache    *structCache
-	unknownCLIKeys []string // the last CLI load's unregistered paths and strays
 	watcher        *watcher
-	configFilePath string
+	validators     []ValidatorFunc // Build installs both, and nothing writes them after
+	typed          []reflect.Value
 }
 
 func New() *Config {
-	return &Config{
-		items:   make(map[string]configItem),
-		options: DefaultLoadOptions(),
-	}
+	return &Config{state: state{items: make(map[string]configItem), options: DefaultLoadOptions()}}
 }
 
+// NewWithOptions is New under opts, completed as SetLoadOptions completes them;
+// it panics on a source that is none, having no error to return
 func NewWithOptions(opts LoadOptions) *Config {
+	opts, err := ownOptions(opts)
+	if err != nil {
+		panic("config: " + err.Error())
+	}
 	c := New()
-	c.options = cloneLoadOptions(opts)
+	c.options = opts
 	return c
 }
 
-// SetLoadOptions replaces the load options and recomputes every effective value
-func (c *Config) SetLoadOptions(opts LoadOptions) {
-	c.mutex.Lock()
-	defer c.mutex.Unlock()
-
-	c.options = cloneLoadOptions(opts)
-	for path, item := range c.items {
-		item.currentValue = c.computeValue(item)
-		c.items[path] = item
-	}
-	c.invalidateCache()
+// candidate is the state one publication would make
+type candidate struct {
+	state
+	before    map[string]configItem // the published items it started from
+	owned     map[string]bool       // paths whose values map is its own, their effective value due
+	all       bool                  // the precedence moved: every effective value is due
+	fileMoved bool                  // the file source was replaced: a staged reload is stale
+	owed      []string              // the paths given a runtime value, which a Persist owes its store
+	guard     func() error          // run under mutex before the swap; an error ends the publication
 }
 
-// SetPrecedence orders the sources, first wins; SourceDefault is appended when
-// missing, and each path whose effective value changes is notified
-func (c *Config) SetPrecedence(sources ...Source) error {
-	sources = slices.Clone(sources)
-	required := map[Source]bool{
-		SourceDefault: false,
-		SourceFile:    false,
-		SourceEnv:     false,
-		SourceCLI:     false,
-	}
+// errDropped ends a publication that has nothing to publish; it is no failure
+var errDropped = errors.New("config: publication dropped")
 
-	for _, s := range sources {
-		if _, valid := required[s]; !valid {
-			return wrapError(ErrTypeMismatch, fmt.Errorf("invalid source: %q", s))
-		}
-		required[s] = true
+// publish is the one path a change takes: edit assembles a candidate, check
+// judges it whole, and it replaces the published state. An error leaves the
+// Config as it was. Only pub is held while edit and the validators run, so they
+// may read the Config and must not change it.
+func (c *Config) publish(edit func(next *candidate) error) error {
+	c.pub.Lock()
+	defer c.pub.Unlock()
+	c.mutex.RLock()
+	next := &candidate{state: c.state, before: c.items, owned: make(map[string]bool)}
+	c.mutex.RUnlock()
+	next.items = maps.Clone(next.items)
+	if err := edit(next); err != nil {
+		return err
 	}
-
-	if !required[SourceDefault] {
-		sources = append(sources, SourceDefault)
+	if err := c.check(next); err != nil {
+		return err
 	}
-
 	c.mutex.Lock()
 	defer c.mutex.Unlock()
+	if next.guard != nil {
+		if err := next.guard(); err != nil {
+			return err
+		}
+	}
+	if next.fileMoved {
+		c.fileGeneration++
+		c.refused = [32]byte{}
+		// A load of the file being watched keeps the watcher and its subscriptions
+		if file, ok := fileOf(next.store); c.watcher != nil && (!ok || file.Path != c.watcher.path) {
+			c.watcher.stop()
+			c.watcher = nil
+		}
+	}
+	if len(next.owed) > 0 && c.pending == nil {
+		c.pending = make(map[string]bool)
+	}
+	for _, path := range next.owed {
+		c.pending[path] = true
+	}
+	c.state = next.state
+	c.version.Add(1)
+	return nil
+}
 
-	oldPrecedence := c.options.Sources
-	if reflect.DeepEqual(oldPrecedence, sources) {
+// check is what every publication passes, in order: the effective values, the
+// required paths once Build has run, the typed validators on a struct decoded for
+// them, each validator on a Config of the candidate alone. A validator's refusal
+// reads as the validator worded it.
+func (c *Config) check(next *candidate) error {
+	for path, item := range next.items {
+		if next.all || next.owned[path] {
+			item.currentValue = next.effective(item)
+			next.items[path] = item
+		}
+	}
+	if next.built {
+		if err := next.missing(); err != nil {
+			return err
+		}
+	}
+	if len(c.typed) > 0 {
+		// Not AsStruct's snapshot: a validator may write through the pointer
+		target := reflect.New(c.structCache.targetType)
+		if err := decodeConfig(navigateToPath(next.nested(""), c.structCache.prefix), target.Interface()); err != nil {
+			return err
+		}
+		for _, validator := range c.typed {
+			if err, _ := validator.Call([]reflect.Value{target})[0].Interface().(error); err != nil {
+				return wrapError(ErrValidation, err)
+			}
+		}
+	}
+	judged := next.state
+	judged.store = nil // a watcher started on a validator's Config would outlive the call
+	for _, validator := range c.validators {
+		if err := validator(c.detached(judged)); err != nil {
+			return wrapError(ErrValidation, err)
+		}
+	}
+	return nil
+}
+
+// detached is a Config of s with its own locks and cache, no watcher and no
+// validators: what a validator is given, and where Clone starts
+func (c *Config) detached(s state) *Config {
+	d := &Config{state: s}
+	if c.structCache != nil {
+		d.structCache = &structCache{targetType: c.structCache.targetType, prefix: c.structCache.prefix}
+	}
+	return d
+}
+
+// own gives path's item with a values map the candidate may write: the published
+// map is cloned the first time, and the path's effective value becomes due
+func (n *candidate) own(path string) configItem {
+	item := n.items[path]
+	if !n.owned[path] {
+		n.owned[path] = true
+		item.values = maps.Clone(item.values)
+	}
+	if item.values == nil {
+		item.values = make(map[Source]any)
+	}
+	n.items[path] = item
+	return item
+}
+
+// changed lists, in path order, the paths whose effective value the candidate moved
+func (n *candidate) changed() []string {
+	var paths []string
+	for path, item := range n.items {
+		if (n.all || n.owned[path]) && !reflect.DeepEqual(n.before[path].currentValue, item.currentValue) {
+			paths = append(paths, path)
+		}
+	}
+	slices.Sort(paths)
+	return paths
+}
+
+// SetLoadOptions replaces the load options and recomputes every effective value.
+// Its precedence is the default one when it names none, and is completed as
+// SetPrecedence completes one.
+func (c *Config) SetLoadOptions(opts LoadOptions) error {
+	opts, err := ownOptions(opts)
+	if err != nil {
+		return err
+	}
+	return c.publish(func(next *candidate) error {
+		next.options, next.all = opts, true
 		return nil
+	})
+}
+
+// SetPrecedence orders the sources, first wins: SourceRuntime goes first and
+// SourceDefault last when the list lacks them, and a source listed after the
+// default never applies. Each path whose effective value changes is notified.
+func (c *Config) SetPrecedence(sources ...Source) error {
+	sources, err := sourceOrder(sources)
+	if err != nil {
+		return err
 	}
-
-	oldValues := make(map[string]any)
-	for path, item := range c.items {
-		oldValues[path] = item.currentValue
-	}
-
-	c.options.Sources = sources
-
-	changedPaths := make([]string, 0)
-	for path, item := range c.items {
-		item.currentValue = c.computeValue(item)
-		if !reflect.DeepEqual(oldValues[path], item.currentValue) {
-			changedPaths = append(changedPaths, path)
+	var done *candidate
+	err = c.publish(func(next *candidate) error {
+		if slices.Equal(next.options.Sources, sources) {
+			return errDropped
 		}
-		c.items[path] = item
+		done = next
+		next.options.Sources, next.all = sources, true
+		return nil
+	})
+	if err != nil {
+		if err == errDropped {
+			return nil
+		}
+		return err
 	}
-
-	if c.watcher != nil && len(changedPaths) > 0 {
-		for _, path := range changedPaths {
-			c.watcher.notifyWatchers(fmt.Sprintf("%s:%s", EventPrecedenceChanged, path))
+	c.mutex.RLock()
+	w := c.watcher
+	c.mutex.RUnlock()
+	if w != nil {
+		for _, path := range done.changed() {
+			w.notifyWatchers(EventPrecedenceChanged + ":" + path)
 		}
 	}
-
-	c.invalidateCache()
 	return nil
 }
 
@@ -146,12 +279,27 @@ func (c *Config) GetPrecedence() []Source {
 	return result
 }
 
-// SetSecurityOptions applies to the next load and makes a pending watcher reload stale
+// SetSecurityOptions sets the checks LoadFile and Save give their file from now
+// on; the file already loaded, and its watcher, keep those of its load
 func (c *Config) SetSecurityOptions(opts SecurityOptions) {
 	c.mutex.Lock()
 	defer c.mutex.Unlock()
 	c.securityOpts = &opts
-	c.fileGeneration++
+}
+
+// refuse notes the digest of a document a load refused
+func (c *Config) refuse(sum [32]byte) {
+	c.mutex.Lock()
+	defer c.mutex.Unlock()
+	c.refused = sum
+}
+
+// Document is the text of the file source as it was applied, nil until a load
+// applied one and once the file source is reset
+func (c *Config) Document() []byte {
+	c.mutex.RLock()
+	defer c.mutex.RUnlock()
+	return slices.Clone(c.document)
 }
 
 // Get returns a copy of path's effective value and whether path is registered
@@ -185,60 +333,78 @@ func (c *Config) GetSource(path string, source Source) (any, bool) {
 	return cloneOwned(val), exists
 }
 
-// Set writes value to the first source in precedence, SourceCLI by default;
-// the next load of that source replaces it
+// Set gives path a runtime value, which outranks every load by default and which
+// no load replaces; nil takes it away. A string is one value, never split.
 func (c *Config) Set(path string, value any) error {
-	c.mutex.Lock()
-	defer c.mutex.Unlock()
-	return c.setSourceLocked(c.options.Sources[0], path, value)
+	return c.SetAll(SourceRuntime, map[string]any{path: value})
 }
 
+// SetSource gives path a value in source, nil taking it away. A text source's
+// string for a list path splits at commas, as its load's would.
 func (c *Config) SetSource(source Source, path string, value any) error {
-	c.mutex.Lock()
-	defer c.mutex.Unlock()
-	return c.setSourceLocked(source, path, value)
+	return c.SetAll(source, map[string]any{path: value})
 }
 
-func (c *Config) setSourceLocked(source Source, path string, value any) error {
-	item, registered := c.items[path]
-	if !registered {
-		return wrapError(ErrPathNotRegistered, fmt.Errorf("path %q is not registered", path))
-	}
-
-	if str, ok := value.(string); ok && len(str) > MaxValueSize {
-		return ErrValueSize
-	}
-
-	if item.values == nil {
-		item.values = make(map[Source]any)
-	}
-
+// SetAll joins values, by path, to what source holds, in one publication: all
+// are admitted or none, so values that pass only together may be set. A nil
+// value takes the path's value in source away; a default it makes the type's zero.
+func (c *Config) SetAll(source Source, values map[string]any) error {
 	if !validSource(source) {
 		return wrapError(ErrTypeMismatch, fmt.Errorf("invalid source %q", source))
 	}
-	if source == SourceEnv || source == SourceCLI {
-		value = textList(item.defaultValue, value)
+	return c.publish(func(next *candidate) error {
+		// In path order, so the first refusal is the same every run
+		for _, path := range slices.Sorted(maps.Keys(values)) {
+			if err := next.set(source, path, values[path]); err != nil {
+				return err
+			}
+		}
+		return nil
+	})
+}
+
+// set is the one place a value joins or leaves a source outside that source's load
+func (n *candidate) set(source Source, path string, value any) error {
+	item, registered := n.items[path]
+	if !registered {
+		return wrapError(ErrPathNotRegistered, fmt.Errorf("path %q is not registered", path))
 	}
-	if err := validateValue(item, value); err != nil {
-		return err
+	if value == nil && source != SourceDefault {
+		if _, held := item.values[source]; held {
+			delete(n.own(path).values, source)
+		}
+		return nil
 	}
-	owned, err := copyValue(value)
+	value, err := admitValue(path, item, source, value)
 	if err != nil {
 		return err
 	}
-	value = owned
-	if source == SourceDefault {
-		if value, err = typedValue(item, value); err != nil {
-			return err
+	if source != SourceDefault {
+		if n.own(path).values[source] = value; source == SourceRuntime {
+			n.owed = append(n.owed, path)
 		}
-		item.defaultValue = value
-	} else {
-		item.values[source] = value
+		return nil
 	}
-	item.currentValue = c.computeValue(item)
-	c.items[path] = item
-	c.invalidateCache()
+	if value, err = typedValue(item, value); err != nil {
+		return refused(path, err)
+	}
+	item = n.own(path)
+	item.defaultValue = value
+	n.items[path] = item
 	return nil
+}
+
+// SourceOf is the source that supplies path's effective value, SourceDefault
+// when none holds one, and whether path is registered
+func (c *Config) SourceOf(path string) (Source, bool) {
+	c.mutex.RLock()
+	defer c.mutex.RUnlock()
+	item, registered := c.items[path]
+	if !registered {
+		return "", false
+	}
+	source, _ := c.supplier(item)
+	return source, true
 }
 
 // GetSources returns copies of path's values, by the sources that set one
@@ -259,38 +425,34 @@ func (c *Config) GetSources(path string) map[Source]any {
 }
 
 // Reset clears every source, leaving the registered defaults
-func (c *Config) Reset() {
-	c.mutex.Lock()
-	defer c.mutex.Unlock()
-
-	c.unknownCLIKeys = nil
-	c.fileGeneration++
-	for path, item := range c.items {
-		item.values = make(map[Source]any)
-		item.currentValue = item.defaultValue
-		c.items[path] = item
-	}
-
-	c.invalidateCache()
+func (c *Config) Reset() error {
+	return c.publish(func(next *candidate) error {
+		for path, item := range next.items {
+			if len(item.values) != 0 {
+				clear(next.own(path).values)
+			}
+		}
+		next.unknown, next.args, next.document, next.fileMoved = nil, nil, nil, true
+		return nil
+	})
 }
 
-func (c *Config) ResetSource(source Source) {
-	c.mutex.Lock()
-	defer c.mutex.Unlock()
-
-	switch source {
-	case SourceFile:
-		c.fileGeneration++
-	case SourceCLI:
-		c.unknownCLIKeys = nil
-	}
-	for path, item := range c.items {
-		delete(item.values, source)
-		item.currentValue = c.computeValue(item)
-		c.items[path] = item
-	}
-
-	c.invalidateCache()
+func (c *Config) ResetSource(source Source) error {
+	return c.publish(func(next *candidate) error {
+		for path, item := range next.items {
+			if _, held := item.values[source]; held {
+				delete(next.own(path).values, source)
+			}
+		}
+		next.setUnknown(source, nil)
+		switch source {
+		case SourceFile:
+			next.document, next.fileMoved = nil, true
+		case SourceCLI:
+			next.args = nil
+		}
+		return nil
+	})
 }
 
 // AsStruct decodes the effective values into a new copy of the target type
@@ -306,35 +468,70 @@ func (c *Config) AsStruct() (any, error) {
 	version := c.version.Load()
 	if !cache.populated || cache.version != version {
 		next := reflect.New(cache.targetType)
-		if err := decodeConfig(navigateToPath(c.nestedLocked(""), cache.prefix), next.Interface()); err != nil {
+		if err := decodeConfig(navigateToPath(c.nested(""), cache.prefix), next.Interface()); err != nil {
 			return nil, err
 		}
 		cache.snapshot = next.Interface()
 		cache.version, cache.populated = version, true
 	}
-	return copyValue(cache.snapshot)
+	out, err := copyValue(cache.snapshot)
+	if err != nil {
+		return nil, wrapError(ErrTypeMismatch, err)
+	}
+	return out, nil
 }
 
-// UnknownCLIKeys returns CLI paths that matched no registered config path
-func (c *Config) UnknownCLIKeys() []string {
+// UnknownKeys lists what source's last load held that no registered path takes:
+// for SourceCLI the --keys, sorted; for SourceFile the document's keys, table by
+// table, a list's element by its index as servers[0].prot; for SourceEnv the
+// variables set under the Config's prefix that no path reads. Another source has none.
+func (c *Config) UnknownKeys(source Source) []string {
 	c.mutex.RLock()
 	defer c.mutex.RUnlock()
-	return slices.Clone(c.unknownCLIKeys)
+	return slices.Clone(c.unknown[source])
 }
 
-func (c *Config) computeValue(item configItem) any {
-	for _, source := range c.options.Sources {
+// Args lists the command line's words that are no flag, before and after "--",
+// in order; with flags bound in its place, the flag set's own
+func (c *Config) Args() []string {
+	c.mutex.RLock()
+	defer c.mutex.RUnlock()
+	return slices.Clone(c.args)
+}
+
+// setUnknown records what source's load held that no path takes, in a map of
+// the candidate's own
+func (n *candidate) setUnknown(source Source, keys []string) {
+	if len(keys) == 0 && n.unknown[source] == nil {
+		return
+	}
+	n.unknown = maps.Clone(n.unknown)
+	if n.unknown == nil {
+		n.unknown = make(map[Source][]string)
+	}
+	if n.unknown[source] = keys; len(keys) == 0 {
+		delete(n.unknown, source)
+	}
+}
+
+// supplier is the first source in precedence order that holds a value for item,
+// SourceDefault and false when none does
+func (s *state) supplier(item configItem) (Source, bool) {
+	for _, source := range s.options.Sources {
 		if source == SourceDefault {
-			return item.defaultValue
+			break
 		}
-		if val, exists := item.values[source]; exists && val != nil {
-			return val
+		if _, held := item.values[source]; held {
+			return source, true
 		}
 	}
-	return item.defaultValue
+	return SourceDefault, false
 }
 
-// invalidateCache moves the version AsStruct's cache is valid for
-func (c *Config) invalidateCache() {
-	c.version.Add(1)
+// effective is item's value from the source that supplies it, else its default
+func (s *state) effective(item configItem) any {
+	if source, held := s.supplier(item); held {
+		return item.values[source]
+	}
+	return item.defaultValue
 }

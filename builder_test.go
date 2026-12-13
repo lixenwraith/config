@@ -1,9 +1,15 @@
 package config
 
 import (
+	"errors"
+	"flag"
 	"fmt"
+	"os"
 	"path/filepath"
+	"slices"
+	"strings"
 	"testing"
+	"time"
 )
 
 func TestBuilder(t *testing.T) {
@@ -109,63 +115,6 @@ func TestBuilder(t *testing.T) {
 		checkEqual(t, result, target)
 	})
 
-	t.Run("BuilderWithValidator", func(t *testing.T) {
-		type UserConfig struct {
-			Port int `toml:"port"`
-		}
-
-		validatorCalled := false
-		validator := func(cfg *Config) error {
-			validatorCalled = true
-			val, exists := cfg.Get("port")
-			if !exists {
-				return fmt.Errorf("port not found")
-			}
-			// Convert to int - could be int64 from storage
-			var port int
-			switch v := val.(type) {
-			case int:
-				port = v
-			case int64:
-				port = int(v)
-			default:
-				return fmt.Errorf("port has unexpected type %T", v)
-			}
-
-			if port < 1024 {
-				return fmt.Errorf("port %d is below 1024", port)
-			}
-			return nil
-		}
-
-		cfg, err := NewBuilder().
-			WithDefaults(&UserConfig{Port: 8080}).
-			WithValidator(validator).
-			Build()
-
-		mustNoError(t, err)
-		if got := cfg; got == nil {
-			t.Errorf("got %v, want non-nil", got)
-		}
-		if !validatorCalled {
-			t.Errorf("validatorCalled should be true")
-		}
-
-		validatorCalled = false
-		cfg2, err := NewBuilder().
-			WithDefaults(&UserConfig{Port: 80}).
-			WithValidator(validator).
-			Build()
-
-		if got := cfg2; got != nil {
-			t.Errorf("got %v, want nil", got)
-		}
-		checkErrorContains(t, err, "configuration validation failed")
-		if !validatorCalled {
-			t.Errorf("validatorCalled should be true")
-		}
-	})
-
 	t.Run("BuilderErrorAccumulation", func(t *testing.T) {
 		_, err := NewBuilder().
 			WithSources(Source("xml")).
@@ -196,106 +145,124 @@ func TestBuilder(t *testing.T) {
 				WithTarget("not-a-pointer").
 				MustBuild()
 		})
+		// A validator's own error may match a missing file: there is no Config to return
+		mustPanic(t, func() {
+			NewBuilder().WithArgs(nil).WithValidator(func(*Config) error { return ErrConfigNotFound }).MustBuild()
+		})
 	})
 }
 
-func TestFileDiscovery(t *testing.T) {
-	t.Run("DiscoveryWithCLIFlag", func(t *testing.T) {
-		tmpDir := t.TempDir()
-		configFile := filepath.Join(tmpDir, "custom.toml")
-		writeTestFile(t, configFile, []byte(`test = "value"`), 0644)
+// discoveryBuilder registers a name and a switch; planted writes a file that sets the name
+func discoveryBuilder(args ...string) *Builder {
+	return NewBuilder().WithArgs(args).WithDefaults(struct {
+		Name  string `toml:"name"`
+		Debug bool   `toml:"debug"`
+	}{Name: "default"})
+}
 
-		opts := DefaultDiscoveryOptions("myapp")
+func planted(t *testing.T, name string, elem ...string) string {
+	t.Helper()
+	path := filepath.Join(elem...)
+	mustNoError(t, os.MkdirAll(filepath.Dir(path), 0755))
+	writeTestFile(t, path, []byte(`name = "`+name+`"`), 0644)
+	return path
+}
 
-		cfg, err := NewBuilder().
-			WithDefaults(struct {
-				Test string `toml:"test"`
-			}{Test: "default"}).
-			WithArgs([]string{"--config", configFile}).
-			WithFileDiscovery(opts).
-			Build()
+func loadedName(t *testing.T, cfg *Config, err error) string {
+	t.Helper()
+	mustNoError(t, err)
+	name, _ := cfg.Get("name")
+	return name.(string)
+}
 
-		mustNoError(t, err)
+func TestDiscoveryReadsItsFlagAsLoadCLIDoes(t *testing.T) {
+	dir := t.TempDir()
+	one, two := planted(t, "one", dir, "one.toml"), planted(t, "two", dir, "two.toml")
+	opts := FileDiscoveryOptions{CLIFlag: "--config"}
 
-		val, _ := cfg.Get("test")
-		checkEqual(t, val, "value")
-		if unknown := cfg.UnknownCLIKeys(); len(unknown) != 0 {
-			t.Errorf("the flag discovery read is a CLI key: %v", unknown)
+	// Whatever the order of the builder calls
+	cfg, err := NewBuilder().WithFileDiscovery(opts).WithDefaults(struct {
+		Name string `toml:"name"`
+	}{}).WithArgs([]string{"--config", one}).Build()
+	checkEqual(t, loadedName(t, cfg, err), "one")
+
+	// The last repeat wins, a bare one before it included, and "--" ends the flags
+	cfg, err = discoveryBuilder("--config", "--config="+one, "w", "--debug", "--config", two, "--", "--config", one).
+		WithFileDiscovery(opts).Build()
+	checkEqual(t, loadedName(t, cfg, err), "two")
+	checkEqual(t, fmt.Sprint(cfg.Args()), fmt.Sprint([]string{"w", "--config", one}))
+	if debug, _ := cfg.Get("debug"); debug != true || len(cfg.UnknownKeys(SourceCLI)) != 0 {
+		t.Errorf("debug = %v, unknown keys %v: the flag is taken out and swallows no switch", debug, cfg.UnknownKeys(SourceCLI))
+	}
+}
+
+func TestDiscoveryFlagWithoutAValueFailsBuild(t *testing.T) {
+	for _, args := range [][]string{{"--config"}, {"--config", "--debug"}, {"--config="}, {"--config", "f", "--config"}} {
+		cfg, err := discoveryBuilder(args...).WithFileDiscovery(FileDiscoveryOptions{CLIFlag: "--config"}).Build()
+		if cfg != nil || !errors.Is(err, ErrCLIParse) || err.Error() != "--config needs a value" {
+			t.Errorf("%q: Config %v, error %v, want --config needs a value", args, cfg != nil, err)
 		}
-	})
+	}
+}
 
-	t.Run("DiscoveryWithEnvVar", func(t *testing.T) {
-		tmpDir := t.TempDir()
-		configFile := filepath.Join(tmpDir, "env.toml")
-		writeTestFile(t, configFile, []byte(`test = "envvalue"`), 0644)
+func TestDiscoveryReadsItsFlagFromTheFlagSet(t *testing.T) {
+	file := planted(t, "set", t.TempDir(), "c.toml")
+	fs := flag.NewFlagSet("app", flag.ContinueOnError)
+	fs.String("c", "", "")
+	fs.Bool("debug", false, "")
+	mustNoError(t, fs.Parse([]string{"-c", file, "-debug"}))
 
-		t.Setenv("MYAPP_CONFIG", configFile)
+	// The arguments are not the command line then
+	cfg, err := discoveryBuilder("--c", "elsewhere.toml").WithFlags(fs, nil).
+		WithFileDiscovery(FileDiscoveryOptions{CLIFlag: "-c"}).Build()
+	checkEqual(t, loadedName(t, cfg, err), "set")
+	if debug, _ := cfg.Get("debug"); fmt.Sprint(debug) != "true" {
+		t.Errorf("debug = %v: the other flags are bound as without discovery", debug)
+	}
 
-		opts := DefaultDiscoveryOptions("myapp")
+	// The arguments have no single-dash flag
+	_, err = discoveryBuilder("-c", file).WithFileDiscovery(FileDiscoveryOptions{CLIFlag: "-c"}).Build()
+	if !errors.Is(err, ErrNotConfigured) {
+		t.Errorf("a -c flag without a flag set: %v, want ErrNotConfigured", err)
+	}
 
-		cfg, err := NewBuilder().
-			WithDefaults(struct {
-				Test string `toml:"test"`
-			}{Test: "default"}).
-			WithFileDiscovery(opts).
-			Build()
+	empty := flag.NewFlagSet("app", flag.ContinueOnError)
+	empty.String("c", "", "")
+	mustNoError(t, empty.Parse([]string{"-c", ""}))
+	_, err = discoveryBuilder().WithFlags(empty, nil).WithFileDiscovery(FileDiscoveryOptions{CLIFlag: "-c"}).Build()
+	if !errors.Is(err, ErrCLIParse) || err.Error() != "flag -c needs a value" {
+		t.Errorf("an empty flag: %v", err)
+	}
+}
 
-		mustNoError(t, err)
+func TestDiscoveryNamedFileIsWithFileOfThatPath(t *testing.T) {
+	dir := t.TempDir()
+	fallback, found := planted(t, "fallback", dir, "fallback.toml"), planted(t, "found", dir, "search", "zzdisc.toml")
+	missing := filepath.Join(dir, "typo.toml")
+	opts := FileDiscoveryOptions{Name: "zzdisc", CLIFlag: "--config", EnvVar: "ZZDISC_CONFIG"}
+	want := `config file "` + missing + `" not found`
 
-		val, _ := cfg.Get("test")
-		checkEqual(t, val, "envvalue")
-	})
+	// Named and missing: not found by its path, not the search's file nor WithFile's
+	opts.Paths = []string{filepath.Dir(found)}
+	cfg, err := discoveryBuilder("--config", missing).WithFile(fallback).WithFileDiscovery(opts).Build()
+	if cfg == nil || !errors.Is(err, ErrConfigNotFound) || err.Error() != want || cfg.Document() != nil {
+		t.Errorf("a flag naming a missing file: %v, want %s", err, want)
+	}
+	t.Setenv("ZZDISC_CONFIG", missing)
+	cfg, err = discoveryBuilder().WithFileDiscovery(opts).WithFile(fallback).Build()
+	if cfg == nil || !errors.Is(err, ErrConfigNotFound) || err.Error() != want {
+		t.Errorf("a variable naming a missing file: %v, want %s", err, want)
+	}
 
-	t.Run("DiscoveryInCurrentDir", func(t *testing.T) {
-		// Discovery runs in an isolated directory and never writes into the checkout.
-		t.Chdir(t.TempDir())
-		configFile := "myapp.toml"
-		writeTestFile(t, configFile, []byte(`test = "cwdvalue"`), 0644)
-
-		opts := FileDiscoveryOptions{
-			Name:          "myapp",
-			Extensions:    []string{".toml"},
-			UseCurrentDir: true,
-		}
-
-		cfg, err := NewBuilder().
-			WithDefaults(struct {
-				Test string `toml:"test"`
-			}{Test: "default"}).
-			WithFileDiscovery(opts).
-			Build()
-
-		mustNoError(t, err)
-
-		val, _ := cfg.Get("test")
-		checkEqual(t, val, "cwdvalue")
-	})
-
-	t.Run("DiscoveryPrecedence", func(t *testing.T) {
-		tmpDir := t.TempDir()
-
-		cliFile := filepath.Join(tmpDir, "cli.toml")
-		envFile := filepath.Join(tmpDir, "env.toml")
-		writeTestFile(t, cliFile, []byte(`test = "clifile"`), 0644)
-		writeTestFile(t, envFile, []byte(`test = "envfile"`), 0644)
-
-		t.Setenv("MYAPP_CONFIG", envFile)
-
-		opts := DefaultDiscoveryOptions("myapp")
-
-		cfg, err := NewBuilder().
-			WithDefaults(struct {
-				Test string `toml:"test"`
-			}{Test: "default"}).
-			WithArgs([]string{"--config", cliFile}).
-			WithFileDiscovery(opts).
-			Build()
-
-		mustNoError(t, err)
-
-		val, _ := cfg.Get("test")
-		checkEqual(t, val, "clifile")
-	})
+	// The flag before the variable, the variable before the search, the search before WithFile
+	cfg, err = discoveryBuilder("--config", fallback).WithFileDiscovery(opts).Build()
+	checkEqual(t, loadedName(t, cfg, err), "fallback")
+	t.Setenv("ZZDISC_CONFIG", "")
+	cfg, err = discoveryBuilder().WithFile(fallback).WithFileDiscovery(opts).Build()
+	checkEqual(t, loadedName(t, cfg, err), "found")
+	opts.Paths = nil
+	cfg, err = discoveryBuilder().WithFileDiscovery(opts).WithFile(fallback).Build()
+	checkEqual(t, loadedName(t, cfg, err), "fallback")
 }
 
 func TestBuilderWithTypedValidator(t *testing.T) {
@@ -303,41 +270,16 @@ func TestBuilderWithTypedValidator(t *testing.T) {
 		Port int `toml:"port"`
 	}
 
-	t.Run("ValidTyped", func(t *testing.T) {
-		target := &Cfg{Port: 8080}
-		validator := func(c *Cfg) error {
-			if c.Port < 1024 {
-				return fmt.Errorf("port too low")
-			}
-			return nil
-		}
-
+	t.Run("WithoutTarget", func(t *testing.T) {
+		ran := false
 		_, err := NewBuilder().
-			WithTarget(target).
-			WithTypedValidator(validator).
+			WithDefaults(&Cfg{Port: 8080}).
+			WithTypedValidator(func(c *Cfg) error { ran = true; return nil }).
 			Build()
 
-		mustNoError(t, err)
-	})
-
-	t.Run("InvalidTyped", func(t *testing.T) {
-		target := &Cfg{Port: 80}
-		validator := func(c *Cfg) error {
-			if c.Port < 1024 {
-				return fmt.Errorf("port too low")
-			}
-			return nil
+		if !errors.Is(err, ErrNotConfigured) || ran {
+			t.Fatalf("err = %v, ran %v: a typed validator has no struct to judge", err, ran)
 		}
-
-		_, err := NewBuilder().
-			WithTarget(target).
-			WithTypedValidator(validator).
-			Build()
-
-		if err == nil {
-			t.Fatalf("expected an error")
-		}
-		checkErrorContains(t, err, "typed configuration validation failed: port too low")
 	})
 
 	t.Run("MismatchedSignature", func(t *testing.T) {
@@ -356,4 +298,338 @@ func TestBuilderWithTypedValidator(t *testing.T) {
 		}
 		checkErrorContains(t, err, "typed validator signature")
 	})
+}
+
+// Build judges the file, the environment and the command line as one state, so
+// values valid only together load; the same change made apart is refused after
+func TestBuildJudgesTheSourcesTogether(t *testing.T) {
+	type C struct {
+		TLS  bool   `toml:"tls"`
+		Cert string `toml:"cert"`
+		Key  string `toml:"key"`
+	}
+	path := filepath.Join(t.TempDir(), "c.toml")
+	writeTestFile(t, path, []byte("tls = true\n"), 0600)
+	t.Setenv("ZZ_CERT", "c.pem")
+	c, err := NewBuilder().WithTarget(&C{}).WithFile(path).WithEnvPrefix("ZZ_").WithArgs([]string{"--key=k.pem"}).
+		WithTypedValidator(func(c *C) error {
+			if c.TLS && (c.Cert == "" || c.Key == "") {
+				return errors.New("tls needs a cert and a key")
+			}
+			return nil
+		}).Build()
+	mustNoError(t, err)
+	if err := c.ResetSource(SourceEnv); !errors.Is(err, ErrValidation) {
+		t.Fatalf("the file and the command line passed without the environment: %v", err)
+	}
+}
+
+// Build reports a failing file alone, else the environment's and the command
+// line's errors, a line each, else the first refusal of a required path, the
+// typed validators and the validators, in that order, and a missing file only
+// when nothing else failed, then with the Config
+func TestBuildErrorOrder(t *testing.T) {
+	type C struct {
+		Port int64 `toml:"port" required:"true"`
+	}
+	dir := t.TempDir()
+	bad, missing := filepath.Join(dir, "bad.toml"), filepath.Join(dir, "missing.toml")
+	writeTestFile(t, bad, []byte(`port = "x"`), 0600)
+	for _, tc := range []struct {
+		file, env, arg string
+		built          bool
+		text           string
+		matches        []error
+	}{
+		{bad, "x", "--port=y", false, `config file "` + bad + `": port: invalid integer: invalid syntax`, []error{ErrTypeMismatch}},
+		{missing, "x", "--port=y", false, "ZZ_PORT: invalid integer: invalid syntax\n--port: invalid integer: invalid syntax", []error{ErrTypeMismatch, ErrEnvParse, ErrCLIParse}},
+		{missing, "", "--port=y", false, "--port: invalid integer: invalid syntax", []error{ErrTypeMismatch, ErrCLIParse}},
+		{missing, "", "", false, "missing required configuration: port", []error{ErrValidation}},
+		{missing, "", "--port=80", false, "port 80 is below 1024", []error{ErrValidation}},
+		{missing, "", "--port=1500", false, "port 1500 is below 2000", []error{ErrValidation}},
+		{missing, "", "--port=8080", true, `config file "` + missing + `" not found`, []error{ErrConfigNotFound}},
+	} {
+		t.Setenv("ZZ_PORT", tc.env)
+		// Each check refuses what the one before it refuses, so the words name the one that ran first
+		c, err := NewBuilder().WithTarget(&C{}).WithFile(tc.file).WithEnvPrefix("ZZ_").WithArgs(strings.Fields(tc.arg)).
+			WithValidator(func(c *Config) error {
+				if port, _ := GetTyped[int64](c, "port"); port < 2000 {
+					return fmt.Errorf("port %d is below 2000", port)
+				}
+				return nil
+			}).
+			WithTypedValidator(func(c *C) error {
+				if c.Port < 1024 {
+					return fmt.Errorf("port %d is below 1024", c.Port)
+				}
+				return nil
+			}).Build()
+		if fmt.Sprint(err) != tc.text || (c != nil) != tc.built {
+			t.Errorf("%s %q %s: built %v, err = %v, want %q", filepath.Base(tc.file), tc.env, tc.arg, c != nil, err, tc.text)
+		}
+		for _, kind := range []error{ErrConfigNotFound, ErrTypeMismatch, ErrEnvParse, ErrCLIParse, ErrValidation} {
+			if errors.Is(err, kind) != slices.Contains(tc.matches, kind) {
+				t.Errorf("%v: errors.Is(_, %v) = %v", err, kind, errors.Is(err, kind))
+			}
+		}
+	}
+}
+
+// A validator is given a Config of the state to publish, which answers Get,
+// GetSource, SourceOf, UnknownKeys, Args and AsStruct for it, while the Config
+// it belongs to holds the prior state; what a validator does to its candidate
+// reaches neither that Config nor the next validator, which is given its own
+func TestValidatorReadsTheCandidate(t *testing.T) {
+	type C struct {
+		Port int64 `toml:"port"`
+	}
+	var own *Config
+	var saw string
+	c, err := NewBuilder().WithTarget(&C{Port: 80}).WithEnvPrefix("QQ_").WithArgs(nil).
+		WithValidator(func(candidate *Config) error {
+			if own == nil {
+				return nil // Build's own publication
+			}
+			port, _ := candidate.Get("port")
+			set, _ := candidate.GetSource("port", SourceCLI)
+			from, _ := candidate.SourceOf("port")
+			snapshot, err := candidate.AsStruct()
+			prior, _ := own.Get("port")
+			priorFrom, _ := own.SourceOf("port")
+			saw = fmt.Sprintf("%v %v %v %v %v %v %v over %v %v %v %v", port, set, from, candidate.UnknownKeys(SourceCLI),
+				candidate.Args(), snapshot, err, prior, priorFrom, own.UnknownKeys(SourceCLI), own.Args())
+			return candidate.Set("port", 1)
+		}).
+		WithValidator(func(candidate *Config) error {
+			port, _ := candidate.Get("port")
+			saw += fmt.Sprint(", then ", port)
+			return nil
+		}).Build()
+	mustNoError(t, err)
+	own = c
+	mustNoError(t, c.LoadCLI([]string{"--port=9090", "--typo", "word"}))
+	if port, _ := c.Get("port"); saw != "9090 9090 cli [typo] [word] &{9090} <nil> over 80 default [] [], then 9090" || port != "9090" {
+		t.Fatalf("the validators saw %q, and port is %v", saw, port)
+	}
+}
+
+// A validator's candidate answers Document and the file's unknown keys for the
+// document to load, while the Config holds the one before; it follows no file,
+// so it starts no watcher
+func TestValidatorJudgesTheDocumentToLoad(t *testing.T) {
+	type C struct {
+		Port int64 `toml:"port"`
+	}
+	path := filepath.Join(t.TempDir(), "c.toml")
+	writeTestFile(t, path, []byte("port = 1\n"), 0600)
+	var own *Config
+	var saw string
+	c, err := NewBuilder().WithTarget(&C{}).WithEnvPrefix("QQ_").WithArgs(nil).WithFile(path).
+		WithValidator(func(candidate *Config) error {
+			if own != nil {
+				candidate.AutoUpdate()
+				saw = fmt.Sprintf("%q %v over %q %v, watched %v", candidate.Document(), candidate.UnknownKeys(SourceFile),
+					own.Document(), own.UnknownKeys(SourceFile), candidate.IsWatching())
+				candidate.StopAutoUpdate()
+			}
+			if port, _ := candidate.Get("port"); port == int64(3) {
+				return errors.New("port: not 3")
+			}
+			return nil
+		}).Build()
+	mustNoError(t, err)
+	own = c
+	for _, step := range []struct{ text, saw, held string }{
+		{"port = 2\nprot = 2\n", `"port = 2\nprot = 2\n" [prot] over "port = 1\n" [], watched false`, "port = 2\nprot = 2\n"},
+		{"port = 3\n", `"port = 3\n" [] over "port = 2\nprot = 2\n" [prot], watched false`, "port = 2\nprot = 2\n"},
+	} {
+		writeTestFile(t, path, []byte(step.text), 0600)
+		if err := c.LoadFile(path); saw != step.saw || string(c.Document()) != step.held {
+			t.Errorf("%q: %v; the validator saw %s; the Config holds %q", step.text, err, saw, c.Document())
+		}
+	}
+}
+
+// WithStore loads the file source from a store, kept when it holds nothing yet,
+// so a later load or a watcher finds its document. A store carries its own
+// checks: beside WithSecurityOptions it is a Build error.
+func TestBuildLoadsAStore(t *testing.T) {
+	type C struct {
+		Port int64 `toml:"port"`
+	}
+	path := filepath.Join(t.TempDir(), "c.toml")
+	for name, store := range map[string]Store{"a store": &memStore{}, "a file's store": FileStore{Path: path}} {
+		var target C
+		c, err := NewBuilder().WithTarget(&target).WithEnvPrefix("QQ_").WithArgs(nil).WithFile("other.toml").WithStore(store).Build()
+		if c == nil || !errors.Is(err, ErrConfigNotFound) {
+			t.Fatalf("%s holding nothing: %v", name, err)
+		}
+		_, watched := store.(FileStore)
+		ch := c.WatchWithOptions(WatchOptions{PollInterval: time.Hour})
+		if watching := c.IsWatching(); watching != watched {
+			t.Errorf("%s: watched %v", name, watching)
+		}
+		mustNoError(t, store.Store([]byte("port = 9\n")))
+		if watched {
+			if events := polled(c, c.watcher, ch); !slices.Equal(events, []string{"port"}) {
+				t.Errorf("%s: the watcher sent %q", name, events)
+			}
+			c.StopAutoUpdate()
+		}
+		built, err := NewBuilder().WithTarget(&target).WithEnvPrefix("QQ_").WithArgs(nil).WithStore(store).Build()
+		mustNoError(t, err)
+		if string(built.Document()) != "port = 9\n" || target.Port != 9 {
+			t.Errorf("%s: built %+v of %q", name, target, built.Document())
+		}
+	}
+	for name, b := range map[string]*Builder{
+		"the store first": NewBuilder().WithStore(&memStore{}).WithSecurityOptions(SecurityOptions{}),
+		"the store last":  NewBuilder().WithSecurityOptions(SecurityOptions{}).WithStore(&memStore{}),
+	} {
+		if c, err := b.WithTarget(&C{}).WithArgs(nil).Build(); c != nil || !errors.Is(err, ErrNotConfigured) {
+			t.Errorf("%s: built %v, err = %v", name, c != nil, err)
+		}
+	}
+}
+
+// Build takes a parsed flag set in place of the arguments, in its one
+// publication: a required path a flag gives passes, the validators judge a
+// flag's value beside the file's, and a refused one names its flag
+func TestBuildBindsFlagsInItsOnePublication(t *testing.T) {
+	type C struct {
+		Port int64  `toml:"port" required:"true"`
+		TLS  bool   `toml:"tls"`
+		Cert string `toml:"cert"`
+	}
+	path := filepath.Join(t.TempDir(), "c.toml")
+	writeTestFile(t, path, []byte("tls = true\n"), 0600)
+	build := func(args ...string) (*Config, C, error) {
+		fs := flag.NewFlagSet("test", flag.ContinueOnError)
+		fs.String("p", "", "")
+		fs.String("cert", "", "")
+		fs.Bool("v", false, "")
+		mustNoError(t, fs.Parse(args))
+		var target C
+		c, err := NewBuilder().WithTarget(&target).WithFile(path).WithArgs([]string{"--port=1"}).
+			WithFlags(fs, map[string]string{"p": "port"}).
+			WithTypedValidator(func(c *C) error {
+				if c.TLS && c.Cert == "" {
+					return errors.New("tls needs a cert")
+				}
+				return nil
+			}).Build()
+		return c, target, err
+	}
+	c, target, err := build("-p", "9090", "-cert=c.pem", "-v", "word")
+	mustNoError(t, err)
+	if target != (C{9090, true, "c.pem"}) || !slices.Equal(c.Args(), []string{"word"}) {
+		t.Fatalf("built %+v, words %q", target, c.Args())
+	}
+	for _, tc := range []struct {
+		args []string
+		kind error
+		text string
+	}{
+		{[]string{"-p", "9090"}, ErrValidation, "tls needs a cert"},
+		{[]string{"-cert=c.pem"}, ErrValidation, "missing required configuration: port"},
+		{[]string{"-p", "x"}, ErrCLIParse, "flag -p: invalid integer: invalid syntax"},
+	} {
+		if c, _, err := build(tc.args...); c != nil || !errors.Is(err, tc.kind) || fmt.Sprint(err) != tc.text {
+			t.Errorf("%q: built %v, err = %v, want %q", tc.args, c != nil, err, tc.text)
+		}
+	}
+}
+
+// A validator may read the Config it belongs to while a change waits on it: no
+// lock a read needs is held across the validators, on a Set or on a reload
+func TestValidatorMayReadItsOwnConfig(t *testing.T) {
+	type C struct {
+		Value int64 `toml:"value"`
+	}
+	path := filepath.Join(t.TempDir(), "c.toml")
+	writeTestFile(t, path, []byte("value = 1\n"), 0600)
+	var own *Config
+	read := func() error {
+		if own != nil {
+			var into C
+			_, _ = own.Get("value")
+			_, _ = own.AsStruct()
+			_, _, _ = own.Scan(&into), own.Validate(), own.Clone()
+			_, _ = own.IsWatching(), own.WatcherCount()
+		}
+		return nil
+	}
+	c, err := NewBuilder().WithTarget(&C{}).WithFile(path).WithEnvPrefix("QQ_").WithArgs(nil).
+		WithTypedValidator(func(*C) error { return read() }).
+		WithValidator(func(*Config) error { return read() }).Build()
+	mustNoError(t, err)
+	own = c
+	w := manualWatcher(t, c, path)
+	writeTestFile(t, path, []byte("value = 3\n"), 0600)
+	done := make(chan error, 1)
+	go func() {
+		err := c.Set("value", 2)
+		w.checkAndReload(c)
+		done <- err
+	}()
+	select {
+	case err := <-done:
+		mustNoError(t, err)
+	case <-time.After(5 * time.Second):
+		t.Fatal("a validator reading its own Config hung the change")
+	}
+	if value, _ := c.GetSource("value", SourceFile); value != int64(3) {
+		t.Fatalf("the reload did not publish: value = %v", value)
+	}
+}
+
+// A builder makes one Config: a second Build would register what the first
+// loaded as its defaults
+func TestBuilderBuildsOnce(t *testing.T) {
+	type C struct {
+		Port int64 `toml:"port"`
+	}
+	b := NewBuilder().WithTarget(&C{Port: 1}).WithEnvPrefix("QQ_").WithArgs([]string{"--port=9"})
+	first, err := b.Build()
+	mustNoError(t, err)
+	if second, err := b.Build(); second != nil || !errors.Is(err, ErrNotConfigured) {
+		t.Fatalf("a second Build gave %v, %v", second, err)
+	}
+	if port, _ := first.GetSource("port", SourceDefault); port != int64(1) {
+		t.Fatalf("default = %v", port)
+	}
+}
+
+// Build writes the settings into the target once the state passed: a field that
+// is no setting stays as the caller set it, and a refused Build leaves the
+// target whole, whatever a validator wrote through its pointer
+func TestBuildFillsTheTargetInPlace(t *testing.T) {
+	type Sub struct {
+		Level string `toml:"level"`
+		Label string `toml:"-"`
+	}
+	type C struct {
+		Port    int64  `toml:"port"`
+		Version string `toml:"-"`
+		Sub     Sub    `toml:"sub"`
+		Ptr     *Sub   `toml:"ptr"`
+		started time.Time
+	}
+	fresh := func() C {
+		return C{Port: 80, Version: "1.2.3", Sub: Sub{"info", "keep"}, Ptr: &Sub{"warn", "kept"}, started: time.Unix(1, 0)}
+	}
+	args := []string{"--port=9090", "--sub.level=debug", "--ptr.level=error"}
+	target, want := fresh(), fresh()
+	want.Port, want.Sub.Level, want.Ptr.Level = 9090, "debug", "error"
+	_, err := NewBuilder().WithTarget(&target).WithEnvPrefix("QQ_").WithArgs(args).Build()
+	mustNoError(t, err)
+	checkEqual(t, target, want)
+
+	target = fresh()
+	_, err = NewBuilder().WithTarget(&target).WithEnvPrefix("QQ_").WithArgs(args).
+		WithTypedValidator(func(c *C) error { c.Version = "scribbled"; return errors.New("refused") }).Build()
+	if !errors.Is(err, ErrValidation) {
+		t.Fatalf("err = %v", err)
+	}
+	checkEqual(t, target, fresh())
 }

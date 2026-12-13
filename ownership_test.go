@@ -8,10 +8,10 @@ func TestOptionsAreOwned(t *testing.T) {
 	c := NewWithOptions(opts)
 	opts.Sources[0] = SourceFile
 	opts.EnvWhitelist["value"] = false
-	if c.GetPrecedence()[0] != SourceCLI || !c.options.EnvWhitelist["value"] {
+	if c.GetPrecedence()[0] != SourceRuntime || !c.options.EnvWhitelist["value"] {
 		t.Fatal("options retained caller-owned containers")
 	}
-	c.SetLoadOptions(LoadOptions{})
+	mustNoError(t, c.SetLoadOptions(LoadOptions{}))
 	if err := c.Register("value", 0); err != nil {
 		t.Fatal(err)
 	}

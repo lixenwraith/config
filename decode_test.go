@@ -1,6 +1,7 @@
 package config
 
 import (
+	"errors"
 	"net"
 	"net/url"
 	"strings"
@@ -184,6 +185,31 @@ func TestCustomTypeConversion(t *testing.T) {
 			got, _ := cfg.Get("value")
 			checkEqual(t, got, tc.initial)
 		})
+	}
+}
+
+// A bare number on a Duration is refused, since it would be nanoseconds; text
+// with a unit and a Duration itself are taken
+func TestDurationRefusesBareNumbers(t *testing.T) {
+	type C struct {
+		Timeout time.Duration `toml:"timeout"`
+	}
+	for _, bare := range []any{30, int64(30), uint8(30), 2.0} {
+		got := C{Timeout: time.Second}
+		if err := ScanMap(map[string]any{"timeout": bare}, &got); err == nil || got.Timeout != time.Second {
+			t.Errorf("%T: decoded %v, %v", bare, got.Timeout, err)
+		}
+	}
+	for _, taken := range []any{"30s", 30 * time.Second} {
+		var got C
+		if err := ScanMap(map[string]any{"timeout": taken}, &got); err != nil || got.Timeout != 30*time.Second {
+			t.Errorf("%T: decoded %v, %v", taken, got.Timeout, err)
+		}
+	}
+	c := New()
+	mustNoError(t, c.Register("timeout", time.Second))
+	if err := c.SetSource(SourceFile, "timeout", int64(30)); !errors.Is(err, ErrTypeMismatch) {
+		t.Errorf("a file's bare number: %v", err)
 	}
 }
 

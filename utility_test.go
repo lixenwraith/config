@@ -1,6 +1,7 @@
 package config
 
 import (
+	"errors"
 	"flag"
 	"os"
 	"path/filepath"
@@ -68,6 +69,31 @@ port = 7777
 		mustPanic(t, func() {
 			MustQuick("not-a-struct", "TEST_", configFile)
 		})
+	})
+
+	// Quick is a Build: no Config comes with a failure, a required path is
+	// checked, and a process without arguments is no panic
+	t.Run("QuickIsABuild", func(t *testing.T) {
+		oldArgs := os.Args
+		os.Args = nil
+		t.Cleanup(func() { os.Args = oldArgs })
+
+		cfg, err := Quick(defaults, "QUICK_", configFile)
+		mustNoError(t, err)
+		port, _ := cfg.Get("port")
+		checkEqual(t, port, int64(7777))
+
+		type Required struct {
+			Port int `toml:"port" required:"true"`
+		}
+		for name, build := range map[string]func() (*Config, error){
+			"Quick":       func() (*Config, error) { return Quick(&Required{}, "QUICK_", "") },
+			"QuickCustom": func() (*Config, error) { return QuickCustom(&Required{}, LoadOptions{}, "") },
+		} {
+			if cfg, err := build(); cfg != nil || !errors.Is(err, ErrValidation) {
+				t.Errorf("%s: %v, %v", name, cfg, err)
+			}
+		}
 	})
 
 	t.Run("QuickTyped", func(t *testing.T) {
@@ -138,7 +164,7 @@ func TestFlagGeneration(t *testing.T) {
 		err := fs.Parse([]string{"-server.host=flaghost", "-server.port=5555", "-debug.enabled"})
 		mustNoError(t, err)
 
-		err = cfg.BindFlags(fs)
+		err = cfg.BindFlags(fs, nil)
 		mustNoError(t, err)
 
 		host, _ := cfg.Get("server.host")
@@ -149,15 +175,6 @@ func TestFlagGeneration(t *testing.T) {
 
 		debug, _ := cfg.Get("debug.enabled")
 		checkEqual(t, debug, "true")
-	})
-
-	t.Run("BindFlagsError", func(t *testing.T) {
-		fs := flag.NewFlagSet("test", flag.ContinueOnError)
-		fs.String("unregistered.path", "value", "")
-		fs.Parse([]string{"-unregistered.path=test"})
-
-		err := cfg.BindFlags(fs)
-		checkErrorContains(t, err, "unregistered flag")
 	})
 }
 

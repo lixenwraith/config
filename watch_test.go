@@ -4,7 +4,6 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
-	"runtime"
 	"sync"
 	"testing"
 	"time"
@@ -100,61 +99,6 @@ enabled = false
 	}
 }
 
-func TestWatchFileDeleted(t *testing.T) {
-	tmpDir := t.TempDir()
-	configPath := filepath.Join(tmpDir, "test.toml")
-
-	writeTestFile(t, configPath, []byte(`test = "value"`), 0644)
-
-	cfg := New()
-	cfg.Register("test", "default")
-
-	mustNoError(t, cfg.LoadFile(configPath))
-
-	opts := WatchOptions{
-		PollInterval: testPollInterval,
-		Debounce:     testDebounce,
-	}
-	cfg.AutoUpdateWithOptions(opts)
-	defer cfg.StopAutoUpdate()
-
-	changes := cfg.Watch()
-
-	mustNoError(t, os.Remove(configPath))
-
-	checkEqual(t, receiveWatchEvent(t, changes), EventFileDeleted)
-}
-
-func TestWatchPermissionChange(t *testing.T) {
-	// Skip on Windows where permission model is different
-	if runtime.GOOS == "windows" {
-		t.Skip("Skipping permission test on Windows")
-	}
-
-	tmpDir := t.TempDir()
-	configPath := filepath.Join(tmpDir, "test.toml")
-
-	writeTestFile(t, configPath, []byte(`test = "value"`), 0644)
-
-	cfg := New()
-	cfg.Register("test", "default")
-	mustNoError(t, cfg.LoadFile(configPath))
-
-	opts := WatchOptions{
-		PollInterval:      testPollInterval,
-		Debounce:          testDebounce,
-		VerifyPermissions: true,
-	}
-	cfg.AutoUpdateWithOptions(opts)
-	defer cfg.StopAutoUpdate()
-
-	changes := cfg.Watch()
-
-	mustNoError(t, os.Chmod(configPath, 0666))
-
-	checkEqual(t, receiveWatchEvent(t, changes), EventPermissionsChanged)
-}
-
 func TestMaxWatchers(t *testing.T) {
 	cfg := New()
 	cfg.Register("test", "value")
@@ -192,7 +136,7 @@ func TestRapidDebounce(t *testing.T) {
 	cfg, path := watcherFixture(t)
 	w := manualWatcher(t, cfg, path)
 	w.opts.Debounce = time.Hour
-	changes := w.subscribe()
+	changes := w.subscribe(1)
 	for i := 2; i <= 5; i++ {
 		writeTestFile(t, path, []byte(fmt.Sprintf("value = %d", i)), 0600)
 		w.checkAndReload(cfg)

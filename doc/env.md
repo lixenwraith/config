@@ -1,25 +1,46 @@
 # Environment variables
 
-`LoadEnv("APP_")` maps `server.port` to `APP_SERVER_PORT`. It replaces the complete
-environment source: variables removed since the previous load lose their overrides.
-Set `LoadOptions.EnvTransform` for custom names and `EnvWhitelist` to limit paths.
-Options are copied. Custom transforms run outside Config locks and may inspect Config.
+`LoadEnv("APP_")` replaces the whole environment source with the variables set
+now: one removed since the previous load loses its override. Its errors match
+`ErrEnvParse` and name the variable.
 
-Environment values are stored as strings and validated against registered types
-before any part of the replacement is published. Numbers use decimal text; durations
-use Go duration syntax; timestamps use RFC3339Nano-compatible text. Slices and
-arrays, byte lists too, use comma-separated elements without an escaping convention.
-An empty variable is unset, so a template may leave one blank. Two paths whose
-names map to one set variable (`a.b_c` and `a_b.c` both to `APP_A_B_C`) fail the
-load. Values larger than MaxValueSize are rejected.
+## Names
 
-`RegisterWithEnv` and a struct field's `env` tag give a path its own variable,
-which every environment load reads in place of the transform's name: LoadEnv,
-Build and Quick. Registration reads no variable, and the whitelist still applies.
+- The default rule, `EnvName(prefix, path)`: the path in upper case, each `.` and
+  `-` as `_`, after the prefix. `server.log-level` under `APP_` is
+  `APP_SERVER_LOG_LEVEL`.
+- The rule's names are read only with a prefix or a custom transform. Without
+  either, `LoadEnv("")` reads only the paths with a variable of their own, so no
+  bare `PORT` or `PATH` is taken for a setting.
+- `RegisterWithEnv` and a struct field's `env` tag give a path its own variable,
+  read in place of the rule's name by every environment load.
+- `LoadOptions.EnvTransform` (`WithEnvTransform`) names each path's variable in
+  place of the rule and the prefix. It runs outside the Config's locks.
+- `EnvWhitelist` limits the source to its paths; one that is not registered fails
+  the load.
+- A Config keeps one prefix, the one its last accepted `LoadEnv` or its Builder
+  gave. `DiscoverEnv`, `ExportEnv` and `UnknownKeys(SourceEnv)` use it when given
+  none.
+- Two paths whose names map to one set variable (`a.b_c` and `a-b.c`, both
+  `APP_A_B_C`) fail the load.
 
-`DiscoverEnv(prefix)` returns, by path, the name of each variable that is set.
-`ExportEnv(prefix)` gives each effective value that differs from its default as the
-variable LoadEnv reads and the text LoadEnv reads back as that value: a scalar, or a
-list's elements joined by commas. A value with no such text is left out: a table, a
-list holding a comma or a table, a list on a path whose default is untyped nil, an
-empty text, which reads as unset, and a NUL.
+## Values
+
+Values are stored as strings and checked against the registered types before any
+part of the replacement is published. Numbers use decimal text, durations Go's
+syntax with a unit, times RFC 3339. A list or array path, a byte list too
+(`1,2,255`), splits at commas, with no escape. An empty variable is unset, so a
+template may leave one blank. A value, or a list's element, over MaxValueSize is
+refused.
+
+## Looking around
+
+- `UnknownKeys(SourceEnv)`: the variables set under the prefix that no path
+  reads, as of the last environment load. They are never refused, strict keys or
+  not.
+- `DiscoverEnv(prefix)`: by path, the name of each variable that is set.
+- `ExportEnv(prefix)`: each effective value that differs from its default, as the
+  variable `LoadEnv` reads and the text it reads back: a scalar, or a list's
+  elements joined by commas. A value with no such text is left out: a table, a
+  list holding a comma or a table, a list on a path whose default is untyped nil,
+  an empty text, a NUL.

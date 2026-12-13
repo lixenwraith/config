@@ -1,39 +1,61 @@
 # Live reconfiguration
 
-`AutoUpdate` starts polling the loaded file. `Watch` starts it if necessary and
-subscribes to notifications. Option variants configure the polling interval
-(minimum 100ms), debounce, subscriber limit, reload timeout and permission checks.
-Options for an already-running watcher stay unchanged; stop/restart to change them.
+`AutoUpdate` starts a watcher of the file the file source's `FileStore` names;
+`Watch` starts it if necessary and returns a subscription. A Config that follows
+no file, or another kind of store, starts none and `Watch` returns a closed
+channel. A file named at Build and not there yet is followed, and loads when it
+appears.
 
-One worker reads and fingerprints the regular file per poll, including same-size,
-same-timestamp edits and atomic replacements. Both successful and erroneous reads
-must settle for the debounce interval. Stable errors are reported once per observed
-state. Deletion preserves the last valid state, and recreation can reload normally.
-This trades one file read per poll for reliable detection of metadata-preserving edits.
+- Options (`WatchOptions`, the `...WithOptions` variants): the poll interval
+  (1 s, at least 100 ms), the debounce (500 ms), the subscriber limit (100), the
+  reload timeout (5 s) and the mode check (on). While a watcher runs, a further
+  call subscribes to it and its options are ignored: stop and start to change
+  them.
+- `Unwatch(ch)` ends and closes one subscription; `StopAutoUpdate` stops the
+  watcher and closes them all, at once. A later `Watch` starts a new watcher.
+  `IsWatching` and `WatcherCount` report the watcher and its subscriptions.
+- `WatchFile(path)` loads another file and watches it with the running options; a
+  failed load leaves the prior watcher and values. Loading another file directly
+  stops the watcher; a load of the file being watched keeps it and its
+  subscriptions.
 
-Before publishing, the worker checks its context, current watcher identity, watched
-path and source generation under the Config lock. Type checks and allocation finish
-before the final timeout check. Expired, stopped or superseded operations cannot
-publish. ReloadTimeout limits publication eligibility; it cannot forcibly interrupt
-a kernel filesystem operation. Reads never hold the Config lock.
-Timed-out operations retry on later polls even if the content is unchanged; repeated
-timeouts for the same observation emit only one notification until recovery.
+## What a poll does
 
-Events are changed registered paths, or `file_deleted`, `permissions_changed`,
-`reload_timeout`, `reload_error:<detail>`, and `precedence:<path>`. A path event means
-the effective value changed; a file value masked by CLI need not notify. With
-VerifyPermissions (on by default), a change of the group/world permission bits is
-reported once as `permissions_changed` and that version is not applied; the next
-change applies under the new mode, unless EnforceFileOwnership refuses a file its
-group or every user can write, which then fails each read. While a watcher runs, a
-further Watch or WatchWithOptions call subscribes to it and its options are ignored.
+One worker reads and fingerprints the file each poll, so an edit that keeps size
+and timestamp, and a replacement by rename, are seen. A new observation must stay
+unchanged for the debounce interval. The reload is then a publication like any
+other: types, required paths and validators judge it, and a refusal keeps the
+prior state.
 
-Notifications are buffered (10 entries) and best effort; a slow subscriber may miss
-events and should read the latest full state. MaxWatchers bounds retained channels.
-StopAutoUpdate cancels publication and closes channels synchronously without waiting
-under the Config lock. There is no goroutine per subscriber or per timed-out reload.
-A new Watch call after stopping creates a new channel and worker.
+- Bytes a load already applied, or already refused, are not judged again: a
+  watcher started right after a load, and the program's own `LoadFile` or
+  `LoadUpgraded`, cause no second reload. What `Persist` wrote is reloaded like
+  any edit and, masked by the runtime values, changes nothing. The watcher loads
+  a file as written, never upgraded.
+- The reload timeout covers the wait for other publications and the validators. A
+  reload that outlasts it does not publish and is tried again at later polls. It
+  cannot interrupt a read the system is blocked in.
+- A stopped or superseded watcher cannot publish. Reads hold no Config lock.
 
-`WatchFile` loads a replacement path before replacing the watcher and preserves its
-options. Failure leaves the prior watcher and values active. Loading a different
-file directly stops the previous watcher; call Watch to watch the new path.
+## Events
+
+A subscription receives strings; the constants are `EventFileDeleted` and its
+neighbors.
+
+- a registered path: its effective value changed in a reload. A file value masked
+  by a higher source does not notify.
+- `reload_error:<detail>`: the file could not be read or parsed, or its values
+  were refused. The detail is `LoadFile`'s error on one line, a validator's line
+  breaks as `; `. Told once per version of the file.
+- `reload_timeout`: told once per observation, retried all the same.
+- `file_deleted`: the file went; only once a file had been applied. The last
+  state stays, and a file created again loads.
+- `permissions_changed`: with the mode check, the group's or others' permission
+  bits changed since the last read. The content applies in the same pass. Where
+  EnforceFileOwnership refuses the new mode the read fails, a `reload_error`.
+- `precedence:<path>`: `SetPrecedence` changed the path's effective value.
+
+`Set` and the other calls of the program send no event. A subscription buffers at
+least 10 events and at least one per registered path plus two, so one reload fits
+whole; past that events are dropped, never blocked on: treat them as hints and
+read the latest state. A `Watch` past the subscriber limit gets a closed channel.

@@ -6,50 +6,27 @@ import (
 	"fmt"
 	"maps"
 	"os"
-	"reflect"
 	"slices"
 	"strconv"
 	"strings"
 )
 
-// Quick registers structDefaults and loads configFile, the environment under
+// Quick builds a Config of structDefaults from configFile, the environment under
 // envPrefix and os.Args, in the default precedence
 func Quick(structDefaults any, envPrefix, configFile string) (*Config, error) {
-	cfg := New()
-
-	if structDefaults != nil {
-		if err := cfg.RegisterStruct("", structDefaults); err != nil {
-			return nil, wrapError(ErrTypeMismatch, fmt.Errorf("failed to register defaults: %w", err))
-		}
-	}
-
-	opts := DefaultLoadOptions()
-	opts.EnvPrefix = envPrefix
-
-	err := cfg.loadWithOptions(configFile, os.Args[1:], opts)
-	return cfg, err
+	return NewBuilder().WithDefaults(structDefaults).WithEnvPrefix(envPrefix).WithFile(configFile).Build()
 }
 
 // QuickCustom is Quick with opts in place of the default precedence and prefix
 func QuickCustom(structDefaults any, opts LoadOptions, configFile string) (*Config, error) {
-	cfg := NewWithOptions(opts)
-	if structDefaults != nil {
-		if err := cfg.RegisterStruct("", structDefaults); err != nil {
-			return nil, wrapError(ErrTypeMismatch, fmt.Errorf("failed to register defaults: %w", err))
-		}
-	}
-
-	err := cfg.loadWithOptions(configFile, os.Args[1:], opts)
-	return cfg, err
+	b := NewBuilder().WithDefaults(structDefaults).WithFile(configFile)
+	b.opts = opts
+	return b.Build()
 }
 
 // MustQuick is Quick, panicking on any error but a missing file
 func MustQuick(structDefaults any, envPrefix, configFile string) *Config {
-	cfg, err := Quick(structDefaults, envPrefix, configFile)
-	if err != nil && !errors.Is(err, ErrConfigNotFound) {
-		panic(fmt.Sprintf("config initialization failed: %v", err))
-	}
-	return cfg
+	return NewBuilder().WithDefaults(structDefaults).WithEnvPrefix(envPrefix).WithFile(configFile).MustBuild()
 }
 
 // GenerateFlags returns a flag set with a flag per registered path, its default the path's
@@ -79,24 +56,75 @@ func (c *Config) GenerateFlags() *flag.FlagSet {
 	return fs
 }
 
-// BindFlags replaces the command-line source with the flags fs parsed
-func (c *Config) BindFlags(fs *flag.FlagSet) error {
+// BindFlags replaces the command-line source with the flags fs parsed. A flag
+// sets the path names maps its name to, else the path of its own name; one that
+// names no path is the program's own and is left alone. Its errors match
+// ErrCLIParse and, but for a required path's or a validator's refusal, read
+// "flag -name: ...".
+func (c *Config) BindFlags(fs *flag.FlagSet, names map[string]string) error {
 	if fs == nil {
-		return wrapError(ErrCLIParse, fmt.Errorf("nil flag set"))
+		return errNoFlags
 	}
-	values := make(map[string]any)
-	fs.Visit(func(f *flag.Flag) { values[f.Name] = f.Value.String() })
-	c.mutex.Lock()
-	defer c.mutex.Unlock()
-	for path := range values {
-		if _, ok := c.items[path]; !ok {
-			return wrapError(ErrCLIParse, fmt.Errorf("failed to bind unregistered flag %q: %w", path, ErrPathNotRegistered))
+	flags := readFlags(fs)
+	return sourced(ErrCLIParse, flags.name, c.publish(func(next *candidate) error { return next.bindFlags(&flags, names) }))
+}
+
+var errNoFlags = wrapError(ErrCLIParse, errors.New("nil flag set"))
+
+// flagsRead is what a flag set parsed: each flag given, in name order, with its
+// text, and the words it left
+type flagsRead struct {
+	given [][2]string
+	words []string
+	by    map[string]string // by path, the flag that set it, once bound
+}
+
+func (f flagsRead) name(path string) string { return "flag -" + f.by[path] }
+
+// take removes the flag name from those given and returns its text
+func (f *flagsRead) take(name string) (text string, given bool) {
+	i := slices.IndexFunc(f.given, func(g [2]string) bool { return g[0] == name })
+	if i < 0 {
+		return "", false
+	}
+	text = f.given[i][1]
+	f.given = slices.Delete(f.given, i, i+1)
+	return text, true
+}
+
+// readFlags reads fs before any publication starts: a flag's String is the
+// program's code
+func readFlags(fs *flag.FlagSet) flagsRead {
+	flags := flagsRead{words: slices.Clone(fs.Args()), by: make(map[string]string)}
+	fs.Visit(func(f *flag.Flag) { flags.given = append(flags.given, [2]string{f.Name, f.Value.String()}) })
+	return flags
+}
+
+// bindFlags makes the flags given the command-line source. A path names maps a
+// flag to must be registered, and two flags given that set one path must agree.
+func (n *candidate) bindFlags(flags *flagsRead, names map[string]string) error {
+	for _, name := range slices.Sorted(maps.Keys(names)) {
+		if _, registered := n.items[names[name]]; !registered {
+			return wrapError(ErrPathNotRegistered, fmt.Errorf("flag -%s: path %q is not registered", name, names[name]))
 		}
 	}
-	if err := c.replaceSourceLocked(SourceCLI, values); err != nil {
-		return wrapError(ErrCLIParse, err)
+	values := make(map[string]any)
+	for _, given := range flags.given {
+		name, text := given[0], given[1]
+		path, mapped := names[name]
+		if !mapped {
+			path = name
+		}
+		if _, registered := n.items[path]; !registered {
+			continue // the program's own flag
+		}
+		if other, bound := flags.by[path]; !bound {
+			flags.by[path], values[path] = name, text
+		} else if values[path] != text {
+			return wrapError(ErrCLIParse, fmt.Errorf("flag -%s: flag -%s gives %s another value", name, other, path))
+		}
 	}
-	return nil
+	return n.commandLine(values, nil, flags.words)
 }
 
 // Validate requires each named path, else each required one, to be set by a
@@ -104,38 +132,30 @@ func (c *Config) BindFlags(fs *flag.FlagSet) error {
 func (c *Config) Validate(required ...string) error {
 	c.mutex.RLock()
 	defer c.mutex.RUnlock()
+	return c.missing(required...)
+}
 
-	var missing []string
+// missing is Validate on a state: the paths, in order, no source sets
+func (s *state) missing(required ...string) error {
 	if len(required) == 0 {
-		for path, item := range c.items {
+		for path, item := range s.items {
 			if item.required {
 				required = append(required, path)
 			}
 		}
+		slices.Sort(required)
 	}
 
+	var missing []string
 	for _, path := range required {
-		item, exists := c.items[path]
+		item, exists := s.items[path]
 		if !exists {
 			missing = append(missing, path+" (not registered)")
 			continue
 		}
 
-		if reflect.DeepEqual(item.currentValue, item.defaultValue) {
-			hasValue := false
-			for _, source := range c.options.Sources {
-				if source == SourceDefault {
-					break
-				}
-				val := item.values[source]
-				if val != nil {
-					hasValue = true
-					break
-				}
-			}
-			if !hasValue {
-				missing = append(missing, path)
-			}
+		if _, set := s.supplier(item); !set {
+			missing = append(missing, path)
 		}
 	}
 
@@ -175,10 +195,11 @@ func debugText(v any) string {
 // Dump writes the effective values to stdout as TOML
 func (c *Config) Dump() error {
 	c.mutex.RLock()
-	saved, err := c.savedLocked("")
+	base := c.state
 	c.mutex.RUnlock()
+	saved, err := base.saved("")
 	if err != nil {
-		return wrapError(ErrFileFormat, err)
+		return err
 	}
 	data, err := marshalSaved(saved)
 	if err != nil {
@@ -188,29 +209,17 @@ func (c *Config) Dump() error {
 	return err
 }
 
-// Clone deep-copies the configuration, not its watcher or subscriptions
+// Clone is a Config of the same paths, values, options and validators, with no
+// watcher or subscription and nothing a Persist owes; a change to either leaves
+// the other as it was
 func (c *Config) Clone() *Config {
 	c.mutex.RLock()
 	defer c.mutex.RUnlock()
-	clone := NewWithOptions(c.options)
-	clone.configFilePath = c.configFilePath
-	clone.loadedFile = c.loadedFile // never written into
-	clone.unknownCLIKeys = append([]string(nil), c.unknownCLIKeys...)
+	clone := c.detached(c.state)
+	clone.validators, clone.typed = c.validators, c.typed
 	if c.securityOpts != nil {
 		opts := *c.securityOpts
 		clone.securityOpts = &opts
-	}
-	for path, item := range c.items {
-		next := item
-		next.defaultValue, next.currentValue = cloneOwned(item.defaultValue), cloneOwned(item.currentValue)
-		next.values = make(map[Source]any, len(item.values))
-		for source, value := range item.values {
-			next.values[source] = cloneOwned(value)
-		}
-		clone.items[path] = next
-	}
-	if c.structCache != nil {
-		clone.structCache = &structCache{targetType: c.structCache.targetType, prefix: c.structCache.prefix}
 	}
 	return clone
 }
@@ -243,30 +252,28 @@ func GetTyped[T any](c *Config, path string) (T, error) {
 // GetTypedWithDefault is GetTyped, registering path with defaultValue first when
 // no registration has made it
 func GetTypedWithDefault[T any](c *Config, path string, defaultValue T) (T, error) {
-	c.mutex.Lock()
-	if item, exists := c.items[path]; exists {
-		raw := item.currentValue
-		c.mutex.Unlock()
-		var result T
-		if err := decodeConfig(raw, &result); err != nil {
-			return result, err
+	c.mutex.RLock()
+	item, exists := c.items[path]
+	c.mutex.RUnlock()
+	raw := item.currentValue
+	if !exists {
+		owned, err := admitDefault(path, defaultValue)
+		if err == nil {
+			raw = owned
+			err = c.publish(func(next *candidate) error {
+				if item, ok := next.items[path]; ok {
+					raw = item.currentValue // registered since the probe
+					return errDropped
+				}
+				return next.register(path, owned, nil)
+			})
 		}
-		return result, nil
-	}
-	if err := validatePath(path); err != nil {
-		c.mutex.Unlock()
-		return defaultValue, err
-	}
-	owned, err := copyValue(defaultValue)
-	if err == nil {
-		err = c.registerLocked(path, owned)
-	}
-	c.mutex.Unlock()
-	if err != nil {
-		return defaultValue, err
+		if err != nil && err != errDropped {
+			return defaultValue, err
+		}
 	}
 	var result T
-	err = decodeConfig(owned, &result)
+	err := decodeConfig(raw, &result)
 	return result, err
 }
 

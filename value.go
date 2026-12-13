@@ -29,14 +29,15 @@ func atomicType(t reflect.Type) bool {
 }
 
 // copyValue validates the supported value graph and detaches mutable containers.
-// The depth bound rejects cycles without retaining a global identity cache.
+// The depth bound rejects cycles without retaining a global identity cache. Its
+// error is the bare reason.
 func copyValue(v any) (any, error) {
 	if v == nil {
 		return nil, nil
 	}
 	out, err := copyReflect(reflect.ValueOf(v), 0)
 	if err != nil {
-		return nil, wrapError(ErrTypeMismatch, err)
+		return nil, err
 	}
 	return out.Interface(), nil
 }
@@ -117,10 +118,14 @@ func copyReflect(v reflect.Value, depth int) (reflect.Value, error) {
 		}
 		exported := false
 		for i := 0; i < v.NumField(); i++ {
-			if !v.Type().Field(i).IsExported() {
+			f := v.Type().Field(i)
+			if !f.IsExported() {
 				continue
 			}
 			exported = true
+			if fieldKey(f) == "-" {
+				continue // no setting, as registration and decode take it
+			}
 			x, err := copyReflect(v.Field(i), depth+1)
 			if err != nil {
 				return reflect.Value{}, err

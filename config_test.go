@@ -1,39 +1,58 @@
 package config
 
 import (
+	"errors"
 	"fmt"
 	"net"
 	"net/url"
 	"path/filepath"
+	"runtime"
+	"strings"
 	"sync"
 	"testing"
 	"time"
 )
 
-func TestConfigCreation(t *testing.T) {
-	t.Run("NewWithDefaultOptions", func(t *testing.T) {
-		cfg := New()
-		if got := cfg; got == nil {
-			t.Fatalf("got %v, want non-nil", got)
+// Every way to give a precedence completes it: SourceRuntime goes first and
+// SourceDefault last when the list lacks them, options that name none take the
+// default one, and a source that is none is refused
+func TestPrecedenceHoldsRuntimeFirstAndDefaultLast(t *testing.T) {
+	standard := []Source{SourceRuntime, SourceCLI, SourceEnv, SourceFile, SourceDefault}
+	for _, tc := range []struct{ given, want []Source }{
+		{[]Source{SourceFile, SourceEnv}, []Source{SourceRuntime, SourceFile, SourceEnv, SourceDefault}},
+		{[]Source{SourceDefault, SourceCLI}, []Source{SourceRuntime, SourceDefault, SourceCLI}},
+		{[]Source{SourceCLI, SourceRuntime, SourceDefault, SourceFile}, []Source{SourceCLI, SourceRuntime, SourceDefault, SourceFile}},
+	} {
+		set, ordered := New(), New()
+		mustNoError(t, set.SetLoadOptions(LoadOptions{Sources: tc.given}))
+		mustNoError(t, ordered.SetPrecedence(tc.given...))
+		built, err := NewBuilder().WithSources(tc.given...).WithArgs(nil).Build()
+		mustNoError(t, err)
+		for name, c := range map[string]*Config{
+			"NewWithOptions": NewWithOptions(LoadOptions{Sources: tc.given}), "SetLoadOptions": set, "SetPrecedence": ordered, "WithSources": built,
+		} {
+			checkEqual(t, c.GetPrecedence(), tc.want, name)
 		}
-		if got := cfg.items; got == nil {
-			t.Errorf("got %v, want non-nil", got)
-		}
-		checkEqual(t, cfg.options.Sources, []Source{SourceCLI, SourceEnv, SourceFile, SourceDefault})
-	})
+	}
+	c := New()
+	checkEqual(t, c.GetPrecedence(), standard)
+	mustNoError(t, c.SetPrecedence())
+	checkEqual(t, c.GetPrecedence(), []Source{SourceRuntime, SourceDefault})
+	mustNoError(t, c.SetLoadOptions(LoadOptions{}))
+	checkEqual(t, c.GetPrecedence(), standard)
 
-	t.Run("NewWithCustomOptions", func(t *testing.T) {
-		opts := LoadOptions{
-			Sources:   []Source{SourceEnv, SourceFile, SourceDefault},
-			EnvPrefix: "MYAPP_",
+	bogus := []Source{SourceFile, "bogus"}
+	_, built := NewBuilder().WithSources(bogus...).WithArgs(nil).Build()
+	_, quick := QuickCustom(&struct{}{}, LoadOptions{Sources: bogus}, "")
+	for name, err := range map[string]error{
+		"SetPrecedence": c.SetPrecedence(bogus...), "SetLoadOptions": c.SetLoadOptions(LoadOptions{Sources: bogus}), "WithSources": built, "QuickCustom": quick,
+	} {
+		if !errors.Is(err, ErrTypeMismatch) || err.Error() != `invalid source "bogus"` {
+			t.Errorf("%s: %v", name, err)
 		}
-		cfg := NewWithOptions(opts)
-		if got := cfg; got == nil {
-			t.Fatalf("got %v, want non-nil", got)
-		}
-		checkEqual(t, cfg.options.Sources, opts.Sources)
-		checkEqual(t, cfg.options.EnvPrefix, "MYAPP_")
-	})
+	}
+	checkEqual(t, c.GetPrecedence(), standard)
+	mustPanic(t, func() { NewWithOptions(LoadOptions{Sources: bogus}) })
 }
 
 func TestPathRegistration(t *testing.T) {
@@ -46,7 +65,7 @@ func TestPathRegistration(t *testing.T) {
 	}{
 		{"ValidSimplePath", "port", 8080, false, ""},
 		{"ValidNestedPath", "server.host.name", "localhost", false, ""},
-		{"EmptyPath", "", nil, true, "registration path cannot be empty"},
+		{"EmptyPath", "", nil, true, "path cannot be empty"},
 		{"InvalidCharacter", "server.port!", 8080, true, "invalid path segment"},
 		{"InvalidDot", "server..port", 8080, true, "invalid path segment"},
 		{"LeadingDot", ".server.port", 8080, true, "invalid path segment"},
@@ -165,19 +184,143 @@ func TestSourcePrecedence(t *testing.T) {
 	val, _ := cfg.Get("test.value")
 	checkEqual(t, val, "from-cli")
 
-	cfg.ResetSource(SourceCLI)
+	mustNoError(t, cfg.ResetSource(SourceCLI))
 	val, _ = cfg.Get("test.value")
 	checkEqual(t, val, "from-env")
 
-	cfg.SetLoadOptions(LoadOptions{
+	mustNoError(t, cfg.SetLoadOptions(LoadOptions{
 		Sources: []Source{SourceFile, SourceEnv, SourceCLI, SourceDefault},
-	})
+	}))
 	val, _ = cfg.Get("test.value")
 	checkEqual(t, val, "from-file")
 
 	sources := cfg.GetSources("test.value")
 	checkEqual(t, sources[SourceFile], "from-file")
 	checkEqual(t, sources[SourceEnv], "from-env")
+}
+
+// Set writes the runtime source, which by default outranks the command line and
+// which no load replaces
+func TestSetWritesTheRuntimeSource(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "c.toml")
+	writeTestFile(t, path, []byte("port = 4\n"), 0600)
+	t.Setenv("ZZ_PORT", "5")
+	c := New()
+	mustNoError(t, c.Register("port", int64(80)))
+	mustNoError(t, c.LoadCLI([]string{"--port=1"}))
+	mustNoError(t, c.Set("port", 2))
+	for name, load := range map[string]func() error{
+		"LoadCLI":  func() error { return c.LoadCLI([]string{"--port=3"}) },
+		"LoadEnv":  func() error { return c.LoadEnv("ZZ_") },
+		"LoadFile": func() error { return c.LoadFile(path) },
+	} {
+		mustNoError(t, load())
+		value, _ := c.Get("port")
+		held, _ := c.GetSource("port", SourceRuntime)
+		if value != 2 || held != 2 {
+			t.Errorf("after %s: port = %v, the runtime source holds %v", name, value, held)
+		}
+	}
+	checkEqual(t, c.GetSources("port"), map[Source]any{SourceRuntime: 2, SourceCLI: "3", SourceEnv: "5", SourceFile: int64(4)})
+}
+
+// SetAll joins its values to a source in one publication: a pair that passes
+// only together is set where either alone is refused, and one refused value
+// leaves the others unset
+func TestSetAllAdmitsAllOrNone(t *testing.T) {
+	type C struct {
+		Slowest int64 `toml:"slowest"`
+		Fastest int64 `toml:"fastest"`
+	}
+	c, err := NewBuilder().WithTarget(&C{7, 27}).WithArgs(nil).WithTypedValidator(func(c *C) error {
+		if c.Slowest > c.Fastest {
+			return errors.New("slowest is above fastest")
+		}
+		return nil
+	}).Build()
+	mustNoError(t, err)
+	if err := c.Set("slowest", 28); !errors.Is(err, ErrValidation) {
+		t.Fatalf("slowest alone passed its partner: %v", err)
+	}
+	mustNoError(t, c.SetAll(SourceRuntime, map[string]any{"slowest": 28, "fastest": 28}))
+	for name, tc := range map[string]struct {
+		values map[string]any
+		kind   error
+	}{
+		"a value its type refuses":     {map[string]any{"fastest": 30, "slowest": "x"}, ErrTypeMismatch},
+		"a path not registered":        {map[string]any{"fastest": 30, "slowst": 2}, ErrPathNotRegistered},
+		"a pair the validator refuses": {map[string]any{"fastest": 29, "slowest": 30}, ErrValidation},
+	} {
+		err := c.SetAll(SourceRuntime, tc.values)
+		if got, _ := c.AsStruct(); !errors.Is(err, tc.kind) || *got.(*C) != (C{28, 28}) {
+			t.Errorf("%s: %v, leaving %+v", name, err, got)
+		}
+	}
+	// The values join what the source holds, whichever source it is
+	mustNoError(t, c.SetAll(SourceFile, map[string]any{"slowest": int64(1)}))
+	mustNoError(t, c.SetAll(SourceFile, map[string]any{"fastest": int64(2)}))
+	var file C
+	if err := c.ScanSource(SourceFile, &file); err != nil || file != (C{1, 2}) {
+		t.Errorf("the file source holds %+v, %v", file, err)
+	}
+	if err := c.SetAll("bogus", nil); !errors.Is(err, ErrTypeMismatch) {
+		t.Errorf("a source that is none: %v", err)
+	}
+}
+
+// A nil value takes a source's value away, by Set, SetSource and SetAll alike:
+// GetSource then reports none and the next source in precedence supplies the path
+func TestNilTakesASourcesValueAway(t *testing.T) {
+	c := New()
+	mustNoError(t, c.Register("a", "default"))
+	mustNoError(t, c.Register("b", "default"))
+	sources := []Source{SourceRuntime, SourceCLI, SourceEnv, SourceFile}
+	for _, source := range sources {
+		mustNoError(t, c.SetAll(source, map[string]any{"a": string(source), "b": string(source)}))
+	}
+	mustNoError(t, c.Set("a", nil))
+	mustNoError(t, c.SetSource(SourceCLI, "a", nil))
+	mustNoError(t, c.SetAll(SourceEnv, map[string]any{"a": nil, "b": "kept"}))
+	mustNoError(t, c.Set("a", nil)) // none held: nothing to take
+	for _, source := range sources[:3] {
+		if value, held := c.GetSource("a", source); held || value != nil {
+			t.Errorf("%s still holds %v", source, value)
+		}
+	}
+	a, _ := c.Get("a")
+	from, _ := c.SourceOf("a")
+	if a != "file" || from != SourceFile || len(c.GetSources("a")) != 1 {
+		t.Errorf("a = %v from %s, held by %v", a, from, c.GetSources("a"))
+	}
+	checkEqual(t, c.GetSources("b"), map[Source]any{SourceRuntime: "runtime", SourceCLI: "cli", SourceEnv: "kept", SourceFile: "file"})
+	if err := c.Set("nope", nil); !errors.Is(err, ErrPathNotRegistered) {
+		t.Errorf("a path not registered: %v", err)
+	}
+	// A default is never taken away: nil makes it its type's zero
+	mustNoError(t, c.SetSource(SourceDefault, "b", nil))
+	if value, held := c.GetSource("b", SourceDefault); value != "" || !held {
+		t.Errorf("the default is %#v, held %v", value, held)
+	}
+}
+
+// SourceOf names the source that supplies a path's effective value: the first
+// in precedence that holds one, else the default
+func TestSourceOfNamesTheSupplier(t *testing.T) {
+	c := New()
+	mustNoError(t, c.Register("v", ""))
+	for _, source := range []Source{SourceDefault, SourceFile, SourceEnv, SourceCLI, SourceRuntime} {
+		mustNoError(t, c.SetSource(source, "v", string(source)))
+		if from, registered := c.SourceOf("v"); from != source || !registered {
+			t.Errorf("after a value in %s: supplied by %s, registered %v", source, from, registered)
+		}
+	}
+	mustNoError(t, c.SetPrecedence(SourceEnv, SourceRuntime))
+	first, _ := c.SourceOf("v")
+	mustNoError(t, c.ResetSource(SourceEnv))
+	next, _ := c.SourceOf("v")
+	if _, registered := c.SourceOf("nope"); first != SourceEnv || next != SourceRuntime || registered {
+		t.Errorf("supplied by %s, then %s; a path not registered: %v", first, next, registered)
+	}
 }
 
 func TestSetPrecedence(t *testing.T) {
@@ -199,7 +342,7 @@ func TestSetPrecedence(t *testing.T) {
 		checkEqual(t, val, "from-file")
 
 		precedence := cfg.GetPrecedence()
-		checkEqual(t, precedence, []Source{SourceFile, SourceCLI, SourceEnv, SourceDefault})
+		checkEqual(t, precedence, []Source{SourceRuntime, SourceFile, SourceCLI, SourceEnv, SourceDefault})
 	})
 
 	t.Run("NoPrecedenceChangeOptimization", func(t *testing.T) {
@@ -218,28 +361,6 @@ func TestSetPrecedence(t *testing.T) {
 		version2 := cfg.version.Load()
 
 		checkEqual(t, version2, version1, "Version should not change on no-op")
-	})
-
-	t.Run("AutoAddDefaultSource", func(t *testing.T) {
-		cfg := New()
-
-		err := cfg.SetPrecedence(SourceCLI, SourceFile, SourceEnv)
-		mustNoError(t, err)
-
-		// SourceDefault should be auto-appended
-		precedence := cfg.GetPrecedence()
-		checkEqual(t, precedence, []Source{SourceCLI, SourceFile, SourceEnv, SourceDefault})
-	})
-
-	t.Run("InvalidSourceError", func(t *testing.T) {
-		cfg := New()
-
-		err := cfg.SetPrecedence("invalid", SourceFile)
-		checkErrorContains(t, err, "invalid source")
-
-		// Precedence should remain unchanged
-		precedence := cfg.GetPrecedence()
-		checkEqual(t, precedence, []Source{SourceCLI, SourceEnv, SourceFile, SourceDefault})
 	})
 
 	t.Run("PrecedenceChangeNotifications", func(t *testing.T) {
@@ -596,7 +717,7 @@ func TestResetFunctionality(t *testing.T) {
 	cfg.SetSource(SourceCLI, "test2", "cli2")
 
 	t.Run("ResetSingleSource", func(t *testing.T) {
-		cfg.ResetSource(SourceEnv)
+		mustNoError(t, cfg.ResetSource(SourceEnv))
 
 		_, exists := cfg.GetSource("test1", SourceEnv)
 		if exists {
@@ -611,7 +732,7 @@ func TestResetFunctionality(t *testing.T) {
 	})
 
 	t.Run("ResetAll", func(t *testing.T) {
-		cfg.Reset()
+		mustNoError(t, cfg.Reset())
 
 		val1, _ := cfg.Get("test1")
 		val2, _ := cfg.Get("test2")
@@ -625,20 +746,32 @@ func TestResetFunctionality(t *testing.T) {
 	})
 }
 
-func TestValueSizeLimit(t *testing.T) {
-	cfg := New()
-	cfg.Register("test", "")
-
-	largeValue := make([]byte, MaxValueSize+1)
-	for i := range largeValue {
-		largeValue[i] = 'x'
+// MaxValueSize bounds one string: a Set's, and each element of a list a text
+// source splits, whose whole text may be longer
+func TestMaxValueSizeBoundsEachString(t *testing.T) {
+	c := New()
+	mustNoError(t, c.Register("test", ""))
+	mustNoError(t, c.Register("tags", []string{}))
+	large := strings.Repeat("x", MaxValueSize+1)
+	list := strings.Repeat(large[:MaxValueSize/2]+",", 2) + "x"
+	if err := c.Set("test", large); !errors.Is(err, ErrValueSize) {
+		t.Errorf("err = %v, want ErrValueSize", err)
 	}
-
-	err := cfg.Set("test", string(largeValue))
-	if err == nil {
-		t.Errorf("expected an error")
+	loads := map[Source]func(text string) error{
+		SourceCLI: func(text string) error { return c.LoadCLI([]string{"--tags=" + text}) },
 	}
-	checkEqual(t, err, ErrValueSize)
+	if runtime.GOOS != "windows" { // whose variables hold less than the bound
+		loads[SourceEnv] = func(text string) error { t.Setenv("ZZ_TAGS", text); return c.LoadEnv("ZZ_") }
+	}
+	for source, load := range loads {
+		mustNoError(t, load(list))
+		if tags, _ := c.GetSource("tags", source); len(tags.([]any)) != 3 {
+			t.Errorf("%s: a list of %d bytes read as %d elements", source, len(list), len(tags.([]any)))
+		}
+		if err := load("a," + large); !errors.Is(err, ErrValueSize) {
+			t.Errorf("%s: an element above the bound: %v", source, err)
+		}
+	}
 }
 
 func TestGetRegisteredPaths(t *testing.T) {

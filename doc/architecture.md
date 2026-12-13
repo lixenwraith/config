@@ -1,31 +1,59 @@
 # Architecture
 
-Registered items hold a default, source overrides and an effective value selected
-by precedence. A Config RWMutex protects these maps and runtime options. Values
-are copied on admission and never mutated internally afterward; replacement removes
-or swaps references. Public reads return copies. Nested snapshots can therefore be
-assembled under a read lock and decoded after releasing it.
+## State and publication
 
-The decoder handles the limited configuration object model: TOML tags, standard
-containers and atomic duration/time/network values. It delegates numeric conversion
-to lixenwraith/toml and uses explicit decimal parsing for environment/CLI strings.
+A Config's state is its items (per path a default, the sources' values and the
+effective value picked by precedence), the load options, the file source's store,
+document and digest, the template and the unknown-key lists. It is published
+whole and copied on write: a published items map, and each item's values map, is
+never written again.
 
-Typed cache metadata uses a second mutex, always acquired after the Config read
-lock. Version changes invalidate its immutable decoded snapshot. Every AsStruct call
-returns a detached copy, so publication cannot race with existing readers. Build
-writes the supplied target once. Clone copies configuration state and options but
-does not copy active watchers or subscriptions.
+Every change takes one path. A publication clones the items map and the values of
+each item it changes, checks the candidate (types as values are admitted, then
+required paths, typed validators on a struct decoded from it, the other validators
+on a detached Config of it), then swaps the state under the write lock. Events go
+out after the swap. Build is one publication over all its sources; a watcher's
+reload is one too, with a guard at the swap that drops a stale read.
 
-File reads and parsing precede source publication. All candidate values are checked
-against the current schema, then the complete source is replaced under one lock.
-The watcher additionally verifies cancellation, timeout and generation at commit.
-One worker owns fingerprint/debounce state. Subscriber send/close operations share a
-mutex; stop does not wait for that worker while holding the Config mutex.
+## Locks
 
-Save converts each value to its default's type and atomic values to TOML strings.
-It deletes from a toml Document of the last loaded file's bytes, which a load keeps,
-each key no registered path needs, then sets the values in it; with none loaded, it
-marshals them. toml's Format then checks the text, refusing
-a comment that can hide text, and the size limit applies, before a temporary file
-is written, synced and renamed. The codec owns syntax and layout, while Config owns
-source precedence, snapshot isolation and live reload publication.
+- `pub`: one publication at a time, held from assembly through commit, validators
+  included. A validator that publishes to its own Config therefore waits for good.
+- `mutex`: write-locked for the swap alone; reads take its read lock and decode
+  after releasing it. Watch, Unwatch, StopAutoUpdate and the counters take it
+  alone, so a stop never waits for a validator.
+- Order: `pub`, then `mutex`, then the struct cache's or the watcher's own mutex;
+  `pub` is never taken with `mutex` held.
+- No file or store I/O under either: a load reads first, the watcher reads first.
+- `writing`: one Persist or Save at a time on a Config, from the values it takes
+  to its store, so an older set of values never lands over a newer one.
+- `Update` holds one process-wide mutex and the store's own lock, and no Config
+  lock. The validators Upgrade and Persist run for their judgment take none
+  either.
+
+## Reads
+
+Values are copied on admission and never changed afterward; public reads return
+copies. The decoder handles the configuration object model alone: TOML tags,
+standard containers and the single-value duration, time and network types. It
+leaves numeric conversion to lixenwraith/toml and parses environment and
+command-line text explicitly. A typed snapshot is cached per version behind its
+own mutex; every AsStruct call returns a detached copy. Clone shares the
+published maps, keeps options and validators, and takes no watcher, subscription
+or owed path.
+
+## Files
+
+`FileStore` is the one place a file is read or written. A write is pinned: the
+file's directory is opened once, what stands at the name is checked again there
+to be the file whose owner and mode were judged, and the temporary file, the
+rename and the sync go through that handle. The Config keeps the digest of the
+bytes the store held when the file source was last applied, and of the bytes a
+load last refused; the watcher marks a read with either as handled. One watcher
+worker owns the fingerprint and debounce state, with no goroutine per subscriber
+or per reload.
+
+Document edits (Upgrade, Persist, Save) go through toml's Document, which
+reparses the text per edit: an edit budget bounds the work. The codec owns syntax
+and layout; config owns sources, precedence, publication and stores. File
+discovery is a step of Build, before the reads.

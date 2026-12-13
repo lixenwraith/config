@@ -1,10 +1,12 @@
 package config
 
 import (
+	"crypto/sha256"
 	"errors"
+	"flag"
 	"fmt"
+	"maps"
 	"os"
-	"path/filepath"
 	"reflect"
 	"slices"
 	"strings"
@@ -12,113 +14,179 @@ import (
 
 // Builder collects a Config's sources, schema and validators for one Build
 type Builder struct {
-	cfg             *Config
 	opts            LoadOptions
 	defaults        any
+	target          any
 	securityOpts    *SecurityOptions
 	prefix          string
 	file            string
+	store           Store // read in place of file
+	discovery       *FileDiscoveryOptions
+	template        []byte
 	args            []string
+	flags           *flag.FlagSet // read in place of args
+	flagNames       map[string]string
 	err             error
 	validators      []ValidatorFunc
-	typedValidators []any
+	typedValidators []reflect.Value
 }
 
-// ValidatorFunc checks a Config once Build has loaded every source
+// ValidatorFunc judges a state before it is published: c answers for that state
+// alone and is dropped after the call. Its error refuses the publication and
+// comes back as worded, matching ErrValidation.
 type ValidatorFunc func(c *Config) error
 
 // NewBuilder starts a builder reading os.Args; WithArgs(nil) reads none
 func NewBuilder() *Builder {
-	return &Builder{
-		cfg:             New(),
-		opts:            DefaultLoadOptions(),
-		args:            os.Args[1:],
-		validators:      make([]ValidatorFunc, 0),
-		typedValidators: make([]any, 0),
+	b := &Builder{opts: DefaultLoadOptions()}
+	if len(os.Args) > 1 {
+		b.args = os.Args[1:]
 	}
+	return b
 }
 
-// Build registers the defaults, loads every source, then runs Validate, the
-// validators and, on the filled target, the typed validators. A missing file
-// is returned with the Config when nothing else failed.
+// Build registers the defaults and admits the file, the environment and the
+// command line into one state, which the required paths and the validators judge
+// once, then fills the target. Its error is a failing file's alone, else the
+// environment's and the command line's, a line each, else the refusal. A missing
+// file is returned with the Config when nothing else failed.
 func (b *Builder) Build() (*Config, error) {
 	if b.err != nil {
 		return nil, b.err
 	}
-	if b.securityOpts != nil {
-		b.cfg.securityOpts = b.securityOpts
-	}
+	// A second Build would register what the first loaded as the defaults
+	b.err = wrapError(ErrNotConfigured, errors.New("Build ran already: a builder makes one Config"))
 
-	// WithDefaults' struct, else the target's own values
-	if b.defaults != nil {
-		if b.cfg.structCache != nil {
-			t := reflect.TypeOf(b.defaults)
-			if t.Kind() == reflect.Pointer {
-				t = t.Elem()
+	cfg := New()
+	cfg.securityOpts, cfg.validators = b.securityOpts, b.validators
+	schema := b.defaults // WithDefaults' struct, else the target's own values
+	if b.target != nil {
+		targetType := reflect.TypeOf(b.target)
+		if t := reflect.TypeOf(schema); t != nil && t != targetType && t != targetType.Elem() {
+			return nil, wrapError(ErrTypeMismatch, fmt.Errorf("explicit defaults must have the target struct type"))
+		}
+		for _, validator := range b.typedValidators {
+			if validator.Type().In(0) != targetType {
+				return nil, wrapError(ErrTypeMismatch, fmt.Errorf("typed validator signature %v does not match target type %v", validator.Type(), targetType))
 			}
-			if t != b.cfg.structCache.targetType {
-				return nil, wrapError(ErrTypeMismatch, fmt.Errorf("explicit defaults must have the target struct type"))
-			}
 		}
-		if err := b.cfg.RegisterStruct(b.prefix, b.defaults); err != nil {
-			return nil, wrapError(ErrTypeMismatch, fmt.Errorf("failed to register defaults: %w", err))
+		cfg.structCache = &structCache{targetType: targetType.Elem(), prefix: strings.TrimSuffix(b.prefix, ".")}
+		cfg.typed = b.typedValidators
+		if schema == nil {
+			schema = b.target
 		}
-	} else if b.cfg.structCache != nil && b.cfg.structCache.target != nil {
-		if err := b.cfg.RegisterStruct(b.prefix, b.cfg.structCache.target); err != nil {
-			return nil, wrapError(ErrTypeMismatch, fmt.Errorf("failed to register target struct as defaults: %w", err))
+	} else if len(b.typedValidators) > 0 {
+		return nil, wrapError(ErrNotConfigured, errors.New("WithTypedValidator needs WithTarget: it validates the target's type"))
+	}
+	var staged map[string]configItem
+	if schema != nil {
+		var err error
+		if staged, err = stageStruct(b.prefix, schema); err != nil {
+			return nil, err
 		}
 	}
 
-	// Set before loading, so a watcher finds a file that is missing now
-	b.cfg.configFilePath = b.file
-	if b.cfg.structCache != nil {
-		b.cfg.structCache.prefix = strings.TrimSuffix(b.prefix, ".")
-	}
-
-	loadErr := b.cfg.loadWithOptions(b.file, b.args, b.opts)
-	if loadErr != nil && !errors.Is(loadErr, ErrConfigNotFound) {
-		return nil, loadErr
-	}
-
-	if err := b.cfg.Validate(); err != nil {
+	// Each source is read before the publication starts; one the precedence leaves out is not read
+	opts, err := ownOptions(b.opts)
+	if err != nil {
 		return nil, err
 	}
-	for _, validator := range b.validators {
-		if err := validator(b.cfg); err != nil {
-			return nil, wrapError(ErrValidation, fmt.Errorf("configuration validation failed: %w", err))
+	reads := func(source Source) bool { return slices.Contains(opts.Sources, source) }
+	store, args := b.store, b.args
+	switch {
+	case store != nil && b.securityOpts != nil:
+		return nil, wrapError(ErrNotConfigured, errors.New("WithStore with WithSecurityOptions: a store carries its own"))
+	case store == nil && b.file != "":
+		store = cfg.fileStore(b.file)
+	}
+	var flags flagsRead
+	if b.flags != nil {
+		flags = readFlags(b.flags)
+	}
+	if b.discovery != nil {
+		var path string
+		if path, args, err = b.discover(args, &flags); err != nil {
+			return nil, err
+		} else if path != "" {
+			store = cfg.fileStore(path)
 		}
 	}
-
-	if b.cfg.structCache != nil && b.cfg.structCache.target != nil {
-		populatedTarget, err := b.cfg.AsStruct()
-		if err != nil {
-			return nil, wrapError(ErrValidation, fmt.Errorf("failed to populate target struct for validation: %w", err))
-		}
-
-		reflect.ValueOf(b.cfg.structCache.target).Elem().Set(reflect.ValueOf(populatedTarget).Elem())
-
-		for _, validator := range b.typedValidators {
-			validatorFunc := reflect.ValueOf(validator)
-			validatorType := validatorFunc.Type()
-			if validatorType.In(0) != reflect.TypeOf(populatedTarget) {
-				return nil, wrapError(ErrTypeMismatch, fmt.Errorf("typed validator signature %v does not match target type %T", validatorType, populatedTarget))
-			}
-
-			results := validatorFunc.Call([]reflect.Value{reflect.ValueOf(populatedTarget)})
-			if !results[0].IsNil() {
-				err := results[0].Interface().(error)
-				return nil, wrapError(ErrValidation, fmt.Errorf("typed configuration validation failed: %w", err))
-			}
+	var root, shipped map[string]any
+	var data []byte
+	var env envRead
+	var missing, envErr, cliErr error
+	if b.template != nil {
+		if shipped, err = parse(b.template); err != nil {
+			return nil, placed("template", err)
 		}
 	}
+	found := store != nil && reads(SourceFile)
+	if found {
+		var err error
+		if root, data, err = readStore(store); errors.Is(err, ErrConfigNotFound) {
+			missing, found = err, false
+		} else if err != nil {
+			return nil, err
+		}
+	}
+	if reads(SourceEnv) {
+		env, envErr = readEnv(opts, staged)
+	}
 
-	return b.cfg, loadErr
+	err = cfg.publish(func(next *candidate) error {
+		// The store is kept even when its document is missing, so a watcher finds the file later
+		next.options, next.all, next.built, next.store = opts, true, true, store
+		if err := next.merge(staged); err != nil {
+			return err
+		}
+		if b.template != nil {
+			if err := next.setTemplate(shipped, b.template); err != nil {
+				return err
+			}
+		}
+		if found {
+			if err := next.applyFile(root, data, sha256.Sum256(data), store); err != nil {
+				return err
+			}
+		}
+		if envErr == nil {
+			envErr = next.loadEnv(env)
+		}
+		name := cliName
+		switch {
+		case !reads(SourceCLI):
+		case b.flags != nil:
+			name, cliErr = flags.name, next.bindFlags(&flags, b.flagNames)
+		default:
+			cliErr = next.loadCLI(args)
+		}
+		envErr = sourced(ErrEnvParse, env.name, envErr)
+		cliErr = sourced(ErrCLIParse, name, cliErr)
+		if envErr != nil && cliErr != nil {
+			return errors.Join(envErr, cliErr)
+		}
+		if envErr != nil {
+			return envErr
+		}
+		return cliErr
+	})
+	if err != nil {
+		return nil, err
+	}
+	if b.target != nil {
+		// In place: a field that is no setting stays as the caller set it
+		if err := cfg.Scan(b.target, b.prefix); err != nil {
+			return nil, err
+		}
+	}
+	return cfg, missing
 }
 
 // MustBuild is Build, panicking on any error but a missing file
 func (b *Builder) MustBuild() *Config {
 	cfg, err := b.Build()
-	if err != nil && !errors.Is(err, ErrConfigNotFound) {
+	// The Config tells, not the error: a validator's own may match ErrConfigNotFound
+	if cfg == nil {
 		panic(fmt.Sprintf("config build failed: %v", err))
 	}
 	return cfg
@@ -130,6 +198,8 @@ func (b *Builder) WithDefaults(defaults any) *Builder {
 	return b
 }
 
+// WithSecurityOptions sets the checks of the file WithFile names, and of each
+// the Config names later
 func (b *Builder) WithSecurityOptions(opts SecurityOptions) *Builder {
 	b.securityOpts = &opts
 	return b
@@ -141,13 +211,31 @@ func (b *Builder) WithPrefix(prefix string) *Builder {
 	return b
 }
 
+// WithEnvPrefix names the prefix of the variables read; without it, and without
+// WithEnvTransform, only the paths with a variable of their own are read
 func (b *Builder) WithEnvPrefix(prefix string) *Builder {
 	b.opts.EnvPrefix = prefix
 	return b
 }
 
+// WithFile loads the file source from the TOML file at path; a missing one is
+// kept, so a watcher finds it later
 func (b *Builder) WithFile(path string) *Builder {
-	b.file = path
+	b.file, b.store = path, nil
+	return b
+}
+
+// WithTemplate makes doc the template, as SetTemplate does, once the defaults
+// are registered: its values replace theirs
+func (b *Builder) WithTemplate(doc []byte) *Builder {
+	b.template = append([]byte{}, doc...)
+	return b
+}
+
+// WithStore loads the file source from s in place of a file. A store carries its
+// own checks: with WithSecurityOptions it is a Build error.
+func (b *Builder) WithStore(s Store) *Builder {
+	b.store, b.file = s, ""
 	return b
 }
 
@@ -156,14 +244,27 @@ func (b *Builder) WithArgs(args []string) *Builder {
 	return b
 }
 
-// WithSources orders the sources, first wins
-func (b *Builder) WithSources(sources ...Source) *Builder {
-	for _, source := range sources {
-		if !validSource(source) {
-			b.err = wrapError(ErrTypeMismatch, fmt.Errorf("invalid source %q", source))
-			return b
-		}
+// WithFlags makes the flags fs has parsed by Build the command-line source, in
+// place of the arguments and as BindFlags binds them, inside Build's one state
+func (b *Builder) WithFlags(fs *flag.FlagSet, names map[string]string) *Builder {
+	if fs == nil {
+		b.err = errNoFlags
+		return b
 	}
+	b.flags, b.flagNames = fs, maps.Clone(names)
+	return b
+}
+
+// WithStrictKeys refuses a file or a command line holding a key no registration
+// takes, at Build and at each later load, with an UnknownKeysError
+func (b *Builder) WithStrictKeys() *Builder {
+	b.opts.StrictKeys = true
+	return b
+}
+
+// WithSources orders the sources, first wins; SourceRuntime goes first and
+// SourceDefault last when the list lacks them
+func (b *Builder) WithSources(sources ...Source) *Builder {
 	b.opts.Sources = append([]Source(nil), sources...)
 	return b
 }
@@ -184,8 +285,8 @@ func (b *Builder) WithEnvWhitelist(paths ...string) *Builder {
 	return b
 }
 
-// WithTarget names the struct Build fills once and AsStruct copies; its values
-// are the defaults unless WithDefaults gives others
+// WithTarget names the struct Build fills in place, once the state passed, and
+// AsStruct copies; its values are the defaults unless WithDefaults gives others
 func (b *Builder) WithTarget(target any) *Builder {
 	rv := reflect.ValueOf(target)
 	if rv.Kind() != reflect.Ptr || rv.IsNil() {
@@ -199,70 +300,53 @@ func (b *Builder) WithTarget(target any) *Builder {
 		return b
 	}
 
-	if b.cfg.structCache == nil {
-		b.cfg.structCache = &structCache{
-			target:     target,
-			targetType: elem.Type(),
-		}
+	if b.target == nil {
+		b.target = target
 	}
-
 	return b
 }
 
-// WithFileDiscovery picks the file: the CLI flag's value, else the variable's,
-// else the first of Name with an extension in the search paths; none is no error.
-// The flag it reads is taken out of the arguments, which are copied first.
+// WithFileDiscovery has Build pick the file, whatever WithFile or WithStore
+// named: the flag's value, taken out of the command line, else the variable's,
+// each as WithFile of that path; else the first regular file of the search. None
+// found leaves WithFile's or WithStore's. A flag without a value fails Build.
 func (b *Builder) WithFileDiscovery(opts FileDiscoveryOptions) *Builder {
-	if opts.CLIFlag != "" {
-		for i, arg := range b.args {
-			if arg == "--" {
-				break
-			}
-			if arg == opts.CLIFlag && i+1 < len(b.args) {
-				b.file = b.args[i+1]
-				b.args = slices.Delete(slices.Clone(b.args), i, i+2)
-				return b
-			}
-			if path, ok := strings.CutPrefix(arg, opts.CLIFlag+"="); ok {
-				b.file = path
-				b.args = slices.Delete(slices.Clone(b.args), i, i+1)
-				return b
-			}
-		}
-	}
-
-	if opts.EnvVar != "" {
-		if path := os.Getenv(opts.EnvVar); path != "" {
-			b.file = path
-			return b
-		}
-	}
-
-	searchPaths := append([]string(nil), opts.Paths...)
-	if opts.UseCurrentDir {
-		if cwd, err := os.Getwd(); err == nil {
-			searchPaths = append(searchPaths, cwd)
-		}
-	}
-
-	if opts.UseXDG {
-		searchPaths = append(searchPaths, getXDGConfigPaths(opts.Name)...)
-	}
-
-	for _, dir := range searchPaths {
-		for _, ext := range opts.Extensions {
-			path := filepath.Join(dir, opts.Name+ext)
-			if _, err := os.Stat(path); err == nil {
-				b.file = path
-				return b
-			}
-		}
-	}
-
+	opts.Extensions, opts.Paths = slices.Clone(opts.Extensions), slices.Clone(opts.Paths)
+	b.discovery = &opts
 	return b
 }
 
-// WithValidator adds fn to the validators Build runs in order, stopping at the first error
+// discover returns the path discovery picks, "" for none, and the arguments
+// without its flag, which it takes out of flags when a flag set is the command line
+func (b *Builder) discover(args []string, flags *flagsRead) (path string, rest []string, err error) {
+	opts := b.discovery
+	if name := strings.TrimLeft(opts.CLIFlag, "-"); name != "" {
+		place, given := "flag -"+name, false
+		if b.flags != nil {
+			path, given = flags.take(name)
+		} else if place = "--" + name; opts.CLIFlag != place {
+			return "", nil, wrapError(ErrNotConfigured, fmt.Errorf("WithFileDiscovery: the arguments hold no %s flag: name it %s, or parse a flag set for WithFlags", opts.CLIFlag, place))
+		} else {
+			path, given, args = takeFlag(args, place)
+		}
+		if given && path == "" {
+			return "", nil, wrapError(ErrCLIParse, fmt.Errorf("%s needs a value", place))
+		}
+		if given {
+			return path, args, nil
+		}
+	}
+	if path, ok := lookupEnv(opts.EnvVar); ok {
+		return path, args, nil
+	}
+	return opts.find(), args, nil
+}
+
+// WithValidator adds fn to the validators that judge every state before it is
+// published, by Build and by each later change, in order; the first error refuses
+// it and the prior state stays. Upgrade and Persist run them too, on a document
+// over the defaults, beside any publication. fn may read the Config it belongs
+// to, which holds the prior state, and must not change it: that waits for good.
 func (b *Builder) WithValidator(fn ValidatorFunc) *Builder {
 	if fn != nil {
 		b.validators = append(b.validators, fn)
@@ -270,21 +354,20 @@ func (b *Builder) WithValidator(fn ValidatorFunc) *Builder {
 	return b
 }
 
-// WithTypedValidator adds fn, a func(*T) error for WithTarget's *T, which Build
-// runs on the filled target after the other validators
+// WithTypedValidator adds fn, a func(*T) error for WithTarget's *T, which runs
+// before the other validators on a struct decoded from the state to publish, by
+// Build and by each later change. WithValidator's rule on the Config holds for it.
 func (b *Builder) WithTypedValidator(fn any) *Builder {
 	if fn == nil {
 		return b
 	}
 	t := reflect.TypeOf(fn)
-	if t.Kind() != reflect.Func || t.NumIn() != 1 || t.NumOut() != 1 || t.Out(0) != reflect.TypeOf((*error)(nil)).Elem() {
+	if t.Kind() != reflect.Func || t.NumIn() != 1 || t.NumOut() != 1 || t.Out(0) != reflect.TypeFor[error]() {
 		b.err = wrapError(ErrTypeMismatch, fmt.Errorf("WithTypedValidator requires a function with signature func(*T) error"))
 		return b
 	}
-
-	if reflect.ValueOf(fn).IsNil() {
-		return b
+	if v := reflect.ValueOf(fn); !v.IsNil() {
+		b.typedValidators = append(b.typedValidators, v)
 	}
-	b.typedValidators = append(b.typedValidators, fn)
 	return b
 }

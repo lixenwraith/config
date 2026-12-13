@@ -45,8 +45,9 @@ const (
 	IPv6Any = "::"
 )
 
-// File discovery defaults
+// File discovery defaults: the extensions tried, and the system directories
+// searched on the Unix-likes, each for a directory of the file's name
 var (
 	DefaultConfigExtensions = []string{".toml", ".conf", ".config"}
-	XDGSystemPaths          = []string{"/etc/xdg", "/etc"}
+	XDGSystemPaths          = []string{"/usr/local/etc", "/etc"}
 )

@@ -1,8 +1,10 @@
 package config
 
 import (
+	"errors"
 	"os"
 	"reflect"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -86,4 +88,111 @@ func receiveWatchEvent(t testing.TB, changes <-chan string) string {
 		t.Fatal("timed out waiting for a watch event")
 		return ""
 	}
+}
+
+// memStore is a Store in memory, which holds nothing until it is stored to; it
+// counts its loads and stores, and those made outside its lock. storing, when
+// set, runs before a store and may refuse it.
+type memStore struct {
+	data                    []byte
+	held, locked            bool
+	loads, stores, unlocked int
+	storing                 func() error
+}
+
+func (m *memStore) Load() ([]byte, error) {
+	if m.loads++; !m.locked {
+		m.unlocked++
+	}
+	if !m.held {
+		return nil, wrapError(ErrConfigNotFound, errors.New("nothing stored"))
+	}
+	return slices.Clone(m.data), nil
+}
+
+func (m *memStore) Store(data []byte) error {
+	if !m.locked {
+		m.unlocked++
+	}
+	if m.storing != nil {
+		if err := m.storing(); err != nil {
+			return err
+		}
+	}
+	m.data, m.held, m.stores = slices.Clone(data), true, m.stores+1
+	return nil
+}
+
+func (m *memStore) Lock() (func(), error) {
+	m.locked = true
+	return func() { m.locked = false }, nil
+}
+
+// holding is a memStore that holds text
+func holding(text string) *memStore { return &memStore{data: []byte(text), held: true} }
+
+// docSettings, docTemplate and checkDocSettings stand for a program's settings
+// file in the document tests: a volume from 0 to 1 and two beats from 1 to 40,
+// the slowest first, each refused at its key
+type docSettings struct {
+	Cell  float64 `toml:"cell"`
+	Paths struct {
+		Root string `toml:"root"`
+	} `toml:"paths"`
+	Audio struct {
+		BufferMs int `toml:"buffer_ms"`
+	} `toml:"audio"`
+	Play struct {
+		Sfx       bool    `toml:"sfx"`
+		SfxVolume float64 `toml:"sfx_volume"`
+		Slowest   int     `toml:"slowest"`
+		Fastest   int     `toml:"fastest"`
+	} `toml:"play"`
+}
+
+const docTemplate = `# settings
+
+# zoom, 0 for the window's own
+cell = 0
+
+[paths]
+# where content lives
+root = ""
+
+[audio]
+# 0 or 10 to 200
+buffer_ms = 50
+
+[play]
+sfx = true
+# 0 to 1
+sfx_volume = 0.5
+# the beat range
+slowest = 7
+fastest = 27
+`
+
+var errBeats = errors.New("the beats are not 1 to 40, the slowest first")
+
+func checkDocSettings(s *docSettings) error {
+	var refused []error
+	if v := s.Play.SfxVolume; v < 0 || v > 1 {
+		refused = append(refused, &KeyError{Path: "play.sfx_volume", Err: errors.New("is not 0 to 1")})
+	}
+	if p := s.Play; p.Slowest < 1 || p.Slowest > p.Fastest || p.Fastest > 40 {
+		refused = append(refused, &KeyError{Path: "play.slowest", Err: errBeats}, &KeyError{Path: "play.fastest", Err: errBeats})
+	}
+	return errors.Join(refused...)
+}
+
+// documentConfig is a Config of docSettings under its template and its rules
+func documentConfig(t testing.TB, with ...func(*Builder) *Builder) *Config {
+	t.Helper()
+	b := NewBuilder().WithTarget(&docSettings{}).WithTemplate([]byte(docTemplate)).WithTypedValidator(checkDocSettings).WithArgs(nil)
+	for _, option := range with {
+		b = option(b)
+	}
+	c, err := b.Build()
+	mustNoError(t, err)
+	return c
 }

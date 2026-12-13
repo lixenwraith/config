@@ -1,0 +1,32 @@
+# To Do
+
+- Sources, stores, documents and discovery have had no adversarial review. One pass that covers: a privileged writer whose FileStore path lies in a tree another user controls (a directory link on the way can make or replace a file of the store's name elsewhere); the validators Upgrade and Persist run beside a publication's call of them; the command line and the environment as hostile input (keys, sizes, names, the discovery flag and `XDG_CONFIG_DIRS`).
+- A path has a default and nothing else declared: no help text, bounds or allowed words, so no schema export and no rule derived from them. Per-path metadata given at registration, and an export of it.
+- A type with `UnmarshalText` is decoded field by field, never as one value. Take `encoding.TextUnmarshaler` types as single values in registration, decode and save.
+- Build admits no program-set values and no upgraded file into its one publication: a required path only a `Set` gives, or a file `Upgrade` would mend, fails Build. A `WithValues` and an upgrading file option on the Builder.
+- `Set`, `SetAll` and `SetSource` send no event: a subscriber learns of a program's own change only by reading. Notify the changed paths after the swap.
+- `Debug` and `Dump` print every value: a path cannot be declared secret. A mark at registration that masks it in both.
+- A file value converts as leniently as text does (`port = "8080"` loads on a number path). An option that takes a file's values by their TOML type alone.
+- `FileStore.Lock` holds between processes on Linux, macOS and the BSDs alone. A lock file, or the system's own lock, elsewhere.
+- A byte order mark fails the parse, and an edit of a CRLF document writes LF lines. Both are toml's to take and keep.
+- A path registered after a load never receives what that load held, and stays in `UnknownKeys` until the next load. Re-admit the kept document, variables and arguments on registration.
+- `EnvPrefix` beside `EnvTransform` is ignored without a word. Refuse the pair, or hand the prefix to the transform.
+- A crash between the temporary file and the rename leaves `.tmp` files beside the destination. Sweep the store's own stale ones at the next Store.
+- `FileStore` follows the links at its last component whenever they share the file's owner, and resolves the path once per call. A switch that refuses any link, and one resolution held across a read-modify-write.
+- `Writable` asks the system for the real user, which differs from the effective one in a set-uid program. Probe as the effective user.
+- A relative `FileStore.Path` follows `os.Chdir`: a later load, save or poll reads another file. Make the path absolute when the store is taken.
+- `LoadFile` and `LoadStore` take no context: a read the system blocks cannot be abandoned by the caller, only by the watcher's timeout. A context variant.
+- A value with no TOML form (a nil pointer, an empty address or network) is not written by Persist or Save, and the key the file holds stays: after a restart the old value is back. Delete the key, or refuse the Set.
+- A template's arrays of tables are defaults but are never filled into a document. Fill a missing array whole.
+- An upgrade that drops a document's first key takes the file's opening comment with it when no blank line parts them. Keep a comment block that starts the file.
+- `Persist` fails over a file whose own values are refused until `WriteUpgrade` mends it, and nothing tells which paths are still owed. A method that lists them, and a Persist that upgrades first when asked.
+- Nothing tests that Persist and Save on one Config are serialized. A test with a store that blocks its first Store.
+- `GetTyped`'s conversion error names no path, and a candidate that does not decode into the target type names no place. Wrap both in a `KeyError`.
+- An error can carry another package's words: a `time.Time` default out of range reads `Time.MarshalText: ...`, and a Save of a new file holding a uint64 above MaxInt64 reads toml's `key "x": unsigned integer <the value> exceeds TOML int64 range`, the value echoed and no `KeyError`. Word both in config, as the edit of an existing file does.
+- `DefaultDiscoveryOptions` names its variable `UPPER(app)_CONFIG`: `my-app` gives `MY-APP_CONFIG`, which no shell exports, and under the prefix `APP_` it is also the variable of a path `config`. Name it by `EnvName`'s rule.
+- A file that discovery's flag or variable names and that is missing comes back with the Config, as a fallback file does: `MustBuild` then runs on the defaults. Build returns no Config for a file the user named.
+- `XDGSystemPaths` and `UseXDG` name XDG where they mean the system's and the user's directories on every host, and `XDGSystemPaths` and `DefaultConfigExtensions` are variables any package may change. Rename or unexport at the next break.
+- `XDG_CONFIG_DIRS` is searched whatever its length. Bound the entries tried.
+- Build reports a failing file alone, hiding the environment's and the command line's errors: a deploy check stops at the first failing source. Report every source's errors together.
+- A required path's error names the path alone (`missing required configuration: key`). Name the variable and the flag that could supply it; a caller can word the variable with `EnvName` meanwhile.
+- `FileStore.Load` under EnforceFileOwnership checks the owner and group or other write, not other read: a key file readable by all passes. An "others cannot read" option.

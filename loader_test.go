@@ -1,16 +1,24 @@
 package config
 
 import (
+	"crypto/sha256"
 	"errors"
 	"fmt"
+	"io/fs"
+	"math/rand/v2"
 	"net"
 	"net/url"
 	"os"
 	"path/filepath"
 	"reflect"
+	"regexp"
+	"slices"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/lixenwraith/toml"
 )
 
 func TestFileLoading(t *testing.T) {
@@ -64,26 +72,6 @@ tags = ["primary", "replica"]
 		checkEqual(t, connections, []any{int64(1), int64(2), int64(3)})
 	})
 
-	t.Run("InvalidTOMLFile", func(t *testing.T) {
-		configFile := filepath.Join(tmpDir, "invalid.toml")
-		writeTestFile(t, configFile, []byte(`invalid = toml content`), 0644)
-
-		cfg := New()
-		err := cfg.LoadFile(configFile)
-		checkErrorContains(t, err, "failed to parse TOML")
-	})
-
-	t.Run("NonExistentFile", func(t *testing.T) {
-		cfg := New()
-		err := cfg.LoadFile("/non/existent/file.toml")
-		if err == nil {
-			t.Errorf("expected an error")
-		}
-		if err := err; !errors.Is(err, ErrConfigNotFound) {
-			t.Errorf("error = %v, want errors.Is(_, %v)", err, ErrConfigNotFound)
-		}
-	})
-
 	t.Run("UnregisteredPathsIgnored", func(t *testing.T) {
 		configFile := filepath.Join(tmpDir, "extra.toml")
 		writeTestFile(t, configFile, []byte(`
@@ -108,6 +96,107 @@ unregistered = "ignored"
 			t.Errorf("exists should be false")
 		}
 	})
+}
+
+// Update holds the store's lock, when it has one, across one load and one
+// store, gives edit nil for a store that holds nothing, stores only a result
+// that differs, and passes edit's error on with nothing stored
+func TestUpdateStoresOnlyAChange(t *testing.T) {
+	m, stop := &memStore{}, errors.New("stop")
+	for i, step := range []struct {
+		result []byte
+		err    error
+		old    string // what edit is given, nil for a store that holds nothing
+		stores int
+	}{
+		{nil, nil, "nil", 0},
+		{[]byte("a = 1\n"), nil, "nil", 1},
+		{[]byte("a = 1\n"), nil, `"a = 1\n"`, 1},
+		{[]byte("a = 2\n"), stop, `"a = 1\n"`, 1},
+		{[]byte{}, nil, `"a = 1\n"`, 2},
+		{nil, nil, `""`, 2},
+		{[]byte("a = 3\n"), nil, `""`, 3},
+	} {
+		given := ""
+		err := Update(m, func(old []byte) ([]byte, error) {
+			if given = fmt.Sprintf("%q", old); old == nil {
+				given = "nil"
+			}
+			return step.result, step.err
+		})
+		if err != step.err || given != step.old || m.stores != step.stores || m.locked || m.unlocked != 0 {
+			t.Fatalf("step %d: %v, edit given %s, %d stores, %d calls unlocked, lock held %v", i, err, given, m.stores, m.unlocked, m.locked)
+		}
+	}
+	// A store without a lock is updated all the same
+	type lockless = Store
+	mustNoError(t, Update(struct{ lockless }{m}, func([]byte) ([]byte, error) { return []byte("a = 4\n"), nil }))
+	if string(m.data) != "a = 4\n" || m.unlocked != 2 {
+		t.Fatalf("a store without a lock holds %q after %d calls", m.data, m.unlocked)
+	}
+}
+
+// LoadStore makes a store's document the file source and Document its text, a
+// copy, nil until one was applied and after the file source is reset. Only a
+// FileStore's errors name a place, a name that says another format is the
+// Config's refusal, and a store that holds nothing is not found.
+func TestLoadStoreMakesADocumentTheFileSource(t *testing.T) {
+	c, m := New(), &memStore{}
+	mustNoError(t, c.Register("value", int64(0)))
+	for _, tc := range []struct {
+		stored string
+		kind   error
+		text   string
+	}{
+		{"", ErrConfigNotFound, "nothing stored"},
+		{"value = ", ErrDecode, "failed to parse TOML: "},
+		{`value = "x"`, ErrTypeMismatch, "value: invalid integer: invalid syntax"},
+		{"[value]\nk = 1", ErrTypeMismatch, "value: cannot convert map[string]interface {} to int64"},
+	} {
+		if tc.stored != "" {
+			mustNoError(t, m.Store([]byte(tc.stored)))
+		}
+		if err := c.LoadStore(m); !errors.Is(err, tc.kind) || !strings.HasPrefix(fmt.Sprint(err), tc.text) || c.Document() != nil {
+			t.Errorf("%q: %v, want %q under %v; document %q", tc.stored, err, tc.text, tc.kind, c.Document())
+		}
+	}
+	if err := c.LoadStore(nil); !errors.Is(err, ErrNotConfigured) {
+		t.Errorf("a nil store: %v", err)
+	}
+	mustNoError(t, m.Store(nil))
+	mustNoError(t, c.LoadStore(m))
+	if document := c.Document(); document == nil || len(document) != 0 {
+		t.Errorf("an empty document applied reads %#v", document)
+	}
+	mustNoError(t, m.Store([]byte("value = 7\n")))
+	mustNoError(t, c.LoadStore(m))
+	c.Document()[0] = 'X'
+	if value, _ := c.Get("value"); value != int64(7) || string(c.Document()) != "value = 7\n" {
+		t.Errorf("loaded value %v of %q", value, c.Document())
+	}
+	for name, reset := range map[string]func() error{"Reset": c.Reset, "ResetSource": func() error { return c.ResetSource(SourceFile) }} {
+		mustNoError(t, c.LoadStore(m))
+		mustNoError(t, reset())
+		if c.Document() != nil {
+			t.Errorf("after %s: %q", name, c.Document())
+		}
+	}
+	// A file by its store: read whatever its name, which only the Config refuses
+	dir := t.TempDir()
+	named, missing := FileStore{Path: filepath.Join(dir, "c.json")}, &FileStore{Path: filepath.Join(dir, "none.toml")}
+	mustNoError(t, named.Store([]byte("value = 8\n")))
+	if data, err := named.Load(); err != nil || string(data) != "value = 8\n" {
+		t.Errorf("FileStore.Load of a .json name: %q, %v", data, err)
+	}
+	if err := c.LoadStore(named); !errors.Is(err, ErrFileFormat) || fmt.Sprint(err) != `config file "`+named.Path+`": unsupported file format` {
+		t.Errorf("LoadStore of a .json name: %v", err)
+	}
+	if _, err := missing.Load(); !errors.Is(err, ErrConfigNotFound) || !errors.Is(err, fs.ErrNotExist) {
+		t.Errorf("FileStore.Load of no file: %v", err)
+	}
+	if err := c.LoadStore(missing); !errors.Is(err, ErrConfigNotFound) || fmt.Sprint(err) != `config file "`+missing.Path+`" not found` {
+		t.Errorf("LoadStore of no file: %v", err)
+	}
 }
 
 func TestEnvironmentLoading(t *testing.T) {
@@ -150,151 +239,111 @@ func TestEnvironmentLoading(t *testing.T) {
 			},
 		}
 
-		err := cfg.loadWithOptions("", nil, opts)
-		mustNoError(t, err)
+		mustNoError(t, cfg.SetLoadOptions(opts))
+		mustNoError(t, cfg.LoadEnv(""))
 
 		host, _ := cfg.Get("db.host")
 		checkEqual(t, host, "customhost")
 	})
 
+	// The whitelist limits the environment source to its paths, and one of them
+	// that is no registered path fails the load
 	t.Run("EnvWhitelist", func(t *testing.T) {
 		cfg := New()
 		cfg.Register("allowed.path", "default1")
 		cfg.Register("blocked.path", "default2")
 
-		t.Setenv("ALLOWED_PATH", "env1")
-		t.Setenv("BLOCKED_PATH", "env2")
+		t.Setenv("WL_ALLOWED_PATH", "env1")
+		t.Setenv("WL_BLOCKED_PATH", "env2")
 
-		opts := LoadOptions{
-			Sources:      []Source{SourceEnv, SourceDefault},
-			EnvWhitelist: map[string]bool{"allowed.path": true},
-		}
-
-		err := cfg.loadWithOptions("", nil, opts)
-		mustNoError(t, err)
-
-		allowed, _ := cfg.Get("allowed.path")
-		checkEqual(t, allowed, "env1")
+		mustNoError(t, cfg.SetLoadOptions(LoadOptions{EnvWhitelist: map[string]bool{"allowed.path": true}}))
+		mustNoError(t, cfg.LoadEnv("WL_"))
 
 		blocked, _ := cfg.Get("blocked.path")
-		checkEqual(t, blocked, "default2") // Should not load from env
-	})
+		checkEqual(t, blocked, "default2")
 
-	t.Run("DiscoverEnv", func(t *testing.T) {
-		cfg := New()
-		cfg.Register("test.one", "")
-		cfg.Register("test.two", "")
-		cfg.Register("other.value", "")
-
-		t.Setenv("PREFIX_TEST_ONE", "value1")
-		t.Setenv("PREFIX_TEST_TWO", "value2")
-		t.Setenv("PREFIX_OTHER_VALUE", "value3")
-		t.Setenv("UNRELATED_VAR", "ignored")
-
-		discovered := cfg.DiscoverEnv("PREFIX_")
-		if got := len(discovered); got != 3 {
-			t.Errorf("length = %d, want %d", got, 3)
+		mustNoError(t, cfg.SetLoadOptions(LoadOptions{EnvWhitelist: map[string]bool{"alowed.path": true}}))
+		_, built := NewBuilder().WithTarget(&struct{}{}).WithEnvWhitelist("alowed.path").WithArgs(nil).Build()
+		for _, err := range []error{cfg.LoadEnv("WL_"), built} {
+			if !errors.Is(err, ErrEnvParse) || !errors.Is(err, ErrPathNotRegistered) || err.Error() != `EnvWhitelist: path "alowed.path" is not registered` {
+				t.Errorf("a whitelist path that is not registered: %v", err)
+			}
 		}
-		checkEqual(t, discovered["test.one"], "PREFIX_TEST_ONE")
-		checkEqual(t, discovered["test.two"], "PREFIX_TEST_TWO")
-		checkEqual(t, discovered["other.value"], "PREFIX_OTHER_VALUE")
+		allowed, _ := cfg.Get("allowed.path")
+		checkEqual(t, allowed, "env1")
 	})
 }
 
-func TestCLIParsing(t *testing.T) {
-	tests := []struct {
-		name     string
-		args     []string
-		expected map[string]any
-	}{
-		{
-			name: "KeyValueWithEquals",
-			args: []string{"--server.host=example.com", "--server.port=9000"},
-			expected: map[string]any{
-				"server.host": "example.com",
-				"server.port": "9000",
-			},
-		},
-		{
-			name: "KeyValueWithSpace",
-			args: []string{"--server.host", "example.com", "--server.port", "9000"},
-			expected: map[string]any{
-				"server.host": "example.com",
-				"server.port": "9000",
-			},
-		},
-		{
-			name: "BooleanFlags",
-			args: []string{"--enable.debug", "--disable.cache", "false"},
-			expected: map[string]any{
-				"enable.debug":  true,
-				"disable.cache": "false",
-			},
-		},
-		{
-			name: "MixedFormats",
-			args: []string{
-				"--server.host=localhost",
-				"--server.port", "8080",
-				"--enable.tls",
-				"--database.pool.size=10",
-			},
-			expected: map[string]any{
-				"server.host":        "localhost",
-				"server.port":        "8080",
-				"enable.tls":         true,
-				"database.pool.size": "10",
-			},
-		},
-		{
-			name: "EmptyAndInvalidArgs",
-			args: []string{"", "--", "---", "--=value"},
-			expected: map[string]any{
-				"": "value",
-			},
-		},
+// Without a prefix and without a custom transform the environment gives only
+// the paths that name a variable of their own: an ordinary variable sets nothing
+func TestEnvReadsOnlyNamedVariablesWithoutAPrefix(t *testing.T) {
+	type C struct {
+		Term string `toml:"term"`
+		Pass string `toml:"pass" env:"ZZ_DB_PASSWORD"`
 	}
-
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			cfg := New()
-
-			// Register expected paths with their type: a bare flag needs a bool path
-			for path, want := range tt.expected {
-				if path != "" { // Skip empty path
-					cfg.Register(path, reflect.Zero(reflect.TypeOf(want)).Interface())
-				}
-			}
-
-			err := cfg.LoadCLI(tt.args)
-			mustNoError(t, err)
-
-			for path, expected := range tt.expected {
-				if path != "" {
-					val, exists := cfg.Get(path)
-					if !exists {
-						t.Errorf("exists should be true: %s", fmt.Sprintf("Path %s should exist", path))
-					}
-					checkEqual(t, val, expected)
-				}
-			}
-		})
+	t.Setenv("TERM", "xterm")
+	t.Setenv("ZZ_DB_PASSWORD", "s3cret")
+	built, err := NewBuilder().WithTarget(&C{Term: "dumb"}).WithArgs(nil).Build()
+	mustNoError(t, err)
+	loaded := New()
+	mustNoError(t, loaded.RegisterStruct("", C{Term: "dumb"}))
+	mustNoError(t, loaded.LoadEnv(""))
+	for name, c := range map[string]*Config{"Build": built, "LoadEnv": loaded} {
+		var got C
+		mustNoError(t, c.Scan(&got))
+		if discovered := c.DiscoverEnv(""); got != (C{"dumb", "s3cret"}) || !reflect.DeepEqual(discovered, map[string]string{"pass": "ZZ_DB_PASSWORD"}) {
+			t.Errorf("%s: read %+v, discovered %v", name, got, discovered)
+		}
 	}
-
-	t.Run("InvalidKeySegment", func(t *testing.T) {
-		result, _, err := parseArgs([]string{"--invalid!key=value"})
-		if !errors.Is(err, ErrInvalidPath) {
-			t.Errorf("err = %v, want ErrInvalidPath", err)
-		}
-		if got := result; got != nil {
-			t.Errorf("got %v, want nil", got)
-		}
-	})
 }
 
-func TestLoadWithOptions(t *testing.T) {
-	tmpDir := t.TempDir()
-	configFile := filepath.Join(tmpDir, "config.toml")
+// A - in a path reads as _ in its variable, a name a shell can assign, and
+// EnvName gives that name to a caller without a Config
+func TestEnvNameReadsADashAsAnUnderscore(t *testing.T) {
+	const path, name = "log-level.max-size", "ZP_LOG_LEVEL_MAX_SIZE"
+	c := New()
+	mustNoError(t, c.Register(path, "info"))
+	t.Setenv(name, "debug")
+	t.Setenv("ZP_LOG-LEVEL_MAX-SIZE", "raw")
+	mustNoError(t, c.LoadEnv("ZP_"))
+	if v, _ := c.Get(path); v != "debug" || EnvName("ZP_", path) != name || !reflect.DeepEqual(c.ExportEnv("ZP_"), map[string]string{name: "debug"}) {
+		t.Fatalf("%s = %v, EnvName %s, exports %v", path, v, EnvName("ZP_", path), c.ExportEnv("ZP_"))
+	}
+}
+
+// LoadEnv keeps its prefix as the Config's own, as the Builder's is: DiscoverEnv
+// and ExportEnv read by it when given none, and a refused load leaves the one before
+func TestLoadEnvKeepsThePrefix(t *testing.T) {
+	type C struct {
+		Port int64 `toml:"port"`
+	}
+	t.Setenv("ZZ_PORT", "9")
+	t.Setenv("YY_PORT", "x")
+	loaded := New()
+	mustNoError(t, loaded.RegisterStruct("", C{}))
+	mustNoError(t, loaded.LoadEnv("ZZ_"))
+	if err := loaded.LoadEnv("YY_"); !errors.Is(err, ErrEnvParse) {
+		t.Fatalf("YY_PORT is no number: %v", err)
+	}
+	built, err := NewBuilder().WithTarget(&C{}).WithEnvPrefix("ZZ_").WithArgs(nil).Build()
+	mustNoError(t, err)
+	for name, c := range map[string]*Config{"LoadEnv": loaded, "Build": built} {
+		if kept, own := c.DiscoverEnv(""), c.DiscoverEnv("YY_"); kept["port"] != "ZZ_PORT" || own["port"] != "YY_PORT" || !reflect.DeepEqual(c.ExportEnv(""), map[string]string{"ZZ_PORT": "9"}) {
+			t.Errorf("%s: discovered %v and %v, exports %v", name, kept, own, c.ExportEnv(""))
+		}
+	}
+}
+
+// Build holds what each source gave and the first in precedence is effective; a
+// source the precedence leaves out is not read, so its mistakes fail no Build
+func TestBuildLoadsEverySource(t *testing.T) {
+	type C struct {
+		Server struct {
+			Host string `toml:"host"`
+			Port int    `toml:"port"`
+		} `toml:"server"`
+	}
+	configFile := filepath.Join(t.TempDir(), "config.toml")
 	writeTestFile(t, configFile, []byte(`
 [server]
 host = "filehost"
@@ -304,18 +353,8 @@ port = 8080
 	t.Setenv("TEST_SERVER_HOST", "envhost")
 	t.Setenv("TEST_SERVER_PORT", "9090")
 
-	cfg := New()
-	cfg.Register("server.host", "defaulthost")
-	cfg.Register("server.port", 3000)
-
-	args := []string{"--server.port=7070"}
-
-	opts := LoadOptions{
-		Sources:   []Source{SourceCLI, SourceEnv, SourceFile, SourceDefault},
-		EnvPrefix: "TEST_",
-	}
-
-	err := cfg.loadWithOptions(configFile, args, opts)
+	cfg, err := NewBuilder().WithTarget(&C{}).WithFile(configFile).WithEnvPrefix("TEST_").
+		WithArgs([]string{"--server.port=7070"}).Build()
 	mustNoError(t, err)
 
 	port, _ := cfg.Get("server.port")
@@ -328,6 +367,11 @@ port = 8080
 	checkEqual(t, sources[SourceCLI], "7070")
 	checkEqual(t, sources[SourceEnv], "9090")
 	checkEqual(t, sources[SourceFile], int64(8080))
+
+	t.Setenv("TEST_SERVER_PORT", "x")
+	_, err = NewBuilder().WithTarget(&C{}).WithFile(configFile + ".json").WithEnvPrefix("TEST_").
+		WithArgs([]string{"--server.po!rt=1"}).WithSources(SourceDefault).Build()
+	mustNoError(t, err)
 }
 
 func TestAtomicSave(t *testing.T) {
@@ -451,5 +495,576 @@ func TestExportEnvReadsBack(t *testing.T) {
 	got.Meta, got.Pairs, want.Meta, want.Pairs, want.Note = nil, nil, nil, nil, "x"
 	if !reflect.DeepEqual(got, want) {
 		t.Fatalf("read back %+v, want %+v (exports %q)", got, want, exports)
+	}
+}
+
+// A template's values become the defaults, each converted to its path's type,
+// in one publication the validators judge; a key no registration takes, a value
+// its path refuses and a document that does not parse leave the defaults as
+// they were
+func TestTemplateValuesBecomeTheDefaults(t *testing.T) {
+	c := documentConfig(t)
+	read := func() string {
+		buffer, _ := c.Get("audio.buffer_ms")
+		sfx, _ := c.Get("play.sfx")
+		source, _ := c.SourceOf("audio.buffer_ms")
+		return fmt.Sprintf("%#v %v %s", buffer, sfx, source)
+	}
+	if got := read(); got != "50 true default" {
+		t.Fatalf("the template's defaults read %s", got)
+	}
+	for _, tc := range []struct {
+		doc, text string
+		kind      error
+	}{
+		{"nope = 1\n[play]\nsfx_volme = 1\n", `template: unknown keys "nope", "play.sfx_volme"`, ErrPathNotRegistered},
+		{"[audio]\nbuffer_ms = \"fifty\"\n", "template: audio.buffer_ms: invalid integer: invalid syntax", ErrTypeMismatch},
+		{"play = 1\n", "template: play: not a table", ErrTypeMismatch},
+		{"cell = [", "template: failed to parse TOML: unexpected value token EOF at line 1", ErrDecode},
+		{"[play]\nsfx_volume = 3\n", "play.sfx_volume: is not 0 to 1", ErrValidation},
+	} {
+		if err := c.SetTemplate([]byte(tc.doc)); !errors.Is(err, tc.kind) || fmt.Sprint(err) != tc.text || read() != "50 true default" {
+			t.Errorf("SetTemplate(%q): %v, want %q under %v; the defaults read %s", tc.doc, err, tc.text, tc.kind, read())
+		}
+	}
+	mustNoError(t, c.SetTemplate([]byte("[audio]\n# more\nbuffer_ms = 60\n")))
+	if out, _, err := c.Upgrade(nil); err != nil || string(out) != "[audio]\n# more\nbuffer_ms = 60\n" || read() != "60 true default" {
+		t.Errorf("under a second template the defaults read %s and nothing upgrades to %q, %v", read(), out, err)
+	}
+	mustNoError(t, c.SetTemplate(nil))
+	if out, changes, err := c.Upgrade(nil); err != nil || len(out) != 0 || len(changes) != 0 || read() != "60 true default" {
+		t.Errorf("with the template taken away the defaults read %s and nothing upgrades to %q, %v, %v", read(), out, changes, err)
+	}
+	if _, err := NewBuilder().WithTarget(&docSettings{}).WithTemplate([]byte("nope = 1\n")).WithArgs(nil).Build(); !errors.Is(err, ErrPathNotRegistered) {
+		t.Errorf("Build under a template with a key no path takes: %v", err)
+	}
+}
+
+// Upgrade drops each key no registration takes, an unknown table named once,
+// resets each value its type or a validator refuses, a value where a table
+// belongs too, and fills what the document lacks from the template, comments
+// included; the rest stays byte for byte, the changes come dropped, reset,
+// added, and upgrading the result changes nothing
+func TestUpgradeDropsResetsAndFills(t *testing.T) {
+	c := documentConfig(t)
+	mustNoError(t, c.Set("play.sfx_volume", 0.9)) // the document's own value is judged, not the one that masks it
+	old := "# my notes\ncell = 12 # wide\nstray = 1 # top-level stray\n\n[paths]\n\"dotted.key\" = 2\n\n# an old table\n[journal]\ncompress = \"yes\"\n[journal.more]\nx = 1\n\n" +
+		"[audio]\nbuffer_ms = \"fifty\"\n\n# play\n[play]\nsfx = true # keep me\nsfx_volme = 0.2 # quiet please\nsfx_volume = 7.5\n# the pair\nslowest = 30\nfastest = 10\n"
+	want := "# my notes\ncell = 12 # wide\n\n[paths]\n# where content lives\nroot = \"\"\n\n" +
+		"[audio]\n# 0 or 10 to 200\nbuffer_ms = 50\n\n# play\n[play]\nsfx = true # keep me\n# 0 to 1\nsfx_volume = 0.5\n# the beat range\nslowest = 7\nfastest = 27\n"
+	wantChanges := `dropped journal <nil>; dropped paths."dotted.key" <nil>; dropped play.sfx_volme <nil>; dropped stray <nil>; ` +
+		"reset audio.buffer_ms invalid integer: invalid syntax; reset play.fastest " + errBeats.Error() + "; reset play.sfx_volume is not 0 to 1; reset play.slowest " + errBeats.Error() + "; " +
+		"added paths.root <nil>; "
+	list := func(changes []Change) (text string) {
+		for _, change := range changes {
+			text += fmt.Sprintf("%s %s %v; ", change.Kind, change.Path, change.Err)
+		}
+		return text
+	}
+	out, changes, err := c.Upgrade([]byte(old))
+	if err != nil || string(out) != want || list(changes) != wantChanges {
+		t.Fatalf("upgraded, %v:\n%s\nwant\n%s\nchanges %s\nwant    %s", err, out, want, list(changes), wantChanges)
+	}
+	if again, changes, err := c.Upgrade(out); err != nil || string(again) != want || changes != nil {
+		t.Errorf("upgraded again, %v: %s\n%s", err, list(changes), again)
+	}
+	// A pair the validators take together stays, whatever each is beside the other's default
+	if out, changes, err := c.Upgrade([]byte("[play]\nslowest = 30\nfastest = 35\n")); err != nil || !strings.HasSuffix(string(out), "slowest = 30\nfastest = 35\n") || strings.Contains(list(changes), "reset") {
+		t.Errorf("a valid pair, %v: %s\n%s", err, list(changes), out)
+	}
+	// A reset table comes back from the template, and its keys are not named as added
+	if out, changes, err := c.Upgrade([]byte("play = 5\ncell = 1\n")); err != nil || list(changes) != "reset play not a table; added audio.buffer_ms <nil>; added paths.root <nil>; " ||
+		!strings.HasPrefix(string(out), "cell = 1\n") || !strings.HasSuffix(string(out), "# the beat range\nslowest = 7\nfastest = 27\n") {
+		t.Errorf("a value where a table belongs, %v: %s\n%s", err, list(changes), out)
+	}
+	if out, changes, err := c.Upgrade([]byte("cell = [")); !errors.Is(err, ErrDecode) || out != nil || changes != nil {
+		t.Errorf("a document that does not parse: %q, %v, %v", out, changes, err)
+	}
+}
+
+// The validators run on the document's own values until they pass, each round
+// resetting what their KeyErrors name: the path, those under it, the one it
+// lies in. A round that resets nothing ends the upgrade with their error.
+func TestUpgradeResetsWhatTheValidatorsName(t *testing.T) {
+	type C struct {
+		A, B  int
+		Play  struct{ X, Y int }
+		Hosts []struct{ Name string }
+	}
+	doc := "A = 1\nB = 2\n\n[Play]\nX = 3\nY = 4\n\n[[Hosts]]\nName = \"h\"\n"
+	refuse := func(paths ...string) error {
+		var refused []error
+		for _, path := range paths {
+			refused = append(refused, &KeyError{Path: path, Err: errors.New("no")})
+		}
+		return fmt.Errorf("refused: %w", errors.Join(refused...))
+	}
+	set := func(c *Config, path string) bool { source, _ := c.SourceOf(path); return source == SourceFile }
+	for name, tc := range map[string]struct {
+		validate func(c *Config) error
+		reset    string
+		rounds   int
+		fails    bool
+	}{
+		"one of a pair a round": {func(c *Config) error { // names A while it is set, then B
+			if set(c, "A") {
+				return refuse("A")
+			}
+			if set(c, "B") {
+				return refuse("B")
+			}
+			return nil
+		}, "A B", 3, false},
+		"a table of paths": {func(c *Config) error {
+			if set(c, "Play.X") || set(c, "Play.Y") {
+				return refuse("Play")
+			}
+			return nil
+		}, "Play.X Play.Y", 2, false},
+		"an element of a path's list": {func(c *Config) error {
+			if set(c, "Hosts") {
+				return refuse("Hosts[0].Name", "Hosts.Name")
+			}
+			return nil
+		}, "Hosts", 2, false},
+		"every path, always":         {func(c *Config) error { return refuse("A", "B", "Play.X", "Play.Y", "Hosts") }, "", 2, true},
+		"a path that holds no value": {func(c *Config) error { return refuse("Play.Z", "C") }, "", 1, true},
+		"no path at all":             {func(c *Config) error { return errors.New("refused: no") }, "", 1, true},
+	} {
+		rounds := 0
+		c, err := NewBuilder().WithTarget(&C{}).WithArgs(nil).WithValidator(func(c *Config) error {
+			if c.Document() == nil {
+				return nil // Build's own publication
+			}
+			rounds++
+			return tc.validate(c)
+		}).Build()
+		mustNoError(t, err)
+		out, changes, err := c.Upgrade([]byte(doc))
+		var reset []string
+		for _, change := range changes {
+			if reset = append(reset, change.Path); change.Kind != ChangeReset || fmt.Sprint(change.Err) != "no" {
+				t.Errorf("%s: %+v", name, change)
+			}
+		}
+		if strings.Join(reset, " ") != tc.reset || rounds != tc.rounds {
+			t.Errorf("%s: reset %v in %d rounds, want %q in %d", name, reset, rounds, tc.reset, tc.rounds)
+		}
+		if tc.fails != (err != nil) || tc.fails && (!errors.Is(err, ErrValidation) || !strings.HasPrefix(err.Error(), "refused: ") || out != nil) {
+			t.Errorf("%s: %v, %q", name, err, out)
+		}
+	}
+}
+
+// LoadUpgraded loads a store's document as Upgrade leaves it and writes
+// nothing, the bytes the store holds counting as loaded; WriteUpgrade stores
+// that text, only when it differs, and loads nothing
+func TestUpgradeLoadsAndWritesApart(t *testing.T) {
+	c, m := documentConfig(t, (*Builder).WithStrictKeys), &memStore{}
+	if _, err := c.LoadUpgraded(m); !errors.Is(err, ErrConfigNotFound) {
+		t.Errorf("LoadUpgraded of a store that holds nothing: %v", err)
+	}
+	if changes, err := c.WriteUpgrade(m); err != nil || changes != nil || m.held {
+		t.Errorf("WriteUpgrade of a store that holds nothing: %v, %v, stored %v", changes, err, m.held)
+	}
+	old := "cell = 12\nstray = 1\n\n[play]\nsfx_volume = 7.5\n"
+	mustNoError(t, m.Store([]byte(old)))
+	upgraded, _, err := c.Upgrade([]byte(old))
+	mustNoError(t, err)
+	changes, err := c.LoadUpgraded(m)
+	cell, _ := c.Get("cell")
+	volume, _ := c.Get("play.sfx_volume")
+	if err != nil || len(changes) != 7 || changes[0] != (Change{Kind: ChangeDropped, Path: "stray"}) || cell != int64(12) || volume != 0.5 {
+		t.Errorf("LoadUpgraded: %v, %v; cell %v, volume %v", changes, err, cell, volume)
+	}
+	if string(m.data) != old || m.stores != 1 || string(c.Document()) != string(upgraded) || c.sum != sha256.Sum256([]byte(old)) || c.UnknownKeys(SourceFile) != nil {
+		t.Errorf("LoadUpgraded left the store %q and the document %q, unknown %v", m.data, c.Document(), c.UnknownKeys(SourceFile))
+	}
+	mustNoError(t, c.Set("cell", 3.0))
+	if written, err := c.WriteUpgrade(m); err != nil || !reflect.DeepEqual(written, changes) || string(m.data) != string(upgraded) || m.stores != 2 || c.sum != sha256.Sum256([]byte(old)) {
+		t.Errorf("WriteUpgrade: %v, %v; the store holds %q after %d stores", written, err, m.data, m.stores)
+	}
+	if written, err := c.WriteUpgrade(m); err != nil || written != nil || m.stores != 2 {
+		t.Errorf("WriteUpgrade of an upgraded document: %v, %v, %d stores", written, err, m.stores)
+	}
+	mustNoError(t, m.Store([]byte("cell = [")))
+	_, loadErr := c.LoadUpgraded(m)
+	_, writeErr := c.WriteUpgrade(m)
+	if !errors.Is(loadErr, ErrDecode) || !errors.Is(writeErr, ErrDecode) || string(m.data) != "cell = [" || string(c.Document()) != string(upgraded) || c.refused != sha256.Sum256(m.data) {
+		t.Errorf("a document that does not parse: %v, %v; the store holds %q", loadErr, writeErr, m.data)
+	}
+}
+
+// Persist writes the runtime values set since the last one and nothing else:
+// a value that reads the same stays as written, the rest of the file byte for
+// byte, and a command-line or environment value never reaches it, even where
+// it masks. No source changes, and with nothing owed no store is touched.
+func TestPersistWritesWhatTheProgramChanged(t *testing.T) {
+	c, m := documentConfig(t), holding("# mine\ncell = 0 # zoom\n\n[play]\n# loud\nsfx_volume = 0.25\nother = 1 # not ours\n")
+	loaded := string(m.data)
+	mustNoError(t, c.LoadStore(m))
+	mustNoError(t, c.Persist(m))
+	if m.loads != 1 || m.stores != 0 {
+		t.Fatalf("with nothing set, Persist made %d loads and %d stores", m.loads-1, m.stores)
+	}
+	t.Setenv("DOC_PATHS_ROOT", "/env")
+	mustNoError(t, c.LoadEnv("DOC_"))
+	mustNoError(t, c.LoadCLI([]string{"--play.sfx=false", "--audio.buffer_ms=100"}))
+	mustNoError(t, c.SetPrecedence(SourceCLI, SourceRuntime, SourceEnv, SourceFile))
+	mustNoError(t, c.SetAll(SourceRuntime, map[string]any{"cell": 0.0, "play.slowest": 30, "play.fastest": 35}))
+	mustNoError(t, c.SetSource(SourceRuntime, "play.sfx_volume", 0.75))
+	mustNoError(t, c.Set("audio.buffer_ms", 20)) // the command line masks it
+	mustNoError(t, c.Set("paths.root", "/set"))
+	mustNoError(t, c.Set("paths.root", nil)) // taken away again: nothing is owed
+	mustNoError(t, c.SetSource(SourceCLI, "play.sfx", true))
+	mustNoError(t, c.Persist(m))
+	want := "# mine\ncell = 0 # zoom\n\n[play]\n# loud\nsfx_volume = 0.75\nother = 1 # not ours\nfastest = 35\nslowest = 30\n\n[audio]\nbuffer_ms = 20\n"
+	buffer, _ := c.Get("audio.buffer_ms")
+	volume, _ := c.GetSource("play.sfx_volume", SourceFile)
+	if string(m.data) != want || m.unlocked != 1 || string(c.Document()) != loaded || buffer != "100" || volume != 0.25 {
+		t.Fatalf("persisted, %d calls unlocked\n%s\nwant\n%s\nthe Config holds %q, buffer %v, the file's volume %v", m.unlocked, m.data, want, c.Document(), buffer, volume)
+	}
+	loads := m.loads
+	mustNoError(t, c.Persist(m))
+	for name, reset := range map[string]func() error{"Reset": c.Reset, "ResetSource": func() error { return c.ResetSource(SourceRuntime) }} {
+		mustNoError(t, c.Set("cell", 9.0))
+		clone := c.Clone() // holds the value, and owes nothing: the change was not its own
+		mustNoError(t, reset())
+		mustNoError(t, c.Persist(m))
+		if mustNoError(t, clone.Persist(m)); m.loads != loads {
+			t.Errorf("after %s, Persist touched the store", name)
+		}
+	}
+	// A store that holds nothing starts as the template
+	fresh := &memStore{}
+	mustNoError(t, c.Set("play.sfx", false))
+	mustNoError(t, c.Persist(fresh))
+	if want := strings.Replace(docTemplate, "sfx = true", "sfx = false", 1); string(fresh.data) != want {
+		t.Errorf("a new store holds\n%s\nwant\n%s", fresh.data, want)
+	}
+	if err := c.Persist(nil); !errors.Is(err, ErrNotConfigured) {
+		t.Errorf("Persist of no store: %v", err)
+	}
+}
+
+// A Persist whose document does not load as its values and the defaults make
+// it, or whose store fails, stores nothing and keeps all it owes, so the next
+// one writes it whole
+func TestFailedPersistStoresNothingAndKeepsAllPending(t *testing.T) {
+	c, m := documentConfig(t), holding("[play]\nfastest = 35\n")
+	mustNoError(t, c.LoadStore(m))
+	mustNoError(t, c.LoadCLI([]string{"--play.fastest=40"})) // the file is judged without it
+	mustNoError(t, c.SetAll(SourceRuntime, map[string]any{"cell": 3.0, "play.slowest": 30}))
+	full := errors.New("the disk is full")
+	for _, tc := range []struct {
+		held string
+		kind error
+		text string
+	}{
+		{"[play]\nfastest = 20 # another program's\n", ErrValidation, "play.slowest: " + errBeats.Error() + "\nplay.fastest: " + errBeats.Error()},
+		{"[audio]\nbuffer_ms = \"fifty\"\n", ErrTypeMismatch, "audio.buffer_ms: invalid integer: invalid syntax"},
+		{"play = 1\n", ErrFileFormat, "key play.slowest is inside the value of play"},
+		{"cell = [", ErrDecode, "failed to parse TOML: unexpected value token EOF at line 1"},
+		{"[play]\nfastest = 35\n", full, "the disk is full"},
+	} {
+		m.data, m.storing = []byte(tc.held), nil
+		if tc.kind == full {
+			m.storing = func() error { return full }
+		}
+		stores := m.stores
+		if err := c.Persist(m); !errors.Is(err, tc.kind) || fmt.Sprint(err) != tc.text || string(m.data) != tc.held || m.stores != stores {
+			t.Errorf("over %q: %v, want %q under %v; the store holds %q", tc.held, err, tc.text, tc.kind, m.data)
+		}
+	}
+	m.storing = nil
+	mustNoError(t, c.Persist(m))
+	if want := "cell = 3.0\n\n[play]\nfastest = 35\nslowest = 30\n"; string(m.data) != want {
+		t.Errorf("the next Persist stored %q, want %q", m.data, want)
+	}
+	// A value no file can hold is refused at its path
+	type twice struct {
+		A int `toml:"x"`
+		B int `toml:"x"`
+	}
+	mustNoError(t, c.Register("twice", twice{}))
+	mustNoError(t, c.Set("twice", twice{1, 2}))
+	stores := m.stores
+	if key, ok := errors.AsType[*KeyError](c.Persist(m)); !ok || key.Path != "twice" || !errors.Is(c.Persist(m), ErrFileFormat) || m.stores != stores {
+		t.Errorf("a value no file can hold: %v", c.Persist(m))
+	}
+}
+
+// A document is judged by its types and the validators alone, over the
+// defaults: a required path only another source sets fails neither an Upgrade
+// nor a Persist, and its value stays out of the file
+func TestDocumentsAreJudgedApartFromRequiredPaths(t *testing.T) {
+	type C struct {
+		Token string `toml:"token" env:"DOC_TOKEN" required:"true"`
+		Level string `toml:"level"`
+	}
+	t.Setenv("DOC_TOKEN", "secret")
+	c, err := NewBuilder().WithTarget(&C{Level: "info"}).WithArgs(nil).Build()
+	mustNoError(t, err)
+	if out, changes, err := c.Upgrade([]byte("level = \"debug\"\n")); err != nil || changes != nil || string(out) != "level = \"debug\"\n" {
+		t.Errorf("Upgrade: %q, %v, %v", out, changes, err)
+	}
+	m := holding("level = \"debug\"\n")
+	mustNoError(t, c.Set("level", "warn"))
+	if err := c.Persist(m); err != nil || string(m.data) != "level = \"warn\"\n" {
+		t.Errorf("Persist: %q, %v", m.data, err)
+	}
+}
+
+// A value set again while a Persist stores stays owed, so the next Persist
+// writes it; and a store may read and set its Config, which holds no lock of
+// its own while the store runs
+func TestPersistUnmarksOnlyWhatDidNotMove(t *testing.T) {
+	c, m := documentConfig(t), &memStore{}
+	mustNoError(t, c.SetAll(SourceRuntime, map[string]any{"cell": 1.0, "play.sfx": false}))
+	m.storing = func() error {
+		if cell, _ := c.Get("cell"); cell != 1.0 {
+			return fmt.Errorf("the store reads cell %v", cell)
+		}
+		return c.Set("cell", 2.0)
+	}
+	mustNoError(t, c.Persist(m))
+	if !strings.Contains(string(m.data), "cell = 1.0\n") || !strings.Contains(string(m.data), "sfx = false\n") {
+		t.Fatalf("the first Persist stored\n%s", m.data)
+	}
+	m.storing = nil
+	mustNoError(t, c.Persist(m))
+	loads := m.loads
+	mustNoError(t, c.Persist(m))
+	if !strings.Contains(string(m.data), "cell = 2.0\n") || m.stores != 2 || m.loads != loads {
+		t.Errorf("after the value moved: %d stores, %d loads since\n%s", m.stores, m.loads-loads, m.data)
+	}
+}
+
+// Past the edit budget, edits times the document's size, Upgrade, Persist and
+// Save refuse at once instead of having toml parse the document that often
+func TestEditBudgetRefusesInsteadOfRunningLong(t *testing.T) {
+	const keys = 80
+	var doc strings.Builder
+	c := New()
+	values := make(map[string]any)
+	for i := range keys {
+		fmt.Fprintf(&doc, "stray%d = 1\n", i)
+		mustNoError(t, c.Register(fmt.Sprint("known", i), 0))
+		values[fmt.Sprint("known", i)] = 1
+	}
+	doc.WriteString(strings.Repeat("# "+strings.Repeat("x", 1021)+"\n", 1<<10))
+	mustNoError(t, c.SetAll(SourceRuntime, values))
+	path := filepath.Join(t.TempDir(), "c.toml")
+	writeTestFile(t, path, []byte(doc.String()), 0600)
+	start := time.Now()
+	_, _, upgradeErr := c.Upgrade([]byte(doc.String()))
+	for name, err := range map[string]error{"Upgrade": upgradeErr, "Persist": c.Persist(FileStore{Path: path}), "Save": c.Save(path)} {
+		if !errors.Is(err, ErrFileFormat) || !strings.HasSuffix(fmt.Sprint(err), "the document needs more edits than its size allows") {
+			t.Errorf("%s past the budget: %v", name, err)
+		}
+	}
+	if took := time.Since(start); took > 5*time.Second {
+		t.Errorf("the refusals took %v", took)
+	}
+	if held, _ := os.ReadFile(path); string(held) != doc.String() {
+		t.Error("a refused edit wrote the file")
+	}
+}
+
+// Upgrade keeps what it should, over generated documents: each known key's
+// valid value and the comments that are its own stay as written, each unknown
+// key and refused value goes with its own, the changes name every one, and the
+// result loads under StrictKeys as the values expected and upgrades to itself
+func TestUpgradeKeepsWhatItShould(t *testing.T) {
+	c, strict := documentConfig(t), documentConfig(t, (*Builder).WithStrictKeys)
+	type known struct {
+		table, key, standard string
+		valid, refused       []string // texts its type takes, and texts it refuses
+	}
+	keys := []known{
+		{"", "cell", "0", []string{"12", "1.5"}, []string{"true", `"wide"`}},
+		{"paths", "root", `""`, []string{`"/data"`, `"~/x"`}, []string{"[1]"}},
+		{"audio", "buffer_ms", "50", []string{"20", "100"}, []string{`"fifty"`, "true"}},
+		{"play", "sfx", "true", []string{"false", "true"}, []string{"1", `"maybe"`}},
+		{"play", "sfx_volume", "0.5", []string{"0.25", "1", "7.5"}, []string{`"loud"`}},
+		{"play", "slowest", "7", []string{"5", "20", "30"}, []string{`"slow"`}},
+		{"play", "fastest", "27", []string{"10", "35", "45"}, []string{"[2]"}},
+	}
+	marks := regexp.MustCompile(`(c|zz|q\.z|tt)\d+`)
+	for seed := range uint64(400) {
+		r := rand.New(rand.NewPCG(seed, 5))
+		var (
+			text                  strings.Builder
+			dropped, reset, added []string
+			n                     int
+		)
+		held := make(map[string]string)    // by path, the text of each value its type takes
+		lines := make(map[string][]string) // by path, the lines that are its own; "" for those that stay whatever happens
+		mark := func(kind string) string { n++; return fmt.Sprintf("%s%d", kind, n) }
+		// write puts a statement under an optional comment of its own, with another on its line
+		write := func(path, statement string) {
+			if r.IntN(3) == 0 {
+				text.WriteString("\n")
+			}
+			if r.IntN(2) == 0 {
+				statement = "# " + mark("c") + "\n" + statement
+			}
+			if r.IntN(2) == 0 && !strings.HasSuffix(statement, "]") {
+				statement += " # " + mark("c")
+			}
+			text.WriteString(statement + "\n")
+			lines[path] = slices.AppendSeq(lines[path], strings.Lines(statement+"\n"))
+		}
+		var headed []func()
+		for _, table := range []string{"", "paths", "audio", "play"} {
+			var entries []func() (path, statement string)
+			for _, k := range keys {
+				if k.table != table || r.IntN(4) == 0 {
+					continue
+				}
+				entries = append(entries, func() (string, string) {
+					path := strings.TrimPrefix(k.table+"."+k.key, ".")
+					if r.IntN(4) == 0 {
+						reset = append(reset, path)
+						return path, k.key + " = " + k.refused[r.IntN(len(k.refused))]
+					}
+					held[path] = k.valid[r.IntN(len(k.valid))]
+					return path, k.key + " = " + held[path]
+				})
+			}
+			for range r.IntN(3) {
+				entries = append(entries, func() (string, string) {
+					name := mark("zz")
+					if r.IntN(4) == 0 {
+						name = `"` + mark("q.z") + `"`
+					}
+					dropped = append(dropped, strings.TrimPrefix(table+"."+name, "."))
+					return "gone", name + " = " + []string{"1", `"x"`, "[1, 2]", "{ a = 1 }"}[r.IntN(4)]
+				})
+			}
+			r.Shuffle(len(entries), func(i, j int) { entries[i], entries[j] = entries[j], entries[i] })
+			switch form := r.IntN(6); {
+			case table == "":
+				for _, entry := range entries {
+					write(entry())
+				}
+			case form == 0: // not there
+			case form == 1: // a value where the table belongs
+				reset = append(reset, table)
+				write("gone", table+" = 5")
+			case form == 2: // written inline, where a key has no comment of its own
+				var parts []string
+				for _, entry := range entries {
+					_, statement := entry()
+					parts = append(parts, statement)
+				}
+				lines[""] = append(lines[""], "# "+mark("c")+"\n")
+				text.WriteString(lines[""][len(lines[""])-1] + table + " = { " + strings.Join(parts, ", ") + " }\n")
+			default:
+				headed = append(headed, func() {
+					write("", "["+table+"]")
+					for _, entry := range entries {
+						write(entry())
+					}
+				})
+			}
+		}
+		for range r.IntN(3) {
+			headed = append(headed, func() {
+				name := mark("tt")
+				dropped = append(dropped, name)
+				write("gone", "["+name+"]")
+				write("gone", "x = 1")
+				if r.IntN(2) == 0 {
+					write("gone", "["+name+".sub]")
+				}
+			})
+		}
+		r.Shuffle(len(headed), func(i, j int) { headed[i], headed[j] = headed[j], headed[i] })
+		for _, table := range headed {
+			table()
+		}
+		doc := text.String()
+		// The rules, as checkDocSettings has them, over what the types left
+		number := func(k known) float64 {
+			v, err := strconv.ParseFloat(held[k.table+"."+k.key], 64)
+			if err != nil {
+				v, _ = strconv.ParseFloat(k.standard, 64)
+			}
+			return v
+		}
+		refuse := func(when bool, paths ...string) {
+			for _, path := range paths {
+				if _, has := held[path]; has && when {
+					reset = append(reset, path)
+					delete(held, path)
+				}
+			}
+		}
+		slowest, fastest := number(keys[5]), number(keys[6])
+		refuse(number(keys[4]) > 1, "play.sfx_volume")
+		refuse(slowest > fastest || fastest > 40, "play.slowest", "play.fastest")
+		expect := ""
+		for i, k := range keys {
+			path := strings.TrimPrefix(k.table+"."+k.key, ".")
+			if !strings.Contains(doc, k.key+" = ") && !slices.Contains(reset, k.table) {
+				added = append(added, path)
+			}
+			if i > 0 && k.table != keys[i-1].table {
+				expect += "[" + k.table + "]\n"
+			}
+			if value, has := held[path]; has {
+				expect += k.key + " = " + value + "\n"
+			} else {
+				expect += k.key + " = " + k.standard + "\n"
+				lines["gone"] = append(lines["gone"], lines[path]...)
+				delete(lines, path)
+			}
+		}
+		var want docSettings
+		mustNoError(t, toml.Unmarshal([]byte(expect), &want))
+
+		out, changes, err := c.Upgrade([]byte(doc))
+		if err != nil {
+			t.Fatalf("seed %d: %v\n%s", seed, err, doc)
+		}
+		got := map[ChangeKind][]string{}
+		for i, change := range changes {
+			got[change.Kind] = append(got[change.Kind], change.Path)
+			if i > 0 && change.Kind != changes[i-1].Kind && (change.Kind == ChangeDropped || changes[i-1].Kind == ChangeAdded) {
+				t.Errorf("seed %d: the changes are not dropped, reset, added: %v", seed, changes)
+			}
+		}
+		for kind, want := range map[ChangeKind][]string{ChangeDropped: dropped, ChangeReset: reset, ChangeAdded: added} {
+			if kind != ChangeDropped && !slices.IsSorted(got[kind]) {
+				t.Errorf("seed %d: %s out of path order: %v", seed, kind, got[kind])
+			}
+			slices.Sort(want)
+			slices.Sort(got[kind])
+			if !slices.Equal(got[kind], want) {
+				t.Errorf("seed %d: %s %q, want %q\n%s\nupgraded\n%s", seed, kind, got[kind], want, doc, out)
+			}
+		}
+		for path, own := range lines {
+			for _, line := range own {
+				if path != "gone" && !strings.Contains(string(out), line) {
+					t.Errorf("seed %d: lost %q of\n%s\nupgraded\n%s", seed, line, doc, out)
+				}
+				for _, mark := range marks.FindAllString(line, -1) {
+					if path == "gone" && regexp.MustCompile(regexp.QuoteMeta(mark)+`\b`).Match(out) {
+						t.Errorf("seed %d: kept %q of\n%s\nupgraded\n%s", seed, mark, doc, out)
+					}
+				}
+			}
+		}
+		if again, more, err := c.Upgrade(out); err != nil || more != nil || string(again) != string(out) {
+			t.Errorf("seed %d: upgraded again, %v, %v:\n%s\nfrom\n%s", seed, more, err, again, out)
+		}
+		if err := strict.LoadStore(holding(string(out))); err != nil {
+			t.Fatalf("seed %d: the upgraded document does not load: %v\n%s", seed, err, out)
+		}
+		if loaded, _ := strict.AsStruct(); !reflect.DeepEqual(loaded, &want) {
+			t.Errorf("seed %d: loaded %+v, want %+v from\n%s\nupgraded\n%s", seed, loaded, want, doc, out)
+		}
 	}
 }

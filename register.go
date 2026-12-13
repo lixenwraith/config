@@ -2,7 +2,9 @@ package config
 
 import (
 	"fmt"
+	"maps"
 	"reflect"
+	"slices"
 	"strings"
 )
 
@@ -18,36 +20,36 @@ func (c *Config) RegisterWithEnv(path string, defaultValue any, envVar string) e
 	return c.register(path, defaultValue, func(item *configItem) { item.envName = envVar })
 }
 
-// RegisterRequired registers a path that Validate and Build require a source to set
+// RegisterRequired registers a path that Validate, Build and every change after
+// Build require a source to set
 func (c *Config) RegisterRequired(path string, defaultValue any) error {
 	return c.register(path, defaultValue, func(item *configItem) { item.required = true })
 }
 
-// register admits path's default, then lets set mark the item, under one lock
+// register admits path's default, then lets set mark the item, in one publication
 func (c *Config) register(path string, defaultValue any, set func(*configItem)) error {
-	if err := validatePath(path); err != nil {
-		return err
-	}
-	owned, err := copyValue(defaultValue)
+	owned, err := admitDefault(path, defaultValue)
 	if err != nil {
 		return err
 	}
-	c.mutex.Lock()
-	defer c.mutex.Unlock()
-	if err := c.registerLocked(path, owned); err != nil {
-		return err
+	return c.publish(func(next *candidate) error { return next.register(path, owned, set) })
+}
+
+// admitDefault checks path and detaches its default from the caller
+func admitDefault(path string, defaultValue any) (any, error) {
+	if err := validatePath(path); err != nil {
+		return nil, err
 	}
-	if set != nil {
-		item := c.items[path]
-		set(&item)
-		c.items[path] = item
+	owned, err := copyValue(defaultValue)
+	if err != nil {
+		return nil, refused(path, err)
 	}
-	return nil
+	return owned, nil
 }
 
 func validatePath(path string) error {
 	if path == "" {
-		return wrapError(ErrInvalidPath, fmt.Errorf("registration path cannot be empty"))
+		return wrapError(ErrInvalidPath, fmt.Errorf("path cannot be empty"))
 	}
 	parts := strings.Split(path, ".")
 	if len(parts) > maxValueDepth {
@@ -93,143 +95,149 @@ func isValidKeySegment(s string) bool {
 	return true
 }
 
-func (c *Config) registerLocked(path string, value any) error {
-	for existing := range c.items {
+// overlaps refuses a path that lies under, or holds, another registered one
+func (n *candidate) overlaps(path string) error {
+	for existing := range n.items {
 		if existing != path && (strings.HasPrefix(existing, path+".") || strings.HasPrefix(path, existing+".")) {
 			return wrapError(ErrInvalidPath, fmt.Errorf("overlapping registration %q and %q", path, existing))
 		}
 	}
-	item, exists := c.items[path]
-	if !exists {
-		item.values = make(map[Source]any)
-	}
-	item.defaultValue = value
-	for _, v := range item.values {
-		if err := validateValue(item, v); err != nil {
-			return err
-		}
-	}
-	item.currentValue = c.computeValue(item)
-	c.items[path] = item
-	c.invalidateCache()
 	return nil
 }
 
-func validateValue(item configItem, value any) error {
-	if _, err := typedValue(item, value); err != nil {
-		return wrapError(ErrTypeMismatch, err)
+// register gives path the default value, which the values it holds must convert
+// to, then lets set mark the item
+func (n *candidate) register(path string, value any, set func(*configItem)) error {
+	if err := n.overlaps(path); err != nil {
+		return err
 	}
+	item := n.items[path]
+	item.defaultValue = value
+	for _, held := range item.values {
+		if _, err := typedValue(item, held); err != nil {
+			return refused(path, err)
+		}
+	}
+	item = n.own(path)
+	item.defaultValue = value
+	if set != nil {
+		set(&item)
+	}
+	n.items[path] = item
 	return nil
+}
+
+// admitValue is value as source holds it for path: a text source's list split,
+// checked against the default's type and detached from the caller. A refusal is
+// a KeyError at path.
+func admitValue(path string, item configItem, source Source, value any) (any, error) {
+	if source == SourceEnv || source == SourceCLI {
+		value = textList(item.defaultValue, value)
+	}
+	_, err := typedValue(item, value)
+	if err == nil {
+		value, err = copyValue(value)
+	}
+	if err != nil {
+		return nil, refused(path, err)
+	}
+	return value, nil
 }
 
 // typedValue converts value to the type of item's default, which an untyped nil
-// default leaves open
+// default leaves open; its error is the bare reason
 func typedValue(item configItem, value any) (any, error) {
 	if item.defaultValue == nil {
 		return value, nil
 	}
-	target := reflect.New(reflect.TypeOf(item.defaultValue))
-	if err := decodeConfig(value, target.Interface()); err != nil {
+	target := reflect.New(reflect.TypeOf(item.defaultValue)).Elem()
+	if err := decodeInto(value, target, 0); err != nil {
 		return nil, err
 	}
-	return target.Elem().Interface(), nil
-}
-
-func validSource(source Source) bool {
-	return source == SourceDefault || source == SourceFile || source == SourceEnv || source == SourceCLI
+	// What a snapshot could not copy is refused here, not when a reader asks for it
+	if _, err := copyReflect(target, 0); err != nil {
+		return nil, err
+	}
+	return target.Interface(), nil
 }
 
 // Unregister removes a path, or every path under it
 func (c *Config) Unregister(path string) error {
-	c.mutex.Lock()
-	defer c.mutex.Unlock()
-
-	if _, exists := c.items[path]; !exists {
-		hasChildren := false
-		prefix := path + "."
-		for childPath := range c.items {
-			if strings.HasPrefix(childPath, prefix) {
-				hasChildren = true
-				break
+	return c.publish(func(next *candidate) error {
+		found := false
+		for existing := range next.items {
+			if existing == path || strings.HasPrefix(existing, path+".") {
+				delete(next.items, existing)
+				found = true
 			}
 		}
-		if !hasChildren {
+		if !found {
 			return wrapError(ErrPathNotRegistered, fmt.Errorf("path not registered: %q", path))
 		}
-	}
-
-	delete(c.items, path)
-	c.invalidateCache()
-	prefix := path + "."
-	for childPath := range c.items {
-		if strings.HasPrefix(childPath, prefix) {
-			delete(c.items, childPath)
-		}
-	}
-
-	return nil
+		return nil
+	})
 }
 
 // RegisterStruct registers a path per field, named by its toml tag under prefix
 // ("log." or ""), the field's value its default; tags `env:"NAME"` and
 // `required:"true"` act as RegisterWithEnv and RegisterRequired. All fields
-// register or none do.
+// register or none do, and the error lists every field it refuses.
 func (c *Config) RegisterStruct(prefix string, structWithDefaults any) error {
+	staged, err := stageStruct(prefix, structWithDefaults)
+	if err != nil {
+		return err
+	}
+	return c.publish(func(next *candidate) error { return next.merge(staged) })
+}
+
+// stageStruct registers the struct's fields into a candidate of its own, which
+// no reader sees: a refused field leaves nothing behind
+func stageStruct(prefix string, structWithDefaults any) (map[string]configItem, error) {
 	v := reflect.ValueOf(structWithDefaults)
 	if v.Kind() == reflect.Pointer {
 		if v.IsNil() {
-			return wrapError(ErrTypeMismatch, fmt.Errorf("RegisterStruct requires a non-nil struct pointer or value"))
+			return nil, wrapError(ErrTypeMismatch, fmt.Errorf("RegisterStruct requires a non-nil struct pointer or value"))
 		}
 		v = v.Elem()
 	}
 	if v.Kind() != reflect.Struct {
-		return wrapError(ErrTypeMismatch, fmt.Errorf("RegisterStruct requires a struct or struct pointer, got %T", structWithDefaults))
+		return nil, wrapError(ErrTypeMismatch, fmt.Errorf("RegisterStruct requires a struct or struct pointer, got %T", structWithDefaults))
 	}
 
 	var errors []string
-	staged := New()
-	staged.registerFields(v, prefix, "", &errors)
+	staged := &candidate{state: state{items: make(map[string]configItem)}, owned: make(map[string]bool)}
+	staged.registerFields(v, prefix, "", nil, &errors)
 	if len(errors) > 0 {
-		return wrapError(ErrTypeMismatch, fmt.Errorf("failed to register %d field(s): %s", len(errors), strings.Join(errors, "; ")))
+		return nil, wrapError(ErrTypeMismatch, fmt.Errorf("failed to register %d field(s): %s", len(errors), strings.Join(errors, "; ")))
 	}
+	return staged.items, nil
+}
 
-	c.mutex.Lock()
-	defer c.mutex.Unlock()
-	for path, item := range staged.items {
-		for existing := range c.items {
-			if existing != path && (strings.HasPrefix(existing, path+".") || strings.HasPrefix(path, existing+".")) {
-				return wrapError(ErrInvalidPath, fmt.Errorf("overlapping registration %q and %q", path, existing))
-			}
+// merge registers the staged items, each keeping the values its path holds, which
+// must convert to the new default; of several refusals the first in path order stands
+func (n *candidate) merge(staged map[string]configItem) error {
+	for _, path := range slices.Sorted(maps.Keys(staged)) {
+		if err := n.overlaps(path); err != nil {
+			return err
 		}
-		if old, ok := c.items[path]; ok {
-			for _, value := range old.values {
-				if err := validateValue(item, value); err != nil {
-					return err
-				}
+		for _, held := range n.items[path].values {
+			if _, err := typedValue(staged[path], held); err != nil {
+				return refused(path, err)
 			}
 		}
 	}
-	for path, item := range staged.items {
-		if old, ok := c.items[path]; ok {
-			for source, value := range old.values {
-				if _, provided := item.values[source]; !provided {
-					item.values[source] = value
-				}
-			}
-		}
-		item.currentValue = c.computeValue(item)
-		c.items[path] = item
+	for path, item := range staged {
+		item.values = n.own(path).values
+		n.items[path] = item
 	}
-	c.invalidateCache()
 	return nil
 }
 
-func (c *Config) registerFields(v reflect.Value, pathPrefix, fieldPath string, errors *[]string) {
-	if strings.Count(pathPrefix, ".") > maxValueDepth {
-		*errors = append(*errors, "recursive struct exceeds maximum depth")
-		return
-	}
+// registerFields registers v's fields under pathPrefix; above holds the types of
+// the tables v lies in, which none of its own tables may be
+func (n *candidate) registerFields(v reflect.Value, pathPrefix, fieldPath string, above []reflect.Type, errors *[]string) {
 	t := v.Type()
+	above = append(above, t)
 
 	for i := 0; i < v.NumField(); i++ {
 		field := t.Field(i)
@@ -240,6 +248,11 @@ func (c *Config) registerFields(v reflect.Value, pathPrefix, fieldPath string, e
 		}
 		key := fieldKey(field)
 		if key == "-" {
+			continue
+		}
+		if strings.Contains(key, ".") {
+			// It would register as a nested path and decode as one key
+			*errors = append(*errors, fmt.Sprintf("field %s%s: toml tag %q holds a dot", fieldPath, field.Name, key))
 			continue
 		}
 		envTag := field.Tag.Get("env")
@@ -266,19 +279,29 @@ func (c *Config) registerFields(v reflect.Value, pathPrefix, fieldPath string, e
 					nestedValue = fieldValue.Elem()
 				}
 			}
-			c.registerFields(nestedValue, currentPath+".", fieldPath+field.Name+".", errors)
+			switch nested := nestedValue.Type(); {
+			case slices.Contains(above, nested):
+				*errors = append(*errors, fmt.Sprintf("field %s%s: type %s contains itself", fieldPath, field.Name, nested))
+			case !slices.ContainsFunc(slices.Collect(nested.Fields()), reflect.StructField.IsExported):
+				*errors = append(*errors, fmt.Sprintf("field %s%s: type %s has no exported field, so it holds no setting: tag it `toml:\"-\"`", fieldPath, field.Name, nested))
+			default:
+				n.registerFields(nestedValue, currentPath+".", fieldPath+field.Name+".", above, errors)
+			}
 			continue
 		}
 
-		if _, exists := c.items[currentPath]; exists {
+		if _, exists := n.items[currentPath]; exists {
 			*errors = append(*errors, fmt.Sprintf("duplicate TOML path %q", currentPath))
 			continue
 		}
-		err := c.register(currentPath, fieldValue.Interface(), func(item *configItem) {
-			item.required, item.envName = required, envTag
-		})
+		owned, err := admitDefault(currentPath, fieldValue.Interface())
+		if err == nil {
+			err = n.register(currentPath, owned, func(item *configItem) {
+				item.required, item.envName = required, envTag
+			})
+		}
 		if err != nil {
-			*errors = append(*errors, fmt.Sprintf("field %s%s (path %s): %v", fieldPath, field.Name, currentPath, err))
+			*errors = append(*errors, fmt.Sprintf("field %s%s: %v", fieldPath, field.Name, err))
 		}
 	}
 }

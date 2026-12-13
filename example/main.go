@@ -1,170 +1,110 @@
+// Command example shows config's shape in one run: a template that holds the
+// defaults and the file's comments, a validator, a store, an upgrade of an older
+// file, and Persist for what the program itself sets.
 package main
 
 import (
+	"errors"
 	"fmt"
 	"log"
 	"os"
-	"sync"
-	"time"
+	"path/filepath"
 
 	"github.com/lixenwraith/config"
 )
 
-type AppConfig struct {
+type Settings struct {
 	Server struct {
-		Host     string `toml:"host"`
-		Port     int64  `toml:"port"`
-		LogLevel string `toml:"log_level"`
+		Host string `toml:"host"`
+		Port int64  `toml:"port"`
 	} `toml:"server"`
-	FeatureFlags map[string]bool `toml:"feature_flags"`
+	LogLevel string `toml:"log-level"`
 }
 
-const configFilePath = "config.toml"
+const template = `# example settings
+log-level = "info" # debug, info, warn or error
 
-func main() {
-	log.Println("---")
-	log.Println("PART 1: Creating initial configuration file...")
+[server]
+host = "localhost"
+port = 8080 # 1024 to 65535
+`
 
-	defer func() {
-		log.Println("---")
-		log.Println("Cleaning up...")
-		os.Remove(configFilePath)
-		os.Unsetenv("APP_SERVER_PORT")
-		log.Printf("Removed %s and unset APP_SERVER_PORT.", configFilePath)
-	}()
-
-	initialData := &AppConfig{}
-	initialData.Server.Host = "localhost"
-	initialData.Server.Port = 8080
-	initialData.Server.LogLevel = "info"
-	initialData.FeatureFlags = map[string]bool{"enable_metrics": true}
-
-	if err := createInitialConfigFile(initialData); err != nil {
-		log.Fatalf("FAIL - Failed during initial file creation: %v", err)
-	}
-	log.Printf("PASS - Initial configuration saved to %s.", configFilePath)
-
-	log.Println("---")
-	log.Println("PART 2: Configuring manager with the Builder...")
-
-	// The environment outranks the file
-	os.Setenv("APP_SERVER_PORT", "8888")
-	log.Println("   (Set environment variable APP_SERVER_PORT=8888)")
-
-	// Build fills target once; AsStruct returns later states as new copies
-	target := &AppConfig{}
-	builder := config.NewBuilder().
-		WithTarget(target).
-		WithDefaults(initialData).
-		WithFile(configFilePath).
-		WithEnvPrefix("APP_").
-		WithTypedValidator(func(cfg *AppConfig) error {
-			if cfg.Server.Port < 1024 || cfg.Server.Port > 65535 {
-				return fmt.Errorf("port %d is outside the recommended range (1024-65535)", cfg.Server.Port)
-			}
-			return nil
-		})
-
-	cfg, err := builder.Build()
+// validate judges every state before it is published, and names what it refuses
+func validate(c *config.Config) error {
+	port, err := config.GetTyped[int64](c, "server.port")
 	if err != nil {
-		log.Fatalf("FAIL - Builder failed: %v", err)
-	}
-
-	log.Println("PASS - Builder finished successfully. Initial values loaded.")
-	initialTarget, _ := cfg.AsStruct()
-	printCurrentState(initialTarget.(*AppConfig), "Initial State (Env overrides File)")
-
-	log.Println("---")
-	log.Println("PART 3: Testing the file watcher...")
-
-	watchOpts := config.WatchOptions{
-		PollInterval: 250 * time.Millisecond,
-		Debounce:     100 * time.Millisecond,
-	}
-	cfg.AutoUpdateWithOptions(watchOpts)
-	changes := cfg.Watch()
-	log.Println("PASS - Watcher is now active with custom options.")
-
-	var wg sync.WaitGroup
-	wg.Add(1)
-	go modifyFileOnDiskStructurally(&wg)
-	log.Println("   (Modifier goroutine dispatched to change file in 1 second...)")
-
-	log.Println("   (Waiting for watcher notification...)")
-	select {
-	case path := <-changes:
-		log.Printf("PASS - Watcher detected a change for path: '%s'", path)
-		log.Println("   Verifying in-memory config using AsStruct()...")
-
-		updatedTarget, err := cfg.AsStruct()
-		if err != nil {
-			log.Fatalf("FAIL - AsStruct() failed after update: %v", err)
-		}
-
-		typedCfg := updatedTarget.(*AppConfig)
-		expectedLevel := "debug"
-		if typedCfg.Server.LogLevel != expectedLevel {
-			log.Fatalf("FAIL - VERIFICATION FAILED: Expected log_level '%s', but got '%s'.", expectedLevel, typedCfg.Server.LogLevel)
-		}
-
-		log.Println("PASS - VERIFICATION SUCCESSFUL: In-memory config was updated by the watcher.")
-		printCurrentState(typedCfg, "Final State (Updated by Watcher)")
-
-	case <-time.After(5 * time.Second):
-		log.Fatalf("FAIL - TEST FAILED: Timed out waiting for watcher notification.")
-	}
-
-	wg.Wait()
-}
-
-func createInitialConfigFile(data *AppConfig) error {
-	cfg := config.New()
-	if err := cfg.RegisterStruct("", data); err != nil {
 		return err
 	}
-	return cfg.Save(configFilePath)
+	if port < 1024 || port > 65535 {
+		return &config.KeyError{Path: "server.port", Err: errors.New("want 1024 to 65535")}
+	}
+	return nil
 }
 
-// modifyFileOnDiskStructurally edits the file as another process would, through
-// a Config of its own
-func modifyFileOnDiskStructurally(wg *sync.WaitGroup) {
-	defer wg.Done()
-	time.Sleep(1 * time.Second)
-	log.Println("   (Modifier goroutine: now changing file on disk...)")
-
-	modifierCfg := config.New()
-	if err := modifierCfg.RegisterStruct("", &AppConfig{}); err != nil {
-		log.Fatalf("FAIL - Modifier failed to register struct: %v", err)
-	}
-	if err := modifierCfg.LoadFile(configFilePath); err != nil {
-		log.Fatalf("FAIL - Modifier failed to load file: %v", err)
-	}
-	if err := modifierCfg.Set("server.log_level", "debug"); err != nil {
-		log.Fatalf("FAIL - Modifier failed to set log_level: %v", err)
-	}
-
-	featureFlags, err := config.GetTyped[map[string]bool](modifierCfg, "feature_flags")
+func main() {
+	dir, err := os.MkdirTemp("", "config-example")
 	if err != nil {
-		log.Fatalf("FAIL - Modifier failed to get typed feature_flags: %v", err)
+		log.Fatal(err)
 	}
-	featureFlags["enable_metrics"] = false
-	if err := modifierCfg.Set("feature_flags", featureFlags); err != nil {
-		log.Fatalf("FAIL - Modifier failed to set feature_flags: %v", err)
+	defer os.RemoveAll(dir)
+	if err := run(config.FileStore{Path: filepath.Join(dir, "example.toml")}); err != nil {
+		log.Print(err)
 	}
-
-	if err := modifierCfg.Save(configFilePath); err != nil {
-		log.Fatalf("FAIL - Modifier failed to save file: %v", err)
-	}
-	log.Println("   (Modifier goroutine: finished.)")
 }
 
-func printCurrentState(cfg *AppConfig, title string) {
-	fmt.Println("   --------------------------------------------------")
-	fmt.Printf("             %s\n", title)
-	fmt.Println("   --------------------------------------------------")
-	fmt.Printf("     Server Host:      %s\n", cfg.Server.Host)
-	fmt.Printf("     Server Port:      %d\n", cfg.Server.Port)
-	fmt.Printf("     Server Log Level: %s\n", cfg.Server.LogLevel)
-	fmt.Printf("     Feature Flags:    %v\n", cfg.FeatureFlags)
-	fmt.Println("   --------------------------------------------------")
+func run(store config.FileStore) error {
+	// An older file: a key the schema no longer takes, a port the validator refuses
+	older := "verbose = true\n\n[server]\nport = 80\n"
+	if err := os.WriteFile(store.Path, []byte(older), 0600); err != nil {
+		return err
+	}
+
+	// EXAMPLE_SERVER_HOST and --server.host=... outrank the file
+	cfg, err := config.NewBuilder().
+		WithTarget(&Settings{}).
+		WithTemplate([]byte(template)).
+		WithValidator(validate).
+		WithEnvPrefix("EXAMPLE_").
+		Build()
+	if err != nil {
+		return err
+	}
+
+	changes, err := cfg.WriteUpgrade(store)
+	if err != nil {
+		return err
+	}
+	for _, change := range changes {
+		fmt.Printf("upgrade: %s %s\n", change.Kind, change.Path)
+	}
+	if err := cfg.LoadStore(store); err != nil {
+		return err
+	}
+
+	// A refused change returns the validator's words and keeps the prior state
+	if err := cfg.Set("server.port", 80); err != nil {
+		fmt.Println("refused:", err)
+	}
+
+	// What the program sets is the runtime source; Persist writes that alone
+	if err := cfg.Set("log-level", "debug"); err != nil {
+		return err
+	}
+	if err := cfg.Persist(store); err != nil {
+		return err
+	}
+
+	latest, err := cfg.AsStruct()
+	if err != nil {
+		return err
+	}
+	source, _ := cfg.SourceOf("log-level")
+	fmt.Printf("settings: %+v (log-level from %s)\n", *latest.(*Settings), source)
+
+	text, err := os.ReadFile(store.Path)
+	if err != nil {
+		return err
+	}
+	fmt.Printf("%s:\n%s", filepath.Base(store.Path), text)
+	return nil
 }

@@ -1,7 +1,6 @@
 package config
 
 import (
-	"errors"
 	"fmt"
 	"maps"
 	"os"
@@ -10,132 +9,119 @@ import (
 	"strings"
 )
 
-// Source represents a configuration source, used to define load precedence
+// Source names where a value comes from; the precedence orders them
 type Source string
 
 const (
-	// SourceDefault represents use of registered default values
-	SourceDefault Source = "default"
-	// SourceFile represents values loaded from a configuration file
-	SourceFile Source = "file"
-	// SourceEnv represents values loaded from environment variables
-	SourceEnv Source = "env"
-	// SourceCLI represents values loaded from command-line arguments
-	SourceCLI Source = "cli"
+	SourceDefault Source = "default" // the registered default
+	SourceFile    Source = "file"
+	SourceEnv     Source = "env"
+	SourceCLI     Source = "cli"     // the command line, or the flags bound in its place
+	SourceRuntime Source = "runtime" // what the running program sets: no load replaces it
 )
 
-// EnvTransformFunc converts a configuration path to an environment variable name
+// EnvTransformFunc names the environment variable a path reads
 type EnvTransformFunc func(path string) string
 
-// LoadOptions configures how configuration is loaded from multiple sources
+// LoadOptions is how the sources rank and how the text sources are read
 type LoadOptions struct {
-	// Sources defines the precedence order (first = highest priority)
-	// Default: [SourceCLI, SourceEnv, SourceFile, SourceDefault]
+	// Sources is the precedence, first wins: by default runtime, cli, env, file,
+	// default. SourceRuntime goes first and SourceDefault last when it lacks them.
 	Sources []Source
 
-	// EnvPrefix is prepended to environment variable names
-	// Example: "MYAPP_" transforms "server.port" to "MYAPP_SERVER_PORT"
+	// EnvPrefix starts the variable names EnvName gives: "MYAPP_" reads
+	// server.port from MYAPP_SERVER_PORT. Without it and without EnvTransform,
+	// only a path with a variable of its own is read.
 	EnvPrefix string
 
-	// EnvTransform customizes how paths map to environment variables
-	// If nil, uses default transformation (dots to underscores, uppercase)
+	// EnvTransform names each path's variable in place of EnvName and the prefix
 	EnvTransform EnvTransformFunc
 
-	// EnvWhitelist limits which paths are checked for env vars (nil = all)
+	// EnvWhitelist limits the environment source to its paths, nil for all; one
+	// that is not registered fails the load
 	EnvWhitelist map[string]bool
+
+	// StrictKeys fails a load of the file or the command line holding a key no
+	// registration takes, with an UnknownKeysError. A variable is never refused
+	// so, nor a word.
+	StrictKeys bool
 }
 
 func DefaultLoadOptions() LoadOptions {
 	return LoadOptions{
-		Sources: []Source{SourceCLI, SourceEnv, SourceFile, SourceDefault},
+		Sources: []Source{SourceRuntime, SourceCLI, SourceEnv, SourceFile, SourceDefault},
 	}
 }
 
-func cloneLoadOptions(opts LoadOptions) LoadOptions {
-	opts.Sources = slices.Clone(opts.Sources)
+// ownOptions detaches opts from the caller and completes its precedence, the
+// default one when it names none
+func ownOptions(opts LoadOptions) (LoadOptions, error) {
 	if len(opts.Sources) == 0 {
 		opts.Sources = DefaultLoadOptions().Sources
 	}
-	opts.EnvWhitelist = maps.Clone(opts.EnvWhitelist)
-	return opts
+	sources, err := sourceOrder(opts.Sources)
+	opts.Sources, opts.EnvWhitelist = sources, maps.Clone(opts.EnvWhitelist)
+	return opts, err
 }
 
-func (c *Config) loadWithOptions(filePath string, args []string, opts LoadOptions) error {
-	opts = cloneLoadOptions(opts)
-	c.SetLoadOptions(opts)
-
-	var loadErrors []error
-	var missingFile error
-
-	for i := len(opts.Sources) - 1; i >= 0; i-- {
-		source := opts.Sources[i]
-
-		switch source {
-		case SourceDefault:
-			continue // registration placed the defaults
-
-		case SourceFile:
-			if filePath != "" {
-				if err := c.loadFile(filePath); err != nil {
-					if errors.Is(err, ErrConfigNotFound) {
-						missingFile = err
-					} else {
-						return wrapError(ErrFileAccess, err) // only a missing file is not fatal
-					}
-				}
-			}
-
-		case SourceEnv:
-			if err := c.loadEnv(opts); err != nil {
-				loadErrors = append(loadErrors, wrapError(ErrEnvParse, err))
-			}
-
-		case SourceCLI:
-			if err := c.loadCLI(args); err != nil {
-				loadErrors = append(loadErrors, wrapError(ErrCLIParse, err))
-			}
+// sourceOrder is a copy of sources as a precedence: each a source, SourceRuntime
+// put first and SourceDefault last when the list lacks them
+func sourceOrder(sources []Source) ([]Source, error) {
+	for _, source := range sources {
+		if !validSource(source) {
+			return nil, wrapError(ErrTypeMismatch, fmt.Errorf("invalid source %q", source))
 		}
 	}
-
-	if len(loadErrors) != 0 {
-		return errors.Join(loadErrors...)
+	order := make([]Source, 0, len(sources)+2)
+	if !slices.Contains(sources, SourceRuntime) {
+		order = append(order, SourceRuntime)
 	}
-	return missingFile
+	order = append(order, sources...)
+	if !slices.Contains(sources, SourceDefault) {
+		order = append(order, SourceDefault)
+	}
+	return order, nil
 }
 
-// LoadEnv replaces the environment source with the variables set now
+func validSource(source Source) bool {
+	return slices.Contains(DefaultLoadOptions().Sources, source)
+}
+
+// LoadEnv replaces the environment source with the variables set now and keeps
+// prefix as the Config's own; without one, and without a custom transform, only
+// the paths with a variable of their own are read. Its errors match ErrEnvParse
+// and, but for a required path's or a validator's refusal, name the variable.
 func (c *Config) LoadEnv(prefix string) error {
+	opts, items := c.envOptions(prefix)
+	opts.EnvPrefix = prefix // none is a prefix too: this load reads by it, and keeps it
+	env, err := readEnv(opts, items)
+	if err == nil {
+		err = c.publish(func(next *candidate) error {
+			next.options.EnvPrefix = prefix
+			return next.loadEnv(env)
+		})
+	}
+	return sourced(ErrEnvParse, env.name, err)
+}
+
+// envOptions gives the options an environment call reads by, under prefix when
+// it names one and under the Config's own otherwise, and the published paths
+func (c *Config) envOptions(prefix string) (LoadOptions, map[string]configItem) {
 	c.mutex.RLock()
-	opts := cloneLoadOptions(c.options)
-	c.mutex.RUnlock()
-	opts.EnvPrefix = prefix
-	return c.loadEnv(opts)
-}
-
-// LoadCLI replaces the command-line source with args
-func (c *Config) LoadCLI(args []string) error {
-	if err := c.loadCLI(args); err != nil {
-		return wrapError(ErrCLIParse, err)
+	defer c.mutex.RUnlock()
+	opts := c.options
+	if prefix != "" {
+		opts.EnvPrefix = prefix
 	}
-	return nil
+	return opts, c.items
 }
 
-// LoadFile replaces the file source with the TOML file at filePath
-func (c *Config) LoadFile(filePath string) error {
-	if err := c.loadFile(filePath); err != nil {
-		return wrapError(ErrFileAccess, err)
-	}
-	return nil
-}
-
-// DiscoverEnv maps each path whose variable is set to the variable's name
+// DiscoverEnv maps each path whose variable is set to the variable's name, read
+// under prefix, else under the prefix the Config keeps
 func (c *Config) DiscoverEnv(prefix string) map[string]string {
-	c.mutex.RLock()
-	opts := cloneLoadOptions(c.options)
-	c.mutex.RUnlock()
-	opts.EnvPrefix = prefix
+	opts, items := c.envOptions(prefix)
 	discovered := make(map[string]string)
-	for path, name := range c.envNames(opts) {
+	for path, name := range envNames(opts, items) {
 		if _, set := lookupEnv(name); set {
 			discovered[path] = name
 		}
@@ -144,21 +130,18 @@ func (c *Config) DiscoverEnv(prefix string) map[string]string {
 }
 
 // ExportEnv gives each effective value that differs from its default as the
-// variable LoadEnv reads and the text it reads back; a value without one, as a
-// table, is left out
+// variable LoadEnv reads, under prefix or else the Config's own, and the text it
+// reads back; a value without one, as a table, is left out
 func (c *Config) ExportEnv(prefix string) map[string]string {
-	c.mutex.RLock()
-	opts := cloneLoadOptions(c.options)
+	opts, items := c.envOptions(prefix)
 	texts := make(map[string]string)
-	for path, item := range c.items {
+	for path, item := range items {
 		if text, ok := envText(item); ok {
 			texts[path] = text
 		}
 	}
-	c.mutex.RUnlock()
-	opts.EnvPrefix = prefix
 	exports := make(map[string]string)
-	for path, name := range c.envNames(opts) {
+	for path, name := range envNames(opts, items) {
 		if text, ok := texts[path]; ok {
 			exports[name] = text
 		}
@@ -197,48 +180,82 @@ func envText(item configItem) (string, bool) {
 	return text, text != "" && !strings.ContainsRune(text, 0)
 }
 
-// loadEnv replaces the environment source, so a variable unset since the last
-// load takes its value away
-func (c *Config) loadEnv(opts LoadOptions) error {
-	names := c.envNames(opts)
-	values := make(map[string]any)
-	byVar := make(map[string]string, len(names))
-	for _, path := range slices.Sorted(maps.Keys(names)) {
-		name := names[path]
-		if value, set := lookupEnv(name); set {
-			if other, dup := byVar[name]; dup {
-				return fmt.Errorf("%s would set both %s and %s", name, other, path)
-			}
-			byVar[name] = path
-			values[path] = value
-		}
-	}
-	c.mutex.Lock()
-	defer c.mutex.Unlock()
-	return c.replaceSourceLocked(SourceEnv, values)
+// envRead is what one read of the environment found
+type envRead struct {
+	values  map[string]any    // by path, the text of each variable set
+	names   map[string]string // by path, the variable it reads
+	unknown []string          // the variables set under the prefix that no path reads
 }
 
-// envNames maps each path the whitelist admits to its variable: its own, else
-// the transform's, run outside the lock since a transform may read the Config
-func (c *Config) envNames(opts LoadOptions) map[string]string {
-	c.mutex.RLock()
-	names := make(map[string]string, len(c.items))
-	for path, item := range c.items {
-		if opts.EnvWhitelist == nil || opts.EnvWhitelist[path] {
-			names[path] = item.envName
+func (e envRead) name(path string) string { return e.names[path] }
+
+// loadEnv makes what env found the environment source
+func (n *candidate) loadEnv(env envRead) error {
+	if err := n.replaceSource(SourceEnv, env.values); err != nil {
+		return err
+	}
+	n.setUnknown(SourceEnv, env.unknown)
+	return nil
+}
+
+// readEnv reads the variable of each path in items. A variable unset since the
+// last load is not among the values, so the load takes its value away.
+func readEnv(opts LoadOptions, items map[string]configItem) (envRead, error) {
+	env := envRead{values: make(map[string]any), names: envNames(opts, items)}
+	for _, path := range slices.Sorted(maps.Keys(opts.EnvWhitelist)) {
+		if _, registered := items[path]; opts.EnvWhitelist[path] && !registered {
+			return env, wrapError(ErrPathNotRegistered, fmt.Errorf("EnvWhitelist: path %q is not registered", path))
 		}
 	}
-	c.mutex.RUnlock()
-	transform := opts.EnvTransform
-	if transform == nil {
-		transform = defaultEnvTransform(opts.EnvPrefix)
+	byVar := make(map[string]string, len(env.names)) // each variable set, to the path that reads it
+	for _, path := range slices.Sorted(maps.Keys(env.names)) {
+		name := env.names[path]
+		if value, set := lookupEnv(name); set {
+			if other, dup := byVar[name]; dup {
+				return env, wrapError(ErrEnvParse, fmt.Errorf("%s would set both %s and %s", name, other, path))
+			}
+			byVar[name] = path
+			env.values[path] = value
+		}
 	}
-	for path, name := range names {
-		if name == "" {
-			names[path] = transform(path)
+	if opts.EnvPrefix != "" {
+		for _, entry := range os.Environ() {
+			name, value, _ := strings.Cut(entry, "=")
+			if _, read := byVar[name]; !read && value != "" && strings.HasPrefix(name, opts.EnvPrefix) {
+				env.unknown = append(env.unknown, name)
+			}
+		}
+		slices.Sort(env.unknown)
+	}
+	return env, nil
+}
+
+// envNames maps each path the whitelist admits to the variable it reads: its
+// own, else the custom transform's, else EnvName's under a prefix; without any
+// the path is not read. items is a published map, read under no lock, since a
+// transform may read the Config.
+func envNames(opts LoadOptions, items map[string]configItem) map[string]string {
+	names := make(map[string]string, len(items))
+	for path, item := range items {
+		if opts.EnvWhitelist != nil && !opts.EnvWhitelist[path] {
+			continue
+		}
+		switch {
+		case item.envName != "":
+			names[path] = item.envName
+		case opts.EnvTransform != nil:
+			names[path] = opts.EnvTransform(path)
+		case opts.EnvPrefix != "":
+			names[path] = EnvName(opts.EnvPrefix, path)
 		}
 	}
 	return names
+}
+
+// EnvName is the variable the default rule reads path from under prefix:
+// SERVER_LOG_LEVEL after the prefix for server.log-level
+func EnvName(prefix, path string) string {
+	return prefix + strings.ToUpper(strings.NewReplacer(".", "_", "-", "_").Replace(path))
 }
 
 // lookupEnv takes an empty variable as unset, so a template may leave one blank
@@ -247,110 +264,114 @@ func lookupEnv(name string) (string, bool) {
 	return value, ok && value != ""
 }
 
-func (c *Config) loadCLI(args []string) error {
-	parsed, stray, err := parseArgs(args)
+// LoadCLI replaces the command-line source with args, read by the registered
+// paths: --path=value, --path value for a path that is no boolean, a bare --path
+// for a boolean one. Its errors match ErrCLIParse and, but for a required path's
+// or a validator's refusal, name the --key.
+func (c *Config) LoadCLI(args []string) error {
+	return sourced(ErrCLIParse, cliName, c.publish(func(next *candidate) error { return next.loadCLI(args) }))
+}
+
+func cliName(path string) string { return "--" + path }
+
+// loadCLI makes args the command-line source: their values, the keys no path
+// takes, which StrictKeys refuses, and the words
+func (n *candidate) loadCLI(args []string) error {
+	values, unknown, words, err := n.parseArgs(args)
 	if err != nil {
 		return err
 	}
-	c.mutex.Lock()
-	defer c.mutex.Unlock()
-	if err := c.replaceSourceLocked(SourceCLI, parsed); err != nil {
+	if n.options.StrictKeys && len(unknown) > 0 {
+		return wrapError(ErrValidation, &UnknownKeysError{Source: SourceCLI, Keys: unknown})
+	}
+	return n.commandLine(values, unknown, words)
+}
+
+// commandLine makes values the command-line source, beside what it held that is
+// no value: the keys no path takes and the words
+func (n *candidate) commandLine(values map[string]any, unknown, words []string) error {
+	if err := n.replaceSource(SourceCLI, values); err != nil {
 		return err
 	}
-	c.unknownCLIKeys = append(c.unknownCLIKeys, stray...)
+	n.setUnknown(SourceCLI, unknown)
+	n.args = words
 	return nil
 }
 
-// Validate the entire replacement before any mutation. Caller holds c.mutex.
-func (c *Config) replaceSourceLocked(source Source, values map[string]any, guard ...func() error) error {
+// replaceSource makes values the whole of source: a path they lack loses its
+// value. Of several refused values the first in path order is reported, every run.
+func (n *candidate) replaceSource(source Source, values map[string]any) error {
 	accepted := make(map[string]any, len(values))
-	var unknown []string
-	for path, value := range values {
-		item, ok := c.items[path]
+	for _, path := range slices.Sorted(maps.Keys(values)) {
+		item, ok := n.items[path]
 		if !ok {
-			if source == SourceCLI {
-				unknown = append(unknown, path)
-			}
-			continue
+			continue // unregistered since the source was read
 		}
-		if source == SourceEnv || source == SourceCLI {
-			value = textList(item.defaultValue, value)
-		}
-		if t := reflect.TypeOf(item.defaultValue); source == SourceCLI && value == true && t != nil && t.Kind() != reflect.Bool {
-			return fmt.Errorf("--%s needs a value", path)
-		}
-		if err := validateValue(item, value); err != nil {
-			return fmt.Errorf("%s: %w", path, err)
-		}
-		owned, err := copyValue(value)
+		owned, err := admitValue(path, item, source, values[path])
 		if err != nil {
-			return fmt.Errorf("%s: %w", path, err)
+			return err
 		}
 		accepted[path] = owned
 	}
-	if len(guard) > 0 {
-		if err := guard[0](); err != nil {
-			return err
+	for path, item := range n.items {
+		value, set := accepted[path]
+		if _, held := item.values[source]; set {
+			n.own(path).values[source] = value
+		} else if held {
+			delete(n.own(path).values, source)
 		}
 	}
-	for path, item := range c.items {
-		if value, ok := accepted[path]; ok {
-			item.values[source] = value
-		} else {
-			delete(item.values, source)
-		}
-		item.currentValue = c.computeValue(item)
-		c.items[path] = item
-	}
-	if source == SourceCLI {
-		slices.Sort(unknown)
-		c.unknownCLIKeys = unknown
-	}
-	c.invalidateCache()
 	return nil
 }
 
-// defaultEnvTransform maps server.port to <prefix>SERVER_PORT
-func defaultEnvTransform(prefix string) EnvTransformFunc {
-	return func(path string) string {
-		env := strings.ReplaceAll(path, ".", "_")
-		env = strings.ToUpper(env)
-		if prefix != "" {
-			env = prefix + env
-		}
-		return env
-	}
-}
-
-// parseArgs maps each --path=value, --path value and bare --path (the bool true,
-// which only a bool path takes) to its path, the last of a repeated one winning;
-// arguments that are no --flag before "--" come back as stray
-func parseArgs(args []string) (map[string]any, []string, error) {
-	result := make(map[string]any)
-	var stray []string
+// parseArgs reads args by the registered paths, the last of a repeated key
+// winning. Only a path that is no boolean takes the next word as its value, so a
+// switch or a key no path takes never swallows one. What is no --key, and all
+// after "--", is a word.
+func (n *candidate) parseArgs(args []string) (values map[string]any, unknown, words []string, err error) {
+	values = make(map[string]any)
+	untaken := make(map[string]bool)
 	for i := 0; i < len(args); i++ {
-		key, isFlag := strings.CutPrefix(args[i], "--")
-		if !isFlag {
-			stray = append(stray, args[i])
+		key, isKey := strings.CutPrefix(args[i], "--")
+		if !isKey {
+			words = append(words, args[i])
 			continue
 		}
 		if key == "" {
-			break // arguments after the terminator are positional
+			words = append(words, args[i+1:]...)
+			break
 		}
-		var value any = true
-		if k, v, hasValue := strings.Cut(key, "="); hasValue {
-			key, value = k, v
-		} else if i+1 < len(args) && !strings.HasPrefix(args[i+1], "--") {
-			i++
-			value = args[i]
-		}
+		key, text, hasText := strings.Cut(key, "=")
 		if err := validatePath(key); err != nil {
-			return nil, nil, fmt.Errorf("command-line key %q: %w", key, err)
+			return nil, nil, nil, placed("--"+debugText(key), err)
 		}
-		if s, ok := value.(string); ok && len(s) > MaxValueSize {
-			return nil, nil, ErrValueSize
+		item, registered := n.items[key]
+		switch {
+		case !registered:
+			untaken[key] = true
+		case hasText:
+			values[key] = text
+		case !isSwitch(item) && i+1 < len(args) && !strings.HasPrefix(args[i+1], "--"):
+			i++
+			values[key] = args[i]
+		default:
+			values[key] = true
 		}
-		result[key] = value
 	}
-	return result, stray, nil
+	// After the last repeat won: a bare key is the bool true, which only a switch takes
+	for _, key := range slices.Sorted(maps.Keys(values)) {
+		if values[key] == true && !isSwitch(n.items[key]) {
+			return nil, nil, nil, wrapError(ErrCLIParse, fmt.Errorf("--%s needs a value", key))
+		}
+	}
+	return values, slices.Sorted(maps.Keys(untaken)), words, nil
+}
+
+// isSwitch reports a bool or *bool path, the kind a bare --key sets
+func isSwitch(item configItem) bool {
+	t := reflect.TypeOf(item.defaultValue)
+	for t != nil && t.Kind() == reflect.Pointer {
+		t = t.Elem()
+	}
+	return t != nil && t.Kind() == reflect.Bool
 }

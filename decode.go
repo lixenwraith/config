@@ -22,7 +22,7 @@ func (c *Config) unmarshal(source Source, target any, basePath ...string) error 
 		path = strings.TrimSuffix(basePath[0], ".")
 	}
 	c.mutex.RLock()
-	nested := c.nestedLocked(source)
+	nested := c.nested(source)
 	c.mutex.RUnlock()
 	section := navigateToPath(nested, path)
 	if section == nil {
@@ -34,9 +34,10 @@ func (c *Config) unmarshal(source Source, target any, basePath ...string) error 
 	return decodeConfig(section, target)
 }
 
-func (c *Config) nestedLocked(source Source) map[string]any {
+// nested is the tree of what source holds, "" naming the effective values
+func (s *state) nested(source Source) map[string]any {
 	nested := make(map[string]any)
-	for path, item := range c.items {
+	for path, item := range s.items {
 		if value, ok := sourceValue(item, source); ok {
 			setNestedValue(nested, path, value)
 		}
@@ -139,12 +140,15 @@ func decodeInto(data any, dst reflect.Value, depth int) error {
 		case durationType:
 			v, err := time.ParseDuration(s)
 			if err != nil {
-				return errors.New("invalid duration: want a number and a unit, as 30s")
+				return errDuration
 			}
 			dst.SetInt(int64(v))
 			return nil
 		case timeType:
 			v, err := time.Parse(time.RFC3339Nano, s)
+			if err == nil {
+				_, err = v.MarshalText() // the parser takes a 24-hour offset; RFC 3339 has none
+			}
 			if err != nil {
 				return errors.New("invalid time: want RFC 3339")
 			}
@@ -175,6 +179,10 @@ func decodeInto(data any, dst reflect.Value, depth int) error {
 				return fmt.Errorf("URL too long: %d bytes", len(s))
 			}
 			v, err := url.Parse(s)
+			if err == nil {
+				// An escape of bytes that are no UTF-8 parses, and no snapshot holds it
+				_, err = copyReflect(reflect.ValueOf(*v), 0)
+			}
 			if err != nil {
 				return errors.New("invalid URL")
 			}
@@ -215,6 +223,10 @@ func decodeInto(data any, dst reflect.Value, depth int) error {
 			parts := []string{s}
 			data, src = parts, reflect.ValueOf(parts)
 		}
+	}
+	// A bare number would be nanoseconds, which nobody writing 30 means
+	if dst.Type() == durationType && src.Type() != durationType {
+		return errDuration
 	}
 	switch dst.Kind() {
 	case reflect.Interface:
@@ -314,10 +326,15 @@ func decodeInto(data any, dst reflect.Value, depth int) error {
 		}
 		dst.SetBool(src.Bool())
 	default:
-		return toml.Decode(data, dst.Addr().Interface())
+		// toml words an overflow with the number, which a refusal never echoes
+		if toml.Decode(data, dst.Addr().Interface()) != nil {
+			return fmt.Errorf("cannot convert %T to %s", data, dst.Type())
+		}
 	}
 	return nil
 }
+
+var errDuration = errors.New("invalid duration: want a number and a unit, as 30s")
 
 // valueless reports a failed conversion without the input, which may be a
 // secret misplaced into a numeric field and would reach logs and events
