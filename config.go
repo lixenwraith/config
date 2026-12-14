@@ -50,6 +50,7 @@ type state struct {
 	sum      [32]byte            // sha256 of what the store held when the file source was last applied
 	unknown  map[Source][]string // by source, what its last load held that no path takes
 	args     []string            // the command line's words that are no flag
+	envVar   string              // discovery's variable, which no environment load lists as unknown
 	built    bool                // Build ran: every publication checks the required paths
 }
 
@@ -130,7 +131,7 @@ func (c *Config) publish(edit func(next *candidate) error) error {
 	if next.fileMoved {
 		c.fileGeneration++
 		c.refused = [32]byte{}
-		// A load of the file being watched keeps the watcher and its subscriptions
+		// A load of the watched file by the same path keeps the watcher and its subscriptions
 		if file, ok := fileOf(next.store); c.watcher != nil && (!ok || file.Path != c.watcher.path) {
 			c.watcher.stop()
 			c.watcher = nil
@@ -222,9 +223,9 @@ func (n *candidate) changed() []string {
 	return paths
 }
 
-// SetLoadOptions replaces the load options and recomputes every effective value.
-// Its precedence is the default one when it names none, and is completed as
-// SetPrecedence completes one.
+// SetLoadOptions replaces every load option, the environment prefix included,
+// and recomputes every effective value. Its precedence is the default one when it
+// names none, and is completed as SetPrecedence completes one.
 func (c *Config) SetLoadOptions(opts LoadOptions) error {
 	opts, err := ownOptions(opts)
 	if err != nil {
@@ -287,11 +288,21 @@ func (c *Config) SetSecurityOptions(opts SecurityOptions) {
 	c.securityOpts = &opts
 }
 
-// refuse notes the digest of a document a load refused
-func (c *Config) refuse(sum [32]byte) {
+// generation is the file source's, which each load that replaces it moves on
+func (c *Config) generation() uint64 {
+	c.mutex.RLock()
+	defer c.mutex.RUnlock()
+	return c.fileGeneration
+}
+
+// refuse notes the digest of a document a load refused, unless a load since
+// generation replaced the file source
+func (c *Config) refuse(sum [32]byte, generation uint64) {
 	c.mutex.Lock()
 	defer c.mutex.Unlock()
-	c.refused = sum
+	if c.fileGeneration == generation {
+		c.refused = sum
+	}
 }
 
 // Document is the text of the file source as it was applied, nil until a load
@@ -483,8 +494,9 @@ func (c *Config) AsStruct() (any, error) {
 
 // UnknownKeys lists what source's last load held that no registered path takes:
 // for SourceCLI the --keys, sorted; for SourceFile the document's keys, table by
-// table, a list's element by its index as servers[0].prot; for SourceEnv the
-// variables set under the Config's prefix that no path reads. Another source has none.
+// table, a list's element by its index as servers[0].prot; for SourceEnv the names,
+// as the environment holds them, unescaped, of the variables set under the prefix
+// it read by that no path, nor Build's discovery, reads. Another source has none.
 func (c *Config) UnknownKeys(source Source) []string {
 	c.mutex.RLock()
 	defer c.mutex.RUnlock()

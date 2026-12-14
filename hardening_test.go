@@ -255,9 +255,9 @@ func TestSaveCommentsPermissionsAndFailure(t *testing.T) {
 }
 
 // A save edits the text its destination holds now: a value is set where the
-// text reads otherwise, a missing key joins its table, and nothing goes, so a
-// key no registration takes, an edit made since the load and every comment
-// stay. A destination that does not parse is refused, not replaced.
+// text reads otherwise, a missing key joins its table, and a key no registration
+// takes, an edit made since the load and every comment stay, but in a list's
+// table the program removed. A destination that does not parse is refused.
 func TestSaveEditsWhatTheDestinationHolds(t *testing.T) {
 	src := "# service\n\n[server]\n# the port\nport    = 8080 # inline\nratio = 1 # whole\n# renamed since\nextra = \"kept\"\n" +
 		"tls = { cert = \"c\", old = 1 }\n\n# retired\n[old]\nx = 1\n\n# end\n"
@@ -287,19 +287,51 @@ func TestSaveEditsWhatTheDestinationHolds(t *testing.T) {
 	if got, _ := os.ReadFile(path); string(got) != "[server" {
 		t.Errorf("a refused save left %q", got)
 	}
-	// A value written anew keeps the keys inside it that its type does not take
+	// A list's table keeps the keys no path takes of the held one it pairs with: one
+	// that reads the same, the one at its place first, else between two such in order
+	// the one toml pairs it with, sharing half its values where the counts differ, a
+	// nil field being no key. A held table none pairs with goes with its own.
+	type peer struct {
+		K string `toml:"k"`
+	}
 	type host struct {
-		Name string `toml:"name"`
-		Port int    `toml:"port"`
+		Name  string  `toml:"name"`
+		Port  int     `toml:"port"`
+		Peers []peer  `toml:"peers"`
+		Zone  *string `toml:"zone"`
+		Rank  *int    `toml:"rank"`
 	}
 	listed := New()
 	mustNoError(t, listed.Register("hosts", []host{}))
-	writeTestFile(t, path, []byte("[[hosts]]\nname = \"a\"\nnmae = 1 # a typo\n"), 0600)
-	mustNoError(t, listed.LoadFile(path))
-	mustNoError(t, listed.Set("hosts", []host{{"a", 22}}))
-	mustNoError(t, listed.Save(path))
-	if got, _ := os.ReadFile(path); string(got) != "[[hosts]]\nname = \"a\"\nnmae = 1 # a typo\nport = 22\n" {
-		t.Errorf("a list written anew holds %q", got)
+	a, b := "# a\n[[hosts]]\nname = \"a\"\nport = 1\nu = \"A\"\n\n", "# b\n[[hosts]]\nname = \"b\"\nport = 2\nu = \"B\"\n"
+	twin := "# twin\n[[hosts]]\nname = \"a\"\nport = 1\nu = \"T\"\n"
+	for _, tc := range []struct {
+		name, held string
+		set        []host
+		want       string
+	}{
+		{"written anew", "[[hosts]]\nname = \"a\"\nnmae = 1 # a typo\n", []host{{Name: "a", Port: 22}}, "[[hosts]]\nname = \"a\"\nnmae = 1 # a typo\npeers = []\nport = 22\n"},
+		{"one gone, one new", a + b, []host{{Name: "b", Port: 2}, {Name: "c", Port: 2}}, b + "peers = []\n\n[[hosts]]\nname = \"c\"\npeers = []\nport = 2\n"},
+		{"one edited, one new", a + b, []host{{Name: "a", Port: 9}, {Name: "b", Port: 2}, {Name: "c", Port: 3}},
+			"# a\n[[hosts]]\nname = \"a\"\nport = 9\nu = \"A\"\npeers = []\n\n" + b + "peers = []\n\n[[hosts]]\nname = \"c\"\npeers = []\nport = 3\n"},
+		{"one gone, one edited", a + b, []host{{Name: "b", Port: 9}}, strings.Replace(b, "2", "9", 1) + "peers = []\n"},
+		{"one edited between two new", b, []host{{Name: "d", Port: 2}, {Name: "b", Port: 7}, {Name: "f", Port: 2}},
+			"[[hosts]]\nname = \"d\"\npeers = []\nport = 2\n\n" + strings.Replace(b, "2", "7", 1) + "peers = []\n\n[[hosts]]\nname = \"f\"\npeers = []\nport = 2\n"},
+		{"two gone, one new", a + b, []host{{Name: "c", Port: 5}}, "# a\n[[hosts]]\nname = \"c\"\nport = 5\npeers = []\n"},
+		{"two alike, the first renamed", a + twin, []host{{Name: "c", Port: 1}, {Name: "a", Port: 1}},
+			"# a\n[[hosts]]\nname = \"c\"\nport = 1\nu = \"A\"\npeers = []\n\n" + twin + "peers = []\n"},
+		{"nested", "[[hosts]]\nname = \"p\"\nu = \"P\"\n\n[[hosts.peers]]\nk = \"x\"\nv = \"X\"\n\n[[hosts]]\nname = \"q\"\nu = \"Q\"\n",
+			[]host{{Name: "p", Peers: []peer{{"x"}, {"y"}}}, {Name: "q"}, {Name: "r"}},
+			"[[hosts]]\nname = \"p\"\nu = \"P\"\nport = 0\n\n[[hosts.peers]]\nk = \"x\"\nv = \"X\"\n\n[[hosts.peers]]\nk = \"y\"\n\n" +
+				"[[hosts]]\nname = \"q\"\nu = \"Q\"\npeers = []\nport = 0\n\n[[hosts]]\nname = \"r\"\npeers = []\nport = 0\n"},
+	} {
+		writeTestFile(t, path, []byte(tc.held), 0600)
+		mustNoError(t, listed.LoadFile(path))
+		mustNoError(t, listed.Set("hosts", tc.set))
+		mustNoError(t, listed.Save(path))
+		if got, _ := os.ReadFile(path); string(got) != tc.want {
+			t.Errorf("%s: the list holds %q", tc.name, got)
+		}
 	}
 	// A new file starts as the template, a source's save as its values alone
 	settings := documentConfig(t)
@@ -489,16 +521,37 @@ func TestConversionErrorsOmitValues(t *testing.T) {
 	}
 }
 
-// An error quotes the text it echoes, so a control rune from a source reaches a
-// log or a terminal escaped
+// An error quotes the text it echoes and escapes the names it gives as a file's,
+// a quote kept as written, so a control rune from a source or a program's name
+// reaches a log or a terminal escaped
 func TestErrorsQuoteWhatTheyEcho(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "c.toml")
 	writeTestFile(t, path, []byte("[labels]\n\"\\u001b[2J\" = \"x\"\n"), 0600)
 	c := New()
 	mustNoError(t, c.Register("labels", map[string]int{}))
+	t.Setenv("ZZ\x1b[2J", "x")
+	named := LoadOptions{EnvTransform: func(string) string { return "ZZ\x1b[2J" }}
+	env, both := NewWithOptions(named), NewWithOptions(named)
+	mustNoError(t, env.Register("port", int64(0)))
+	mustNoError(t, both.Register("a", 0))
+	mustNoError(t, both.Register("b", 0))
+	fs := flag.NewFlagSet("", flag.ContinueOnError)
+	fs.String("\x1b[2J", "", "")
+	fs.String("\x1b[3J", "", "")
+	mustNoError(t, fs.Parse([]string{"-\x1b[2J=a", "-\x1b[3J=b"}))
+	build := func(b *Builder) error { _, err := b.Build(); return err }
 	for _, err := range []error{
+		build(NewBuilder().WithFileDiscovery(FileDiscoveryOptions{CLIFlag: "-c\x1b[2J"})),
+		build(NewBuilder().WithFlags(fs, nil).WithFileDiscovery(FileDiscoveryOptions{CLIFlag: "-c\x1b[2J"})),
+		build(NewBuilder().WithArgs([]string{"--c\x1b[2J"}).WithFileDiscovery(FileDiscoveryOptions{CLIFlag: "--c\x1b[2J"})),
 		c.LoadFile(path),
 		c.LoadFile(filepath.Join(path, "\x1b[2J")),
+		env.LoadEnv(""),
+		both.LoadEnv(""),
+		c.BindFlags(flag.NewFlagSet("", flag.ContinueOnError), map[string]string{"\x1b[2J": "labels"}),
+		c.BindFlags(fs, map[string]string{"\x1b[2J": "nothing"}),
+		c.BindFlags(fs, map[string]string{"\x1b[2J": "labels", "\x1b[3J": "labels"}),
+		env.BindFlags(fs, map[string]string{"\x1b[2J": "port"}),
 		c.Set("\x1b[2J", 1),
 		IPAddress("\x1b[2J"),
 		OneOf("a", "b")("\x1b[2J"),
@@ -506,6 +559,9 @@ func TestErrorsQuoteWhatTheyEcho(t *testing.T) {
 		if err == nil || strings.ContainsRune(err.Error(), 0x1b) {
 			t.Fatalf("err = %q", err)
 		}
+	}
+	if err := c.LoadCLI([]string{"--p\"q\x1b[2J"}); err == nil || !strings.HasPrefix(err.Error(), `--p"q\x1b[2J: `) {
+		t.Fatalf("a --key: %q", err)
 	}
 }
 
@@ -549,7 +605,7 @@ func TestCommandLineReadsByTheSchema(t *testing.T) {
 	}
 	for _, args := range [][]string{{"--dir", "--quiet"}, {"--port"}, {"--any"}, {"--dir=a", "--dir"}} {
 		_, err := NewBuilder().WithTarget(&C{}).WithArgs(args).Build()
-		if !errors.Is(err, ErrCLIParse) || !strings.HasSuffix(fmt.Sprint(err), " needs a value") {
+		if !errors.Is(err, ErrCLIParse) || !errors.Is(err, ErrTypeMismatch) || !strings.HasSuffix(fmt.Sprint(err), " needs a value") {
 			t.Errorf("%q: a bare key on a path that is no boolean: %v", args, err)
 		}
 	}
@@ -775,7 +831,7 @@ func TestEnvEmptyIsUnsetAndNamesAreUnique(t *testing.T) {
 	c.Register("a.b_c", "")
 	c.Register("a_b.c", "")
 	t.Setenv("ZZ_A_B_C", "x")
-	if err := c.LoadEnv("ZZ_"); !errors.Is(err, ErrEnvParse) || !strings.HasPrefix(err.Error(), "ZZ_A_B_C would set both") {
+	if err := c.LoadEnv("ZZ_"); !errors.Is(err, ErrEnvParse) || !errors.Is(err, ErrInvalidPath) || !strings.HasPrefix(err.Error(), "ZZ_A_B_C would set both") {
 		t.Fatalf("colliding names: %v", err)
 	}
 }
@@ -899,8 +955,8 @@ func parsedFlags(t *testing.T, args ...string) *flag.FlagSet {
 
 // The flags a flag set parsed become the command-line source: a flag sets the
 // path names maps it to, else the path of its own name, and one that names no
-// path is the program's own. A mapped path must be registered, and two flags
-// given for one path must agree.
+// path is the program's own. A name names maps must be a flag of the set and its
+// path registered, and two flags given for one path must agree.
 func TestBindFlagsMapsFlagNamesToPaths(t *testing.T) {
 	names := map[string]string{"other": "server.host", "alias": "server.host"}
 	c := New()
@@ -925,9 +981,10 @@ func TestBindFlagsMapsFlagNamesToPaths(t *testing.T) {
 		kind error
 		text string
 	}{
-		{c.BindFlags(parsedFlags(t, "-other=a", "-alias=b"), names), ErrCLIParse, "flag -other: flag -alias gives server.host another value"},
+		{c.BindFlags(parsedFlags(t, "-other=a", "-alias=b"), names), ErrTypeMismatch, "flag -other: flag -alias gives server.host another value"},
 		{c.BindFlags(parsedFlags(t), map[string]string{"check": "nope"}), ErrPathNotRegistered, `flag -check: path "nope" is not registered`},
-		{c.BindFlags(nil, nil), ErrCLIParse, "nil flag set"},
+		{c.BindFlags(parsedFlags(t, "-other=a"), map[string]string{"othre": "port"}), ErrNotConfigured, "flag -othre: no such flag"},
+		{c.BindFlags(nil, nil), ErrNotConfigured, "nil flag set"},
 	} {
 		if !errors.Is(tc.err, ErrCLIParse) || !errors.Is(tc.err, tc.kind) || fmt.Sprint(tc.err) != tc.text || bound() != "h 9 false [rest -port=1] []" {
 			t.Errorf("err = %v, want %q; bound %s", tc.err, tc.text, bound())

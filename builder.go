@@ -86,7 +86,7 @@ func (b *Builder) Build() (*Config, error) {
 		}
 	}
 
-	// Each source is read before the publication starts; one the precedence leaves out is not read
+	// Each source is read before the publication starts; one the precedence leaves out is not read, nor its store kept
 	opts, err := ownOptions(b.opts)
 	if err != nil {
 		return nil, err
@@ -111,6 +111,9 @@ func (b *Builder) Build() (*Config, error) {
 			store = cfg.fileStore(path)
 		}
 	}
+	if store != nil && usable(store) == errNilStore {
+		return nil, errNilStore
+	}
 	var root, shipped map[string]any
 	var data []byte
 	var env envRead
@@ -120,7 +123,10 @@ func (b *Builder) Build() (*Config, error) {
 			return nil, placed("template", err)
 		}
 	}
-	found := store != nil && reads(SourceFile)
+	if store = kept(store); !reads(SourceFile) {
+		store = nil
+	}
+	found := store != nil
 	if found {
 		var err error
 		if root, data, err = readStore(store); errors.Is(err, ErrConfigNotFound) {
@@ -136,6 +142,9 @@ func (b *Builder) Build() (*Config, error) {
 	err = cfg.publish(func(next *candidate) error {
 		// The store is kept even when its document is missing, so a watcher finds the file later
 		next.options, next.all, next.built, next.store = opts, true, true, store
+		if b.discovery != nil {
+			next.envVar = b.discovery.EnvVar
+		}
 		if err := next.merge(staged); err != nil {
 			return err
 		}
@@ -233,8 +242,12 @@ func (b *Builder) WithTemplate(doc []byte) *Builder {
 }
 
 // WithStore loads the file source from s in place of a file. A store carries its
-// own checks: with WithSecurityOptions it is a Build error.
+// own checks: with WithSecurityOptions it is a Build error, as is a nil one that
+// no later WithFile, WithStore or discovery replaces.
 func (b *Builder) WithStore(s Store) *Builder {
+	if s == nil {
+		s = (*FileStore)(nil) // a choice still, which Build refuses
+	}
 	b.store, b.file = s, ""
 	return b
 }
@@ -245,7 +258,8 @@ func (b *Builder) WithArgs(args []string) *Builder {
 }
 
 // WithFlags makes the flags fs has parsed by Build the command-line source, in
-// place of the arguments and as BindFlags binds them, inside Build's one state
+// place of the arguments and as BindFlags binds them, each the text its Value's
+// String gives, inside Build's one state
 func (b *Builder) WithFlags(fs *flag.FlagSet, names map[string]string) *Builder {
 	if fs == nil {
 		b.err = errNoFlags
@@ -323,14 +337,17 @@ func (b *Builder) discover(args []string, flags *flagsRead) (path string, rest [
 	if name := strings.TrimLeft(opts.CLIFlag, "-"); name != "" {
 		place, given := "flag -"+name, false
 		if b.flags != nil {
+			if !flags.defined[name] {
+				return "", nil, wrapError(ErrNotConfigured, fmt.Errorf("WithFileDiscovery: the flag set defines no %s", nameText(place)))
+			}
 			path, given = flags.take(name)
 		} else if place = "--" + name; opts.CLIFlag != place {
-			return "", nil, wrapError(ErrNotConfigured, fmt.Errorf("WithFileDiscovery: the arguments hold no %s flag: name it %s, or parse a flag set for WithFlags", opts.CLIFlag, place))
+			return "", nil, wrapError(ErrNotConfigured, fmt.Errorf("WithFileDiscovery: the arguments hold no %s flag: name it %s, or parse a flag set for WithFlags", nameText(opts.CLIFlag), nameText(place)))
 		} else {
 			path, given, args = takeFlag(args, place)
 		}
 		if given && path == "" {
-			return "", nil, wrapError(ErrCLIParse, fmt.Errorf("%s needs a value", place))
+			return "", nil, &failure{kind: ErrTypeMismatch, origin: ErrCLIParse, err: fmt.Errorf("%s needs a value", nameText(place))}
 		}
 		if given {
 			return path, args, nil

@@ -56,11 +56,11 @@ func (c *Config) GenerateFlags() *flag.FlagSet {
 	return fs
 }
 
-// BindFlags replaces the command-line source with the flags fs parsed. A flag
-// sets the path names maps its name to, else the path of its own name; one that
-// names no path is the program's own and is left alone. Its errors match
-// ErrCLIParse and, but for a required path's or a validator's refusal, read
-// "flag -name: ...".
+// BindFlags replaces the command-line source with the flags fs parsed, each the
+// text its Value's String gives: a flag.Func or BoolFunc gives none, and a list
+// flag's String must join its elements with commas. A flag sets the path names
+// maps its name to, else the path of its own name; one that names no path is the
+// program's own and is left alone. Its errors match ErrCLIParse.
 func (c *Config) BindFlags(fs *flag.FlagSet, names map[string]string) error {
 	if fs == nil {
 		return errNoFlags
@@ -69,17 +69,18 @@ func (c *Config) BindFlags(fs *flag.FlagSet, names map[string]string) error {
 	return sourced(ErrCLIParse, flags.name, c.publish(func(next *candidate) error { return next.bindFlags(&flags, names) }))
 }
 
-var errNoFlags = wrapError(ErrCLIParse, errors.New("nil flag set"))
+var errNoFlags = &failure{kind: ErrNotConfigured, origin: ErrCLIParse, err: errors.New("nil flag set")}
 
 // flagsRead is what a flag set parsed: each flag given, in name order, with its
-// text, and the words it left
+// text, the names it defines and the words it left
 type flagsRead struct {
-	given [][2]string
-	words []string
-	by    map[string]string // by path, the flag that set it, once bound
+	given   [][2]string
+	defined map[string]bool
+	words   []string
+	by      map[string]string // by path, the flag that set it, once bound
 }
 
-func (f flagsRead) name(path string) string { return "flag -" + f.by[path] }
+func (f flagsRead) name(path string) string { return "flag -" + nameText(f.by[path]) }
 
 // take removes the flag name from those given and returns its text
 func (f *flagsRead) take(name string) (text string, given bool) {
@@ -95,17 +96,22 @@ func (f *flagsRead) take(name string) (text string, given bool) {
 // readFlags reads fs before any publication starts: a flag's String is the
 // program's code
 func readFlags(fs *flag.FlagSet) flagsRead {
-	flags := flagsRead{words: slices.Clone(fs.Args()), by: make(map[string]string)}
+	flags := flagsRead{defined: make(map[string]bool), words: slices.Clone(fs.Args()), by: make(map[string]string)}
 	fs.Visit(func(f *flag.Flag) { flags.given = append(flags.given, [2]string{f.Name, f.Value.String()}) })
+	fs.VisitAll(func(f *flag.Flag) { flags.defined[f.Name] = true })
 	return flags
 }
 
-// bindFlags makes the flags given the command-line source. A path names maps a
-// flag to must be registered, and two flags given that set one path must agree.
+// bindFlags makes the flags given the command-line source. A name names maps
+// must be a flag of the set and its path registered, given or not, so a typo
+// fails at once; two flags given that set one path must agree.
 func (n *candidate) bindFlags(flags *flagsRead, names map[string]string) error {
 	for _, name := range slices.Sorted(maps.Keys(names)) {
+		if !flags.defined[name] {
+			return wrapError(ErrNotConfigured, fmt.Errorf("flag -%s: no such flag", nameText(name)))
+		}
 		if _, registered := n.items[names[name]]; !registered {
-			return wrapError(ErrPathNotRegistered, fmt.Errorf("flag -%s: path %q is not registered", name, names[name]))
+			return wrapError(ErrPathNotRegistered, fmt.Errorf("flag -%s: path %q is not registered", nameText(name), names[name]))
 		}
 	}
 	values := make(map[string]any)
@@ -121,7 +127,7 @@ func (n *candidate) bindFlags(flags *flagsRead, names map[string]string) error {
 		if other, bound := flags.by[path]; !bound {
 			flags.by[path], values[path] = name, text
 		} else if values[path] != text {
-			return wrapError(ErrCLIParse, fmt.Errorf("flag -%s: flag -%s gives %s another value", name, other, path))
+			return wrapError(ErrTypeMismatch, fmt.Errorf("flag -%s: flag -%s gives %s another value", nameText(name), nameText(other), path))
 		}
 	}
 	return n.commandLine(values, nil, flags.words)
@@ -192,6 +198,9 @@ func debugText(v any) string {
 	return quoted[1 : len(quoted)-1]
 }
 
+// nameText is a name as an error shows it, escaped as a file's name is
+func nameText(name string) string { return pathText.Replace(debugText(name)) }
+
 // Dump writes the effective values to stdout as TOML
 func (c *Config) Dump() error {
 	c.mutex.RLock()
@@ -250,7 +259,8 @@ func GetTyped[T any](c *Config, path string) (T, error) {
 }
 
 // GetTypedWithDefault is GetTyped, registering path with defaultValue first when
-// no registration has made it
+// no registration has made it. Registering is a change, so not from a validator
+// of c: that waits for good.
 func GetTypedWithDefault[T any](c *Config, path string, defaultValue T) (T, error) {
 	c.mutex.RLock()
 	item, exists := c.items[path]

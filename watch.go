@@ -28,8 +28,9 @@ type watcher struct {
 	ctx        context.Context
 	cancel     context.CancelFunc
 	opts       WatchOptions
-	path       string      // the file followed, as its store names it
-	lastMode   os.FileMode // zero until a read gives it
+	path       string // the file followed, as its store names it
+	lastMode   os.FileMode
+	moded      bool // a read gave lastMode, which may be zero
 	watching   atomic.Bool
 	watchers   map[int64]chan string
 	watcherID  int64
@@ -167,8 +168,9 @@ func (w *watcher) watchLoop(c *Config) {
 }
 
 // One loop owns observations and debounce state. The file is read and parsed
-// under no lock, a reload is a publication, and events go out after it. A read
-// whose digest a load already applied, or refused, is not judged again.
+// under no lock, a reload is a publication, and events go out after it. The
+// bytes a load last applied are not judged again, nor bytes it refused until
+// another version, a failed read or a deletion comes between.
 func (w *watcher) checkAndReload(c *Config) {
 	if w.ctx.Err() != nil {
 		return
@@ -211,6 +213,14 @@ func (w *watcher) checkAndReload(c *Config) {
 		w.notifyTimeout(key)
 		return
 	}
+	// Another version came, or a read failed: the bytes refused before are a new edit when they come back
+	if refused != ([32]byte{}) && (readErr != nil || snapshot.digest != refused) {
+		c.mutex.Lock()
+		if c.refused == refused {
+			c.refused = [32]byte{}
+		}
+		c.mutex.Unlock()
+	}
 	if readErr != nil {
 		if event != "" {
 			w.notifyWatchers(event)
@@ -219,39 +229,49 @@ func (w *watcher) checkAndReload(c *Config) {
 		return
 	}
 	// A changed mode is told once, and what the file holds applies all the same
-	if mode := snapshot.info.Mode(); w.opts.VerifyPermissions && w.lastMode != 0 && mode&0o077 != w.lastMode&0o077 {
+	if mode := snapshot.info.Mode(); w.opts.VerifyPermissions && w.moded && mode&0o077 != w.lastMode&0o077 {
 		w.notifyWatchers(EventPermissionsChanged)
 	}
-	w.lastMode = snapshot.info.Mode()
+	w.lastMode, w.moded = snapshot.info.Mode(), true
 	if snapshot.digest == applied || snapshot.digest == refused {
 		w.handled = key
 		return
 	}
-	// A refusal leaves the prior state and is reported once
+	gone := func() bool {
+		now, _ := fileOf(c.store)
+		return c.watcher != w || now.Path != w.path || c.refused == snapshot.digest || c.sum == snapshot.digest || w.ctx.Err() != nil
+	}
+	stale := func() bool { return gone() || c.fileGeneration != generation }
+	// A refusal is dropped once gone, else told, and noted unless a load committed
+	// since the read; a stop needs mutex, so none falls between note and send
 	refuse := func(err error) {
-		w.notifyWatchers(reloadError(err))
+		text := reloadError(err)
+		c.mutex.Lock()
+		defer c.mutex.Unlock()
+		if gone() {
+			return
+		}
+		if c.fileGeneration == generation {
+			c.refused = snapshot.digest
+		}
+		w.notifyWatchers(text)
 		w.handled = key
-		c.refuse(snapshot.digest)
 	}
 	root, err := parse(snapshot.data)
 	if err != nil {
 		refuse(fileError(w.path, err))
 		return
 	}
-	// A read is stale once the watcher stopped, or another load moved the file source or refused these bytes
-	stale := func() bool {
-		now, _ := fileOf(c.store)
-		return c.watcher != w || now.Path != w.path || c.fileGeneration != generation || c.refused == snapshot.digest || w.ctx.Err() != nil
-	}
 	var done *candidate
 	err = c.publish(func(next *candidate) error {
+		// One read of both: a stop after a stale() that said no must not read as a refusal
 		c.mutex.RLock()
-		dropped := stale()
+		dropped, err := stale(), ctx.Err()
 		c.mutex.RUnlock()
 		if dropped {
 			return errDropped
 		}
-		if err := ctx.Err(); err != nil {
+		if err != nil {
 			return err
 		}
 		// Again at the swap: the validators may outlast the timeout, and a stop does not wait for them
@@ -279,10 +299,13 @@ func (w *watcher) checkAndReload(c *Config) {
 	}
 }
 
+// lineBreaks are what ends a line in a terminal or a log, each made "; "
+var lineBreaks = strings.NewReplacer("\r\n", "; ", "\n", "; ", "\r", "; ", "\v", "; ", "\f", "; ", "\x1c", "; ", "\x1d", "; ", "\x1e", "; ", "\u0085", "; ", "\u2028", "; ", "\u2029", "; ")
+
 // reloadError is the event of a reload that failed: one line, worded as LoadFile
 // words the failure, a validator's lines joined
 func reloadError(err error) string {
-	return EventReloadError + ":" + strings.NewReplacer("\r\n", "; ", "\n", "; ", "\r", "; ").Replace(err.Error())
+	return EventReloadError + ":" + lineBreaks.Replace(err.Error())
 }
 
 // A timeout is retryable even when the file contents have not changed. Suppress

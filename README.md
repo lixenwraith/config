@@ -60,11 +60,14 @@ port = 8080
   against its path's default type, then the required paths and the validators.
   A refused change returns the error and leaves the prior state.
 - Reads: `Get` returns a detached raw value (environment and command-line values
-  are strings, TOML integers int64). `GetTyped[T]`, `Scan` and `AsStruct` convert,
-  and a failed conversion leaves its destination unchanged. Build fills
-  `WithTarget` once; later states come from `AsStruct`, a new copy at every call.
-- Errors: `errors.Is` gives the kind, `errors.As` a `*KeyError` its path, and the
-  text starts with the place: the file, the variable, the `--key`.
+  are strings, a list path's strings or a bare switch's true; TOML integers are
+  int64). `GetTyped[T]`, `Scan` and `AsStruct` convert, and a failed conversion
+  leaves its destination unchanged. Build fills `WithTarget` once; later states
+  come from `AsStruct`, a new copy at every call.
+- Errors: `errors.Is` gives the kind, `errors.As` a `*KeyError` its path, and a
+  load's text starts with the place (the file, the variable, the `--key`, the
+  flag), but for a nil store or flag set and a required path's or a validator's
+  refusal.
 
 ## Values
 
@@ -88,7 +91,10 @@ port = 8080
 - Every value, default, option and clone owns its containers.
 - A file is read up to `SecurityOptions.MaxFileSize`, DefaultMaxFileSize (10 MiB)
   when zero. A write replaces the file by rename, keeping its mode and owner
-  (0600 for a new one), and never writes what its own load would refuse.
+  (0600 for a new one), and never writes text that does not parse or that the
+  store refuses (size, path). Save keeps the keys no path takes, but in a
+  list's table none pairs with ([documents](doc/document.md)), so a
+  `StrictKeys` load may still refuse what it wrote.
 
 ## Watching
 
@@ -111,6 +117,51 @@ The watcher polls the file, waits for a quiet debounce interval, then publishes
 the reload as any other change. An edit that fails to parse, a value or a state
 that is refused, a timeout and a deletion keep the last valid state and are told
 as events. `Unwatch` ends one subscription, `StopAutoUpdate` all of them.
+
+## Moving from v0.4.0
+
+- New refusals:
+  - A `names` key the flag set does not define, given or not, fails `BindFlags`
+    and Build with `ErrNotConfigured`; so does, with `WithFlags`, a discovery
+    `CLIFlag` the set lacks, `DefaultDiscoveryOptions`' `--config` included.
+  - Links of another user on a store's path are judged, not the file's alone;
+    see [files](doc/file.md). Root's or the writer's own link is refused in a
+    directory another user, or a group not the writer's own, may write (for
+    root, any group), and in a sticky one such as /tmp: place such a link where
+    only root and the writer write. Where one other user alone may write, it
+    leads only to what that user owns. Root's store through a directory it may
+    not read, where another user or a group may change a name, is refused.
+  - On Unix, a `..` after a directory not yet made is refused, as the system
+    refuses it, and nothing is made.
+  - Under EnforceFileOwnership, a new file whose `Mode` lets its group or others
+    write it fails with `ErrFileMode`, and one where owners cannot be checked is
+    refused, as a load there is.
+  - `Update` over a `FileStore`, and the saves through it, refuse a file made,
+    replaced or removed between their read and their write ("the file was
+    replaced while it was checked").
+  - A `WithStore(nil)` nothing later replaces fails Build, and a nil
+    `*FileStore` given to a Config fails, with `ErrNotConfigured`, where v0.4.0
+    built on the defaults or panicked.
+  - An `Upgrade`, `Persist` or `Save` that would pass the edit budget fails at
+    once with `ErrFileFormat`, where v0.4.0 might finish it slowly.
+- Errors match a kind beside their origin: `--key needs a value` and two flags
+  that disagree `ErrTypeMismatch`, a variable two paths share `ErrInvalidPath`, a
+  nil flag set `ErrNotConfigured`. An unsigned value TOML cannot hold is a
+  `*KeyError` at its path, its value no longer in the text. A save's error names
+  the directory or link that refused it; control runes in variable and flag
+  names are escaped.
+- A save keeps a list table's keys no path takes, where it pairs with a held
+  one, when other tables are added or removed; v0.4.0 dropped them.
+- Discovery searches `$HOME/.config` when `XDG_CONFIG_HOME` is relative.
+- `UnknownKeys(SourceEnv)` leaves out discovery's `EnvVar`, and `ExportEnv` a
+  variable two paths share.
+- The watcher:
+  - follows no file the precedence leaves out at Build, and follows the file as
+    loaded, not a `*FileStore` changed after
+  - tells refused bytes again when they come back after another version, a
+    failed read or a deletion
+  - tells a mode change from 0000
+  - writes each line break of a validator's text, U+2028 and the like, as `; `
 
 ## Moving from v0.3.3
 
@@ -146,6 +197,8 @@ as events. `Unwatch` ends one subscription, `StopAutoUpdate` all of them.
 - [Architecture](doc/architecture.md), [to do](doc/todo.md)
 
 `go doc -all .` is the reference. Run `go test ./...` and `go vet ./...`; CI adds
-the race detector, the 386 suite, a Windows cross-compile and a fuzz target.
+the race detector, the 386 suite, a Windows cross-compile, a js/wasm build, a
+check that crypto/tls, net/http, os/exec and os/signal stay out of the imports,
+and a fuzz target.
 
 BSD-3-Clause; see LICENSE.

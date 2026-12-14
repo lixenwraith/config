@@ -1,8 +1,9 @@
 # Command-line arguments
 
 `LoadCLI(args)` replaces the whole command-line source: an omitted flag loses its
-override, and an empty list clears the source. Its errors match `ErrCLIParse` and
-name the `--key`. The Builder reads `os.Args[1:]`; `WithArgs(nil)` reads none.
+override, and an empty list clears the source. Its errors match `ErrCLIParse` and,
+but for a required path's or a validator's refusal, name the `--key`. The Builder
+reads `os.Args[1:]`; `WithArgs(nil)` reads none.
 
 ## Grammar
 
@@ -21,8 +22,9 @@ The registered paths decide how an argument is read.
   `-q`), is a word: `Args()` lists them in order. There is no short-flag parser.
 - A key is a path as Register takes one; any other (`--=x`, `--a..b`) fails the
   load.
-- Values remain strings, checked against the registered types before publication;
-  a list or array path splits them at commas.
+- A value is held raw: a string, a list or array path's strings split at commas,
+  a bare switch's true. It is checked against the registered types before
+  publication.
 
 ## Unknown keys
 
@@ -57,9 +59,13 @@ log.Print(*verbose, cfg.Args())
   parsed, those given alone. A flag sets the path `names` maps its name to, else
   the path of its own name; a flag that names no path is the program's own and is
   skipped.
-- A mapped path that is not registered is an error, whether its flag was given or
-  not, as are two given flags mapped to one path with different text. Errors read
-  `flag -p: ...` and match `ErrCLIParse`.
+- A flag's text is its Value's `String()`: a `flag.Func` or `BoolFunc` flag has
+  none, and a list flag's `String` must join its elements with commas.
+- A name in `names` the set does not define (`flag -conifg: no such flag`,
+  `ErrNotConfigured`), or whose path is not registered (`ErrPathNotRegistered`),
+  is an error, whether its flag was given or not, as are two given flags mapped to
+  one path with different text. Errors match `ErrCLIParse` and, but for a nil set
+  and a required path's or a validator's refusal, read `flag -p: ...`.
 - `Args()` is then the flag set's own; the flags have no unknown keys.
 - Builder `WithFlags(fs, names)` binds the set inside Build, in place of the
   arguments; fs may be parsed any time before Build.

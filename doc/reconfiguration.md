@@ -4,7 +4,10 @@
 `Watch` starts it if necessary and returns a subscription. A Config that follows
 no file, or another kind of store, starts none and `Watch` returns a closed
 channel. A file named at Build and not there yet is followed, and loads when it
-appears.
+appears. One the precedence leaves out at Build is neither read nor followed: a
+later precedence that reads the file source needs a `LoadFile` first (under
+discovery the file is then lost, until the `Store()` item of [to do](todo.md)),
+and a file once loaded is followed whatever the precedence.
 
 - Options (`WatchOptions`, the `...WithOptions` variants): the poll interval
   (1 s, at least 100 ms), the debounce (500 ms), the subscriber limit (100), the
@@ -13,11 +16,12 @@ appears.
   them.
 - `Unwatch(ch)` ends and closes one subscription; `StopAutoUpdate` stops the
   watcher and closes them all, at once. A later `Watch` starts a new watcher.
-  `IsWatching` and `WatcherCount` report the watcher and its subscriptions.
+  `IsWatching` and `WatcherCount` report the watcher and its subscriptions. A
+  watched Config is freed only after `StopAutoUpdate`.
 - `WatchFile(path)` loads another file and watches it with the running options; a
   failed load leaves the prior watcher and values. Loading another file directly
-  stops the watcher; a load of the file being watched keeps it and its
-  subscriptions.
+  stops the watcher; a load of the watched file by the same path, as written,
+  keeps it and its subscriptions.
 
 ## What a poll does
 
@@ -27,11 +31,12 @@ unchanged for the debounce interval. The reload is then a publication like any
 other: types, required paths and validators judge it, and a refusal keeps the
 prior state.
 
-- Bytes a load already applied, or already refused, are not judged again: a
-  watcher started right after a load, and the program's own `LoadFile` or
-  `LoadUpgraded`, cause no second reload. What `Persist` wrote is reloaded like
-  any edit and, masked by the runtime values, changes nothing. The watcher loads
-  a file as written, never upgraded.
+- The bytes a load last applied are not judged again, nor bytes it refused until
+  another version, a failed read or a deletion comes between: a watcher started
+  right after a load, and the program's own `LoadFile` or `LoadUpgraded`, cause
+  no second reload. What `Persist` wrote is reloaded like any edit and, masked
+  by the runtime values, changes nothing. The watcher loads a file as written,
+  never upgraded.
 - The reload timeout covers the wait for other publications and the validators. A
   reload that outlasts it does not publish and is tried again at later polls. It
   cannot interrupt a read the system is blocked in.
@@ -46,16 +51,19 @@ neighbors.
   by a higher source does not notify.
 - `reload_error:<detail>`: the file could not be read or parsed, or its values
   were refused. The detail is `LoadFile`'s error on one line, a validator's line
-  breaks as `; `. Told once per version of the file.
+  breaks as `; `. Told once, until another version, a failed read or a deletion
+  comes between.
 - `reload_timeout`: told once per observation, retried all the same.
 - `file_deleted`: the file went; only once a file had been applied. The last
-  state stays, and a file created again loads.
+  state stays; a file created again is judged afresh, even bytes refused before,
+  but not the bytes last applied.
 - `permissions_changed`: with the mode check, the group's or others' permission
   bits changed since the last read. The content applies in the same pass. Where
   EnforceFileOwnership refuses the new mode the read fails, a `reload_error`.
 - `precedence:<path>`: `SetPrecedence` changed the path's effective value.
 
 `Set` and the other calls of the program send no event. A subscription buffers at
-least 10 events and at least one per registered path plus two, so one reload fits
-whole; past that events are dropped, never blocked on: treat them as hints and
-read the latest state. A `Watch` past the subscriber limit gets a closed channel.
+least 10 events and at least one per path registered when it subscribed, plus two,
+so one reload fits whole; past that events are dropped, never blocked on: treat
+them as hints and read the latest state. A `Watch` past the subscriber limit gets a
+closed channel.

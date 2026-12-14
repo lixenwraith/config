@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"io/fs"
+	"maps"
 	"math/rand/v2"
 	"net"
 	"net/url"
@@ -444,7 +445,8 @@ func TestAtomicSave(t *testing.T) {
 }
 
 // LoadEnv reads back what ExportEnv gives as the same values; a value with no
-// such text, a table, a list element holding a comma or an empty text, is left out
+// such text, a table, a list element holding a comma or an empty text, is left
+// out, as is a variable two paths share
 func TestExportEnvReadsBack(t *testing.T) {
 	type C struct {
 		Host  string            `toml:"host"`
@@ -463,6 +465,8 @@ func TestExportEnvReadsBack(t *testing.T) {
 		Pairs []string          `toml:"pairs"`
 		Note  string            `toml:"note"`
 		Same  int               `toml:"same"`
+		Dash  string            `toml:"a-b"`
+		Under string            `toml:"a_b"`
 	}
 	_, network, _ := net.ParseCIDR("10.0.0.0/8")
 	endpoint, _ := url.Parse("https://example.com/a?b=c")
@@ -471,11 +475,11 @@ func TestExportEnvReadsBack(t *testing.T) {
 	for path, value := range map[string]any{"host": "h", "port": 9090, "on": true, "ratio": 0.1,
 		"wait": "90s", "when": "2026-01-02T03:04:05.000000006Z", "ip": "::1", "net": *network,
 		"url": *endpoint, "tags": []string{"a", "b"}, "ids": [2]int{7, 8}, "key": []byte{1, 255},
-		"meta": map[string]string{"k": "v"}, "pairs": []string{"a,b"}, "note": "", "same": 0} {
+		"meta": map[string]string{"k": "v"}, "pairs": []string{"a,b"}, "note": "", "same": 0, "a-b": "d", "a_b": "u"} {
 		mustNoError(t, c.Set(path, value))
 	}
 	exports := c.ExportEnv("RB_")
-	for _, name := range []string{"RB_META", "RB_PAIRS", "RB_NOTE", "RB_SAME"} {
+	for _, name := range []string{"RB_META", "RB_PAIRS", "RB_NOTE", "RB_SAME", "RB_A_B"} {
 		if text, ok := exports[name]; ok {
 			t.Errorf("exported %s = %q", name, text)
 		}
@@ -492,7 +496,7 @@ func TestExportEnvReadsBack(t *testing.T) {
 	if len(got.Meta) != 0 || len(got.Pairs) != 0 || got.Note != "x" {
 		t.Fatalf("a value left out was read back: %+v", got)
 	}
-	got.Meta, got.Pairs, want.Meta, want.Pairs, want.Note = nil, nil, nil, nil, "x"
+	got.Meta, got.Pairs, want.Meta, want.Pairs, want.Note, want.Dash, want.Under = nil, nil, nil, nil, "x", "", ""
 	if !reflect.DeepEqual(got, want) {
 		t.Fatalf("read back %+v, want %+v (exports %q)", got, want, exports)
 	}
@@ -792,6 +796,23 @@ func TestFailedPersistStoresNothingAndKeepsAllPending(t *testing.T) {
 	if key, ok := errors.AsType[*KeyError](c.Persist(m)); !ok || key.Path != "twice" || !errors.Is(c.Persist(m), ErrFileFormat) || m.stores != stores {
 		t.Errorf("a value no file can hold: %v", c.Persist(m))
 	}
+	// An unsigned value is written up to the TOML integer range; past it, it is one to
+	// every writer, a save's text starting with the file, and never echoed
+	mustNoError(t, c.Unregister("twice"))
+	mustNoError(t, c.Register("big", uint64(0)))
+	mustNoError(t, c.Set("big", uint64(1<<63-1)))
+	path := filepath.Join(t.TempDir(), "c.toml")
+	mustNoError(t, c.SaveSource(path, SourceRuntime))
+	if got, _ := os.ReadFile(path); !strings.Contains(string(got), "big = 9223372036854775807\n") {
+		t.Errorf("the largest TOML integer saved as %q", got)
+	}
+	mustNoError(t, c.Set("big", uint64(1<<63)))
+	for name, err := range map[string]error{"Persist": c.Persist(m), "Persist to the file": c.Persist(FileStore{Path: path}), "Save": c.Save(path), "SaveSource": c.SaveSource(path, SourceRuntime), "Dump": c.Dump()} {
+		placed := name == "Persist" || name == "Dump" || strings.HasPrefix(fmt.Sprint(err), `config file "`+path+`": big: `)
+		if key, ok := errors.AsType[*KeyError](err); !ok || key.Path != "big" || !errors.Is(err, ErrFileFormat) || !placed || strings.Contains(fmt.Sprint(err), "922337") {
+			t.Errorf("%s of an unsigned value past int64: %v", name, err)
+		}
+	}
 }
 
 // A document is judged by its types and the validators alone, over the
@@ -840,8 +861,8 @@ func TestPersistUnmarksOnlyWhatDidNotMove(t *testing.T) {
 	}
 }
 
-// Past the edit budget, edits times the document's size, Upgrade, Persist and
-// Save refuse at once instead of having toml parse the document that often
+// Past the edit budget, toml's parses and finds of the document, Upgrade, Persist
+// and Save refuse at once instead of running long; an edit within it is made
 func TestEditBudgetRefusesInsteadOfRunningLong(t *testing.T) {
 	const keys = 80
 	var doc strings.Builder
@@ -868,6 +889,102 @@ func TestEditBudgetRefusesInsteadOfRunningLong(t *testing.T) {
 	}
 	if held, _ := os.ReadFile(path); string(held) != doc.String() {
 		t.Error("a refused edit wrote the file")
+	}
+	// A list's tables that read the same cost nothing, a nil field being no key: one
+	// port of 300 tables is written
+	type route struct {
+		Name string `toml:"name"`
+		Port int    `toml:"port"`
+		Opt  *int   `toml:"opt"`
+	}
+	l, list := New(), filepath.Join(t.TempDir(), "l.toml")
+	mustNoError(t, l.Register("routes", []route{}))
+	var routes []route
+	var text strings.Builder
+	for i := range 300 {
+		routes = append(routes, route{fmt.Sprintf("%08000d", i), i, nil})
+		fmt.Fprintf(&text, "[[routes]]\nname = %q\nport = %d\n\n", routes[i].Name, i)
+	}
+	writeTestFile(t, list, []byte(text.String()), 0600)
+	mustNoError(t, l.LoadFile(list))
+	routes[150].Port = 9
+	mustNoError(t, l.Set("routes", routes))
+	if err := l.Persist(FileStore{Path: list}); err != nil {
+		t.Errorf("one port of 300 tables: %v", err)
+	}
+	if got, _ := os.ReadFile(list); string(got) != strings.Replace(text.String(), "port = 150\n", "port = 9\n", 1) {
+		t.Errorf("one port of 300 tables wrote\n%s", got)
+	}
+	// Each costs past the budget, the costliest path named: 80 keys of a table dropped
+	// over 1 MiB; 12000 keys of a map walked to, one value changed; 2000 keys added to a
+	// held table, each a parse of the text as it grows, or 200 after a 1 MiB each beside a
+	// macro, which toml writes first; 24 tables over 1 MiB, each parsed again, a value written and a
+	// table added in it; 2990 of 3000 tables dropped, each a parse
+	type part struct {
+		K int     `toml:"k"`
+		L []route `toml:"l"`
+	}
+	big, labels, parts := map[string]string{}, map[string]string{}, map[string]any{}
+	macro, plain, kept := map[string]string{"macro": "x"}, map[string]string{}, []route(nil)
+	var metaText, bigText, partsText, routesText strings.Builder
+	metaText.WriteString(doc.String() + "[meta]\n")
+	for i := range keys {
+		fmt.Fprintf(&metaText, "k%d = \"v\"\n", i)
+	}
+	for i := range 12000 {
+		big[fmt.Sprint("k", i)] = "v"
+		fmt.Fprintf(&bigText, "k%d = \"v\"\n", i)
+	}
+	big["k0"] = "changed"
+	for i := range 2000 {
+		labels[fmt.Sprint("l", i)] = strings.Repeat("x", 40)
+	}
+	for i := range 200 {
+		macro[fmt.Sprint("a", i)], plain[fmt.Sprint("a", i)] = "x", "x"
+	}
+	macro["each"], plain["each"] = strings.Repeat("x", 1<<20), strings.Repeat("x", 1<<20)
+	partsText.WriteString(doc.String())
+	for i := range 24 {
+		parts[fmt.Sprintf("t%02d", i)] = part{2, []route{{Name: "a"}, {Name: "b"}}}
+		fmt.Fprintf(&partsText, "[t%02d]\nk = 1\n\n[[t%02d.l]]\nname = \"a\"\nport = 0\n\n", i, i)
+	}
+	for i := range 3000 {
+		fmt.Fprintf(&routesText, "[[routes]]\nname = \"%d\"\nport = %d\n\n", i, i)
+		if i < 10 {
+			kept = append(kept, route{fmt.Sprint(i), i, nil})
+		}
+	}
+	persist := func(held string, values map[string]any) (time.Duration, string, error) {
+		r, file := New(), filepath.Join(t.TempDir(), "r.toml")
+		writeTestFile(t, file, []byte(held), 0600)
+		for path, value := range values {
+			mustNoError(t, r.Register(path, value))
+		}
+		mustNoError(t, r.LoadFile(file))
+		mustNoError(t, r.SetAll(SourceRuntime, values))
+		start := time.Now()
+		err := r.Persist(FileStore{Path: file})
+		after, _ := os.ReadFile(file)
+		return time.Since(start), string(after), err
+	}
+	for _, tc := range []struct {
+		held, costliest string
+		values          map[string]any
+	}{
+		{metaText.String(), "meta", map[string]any{"meta": map[string]string{"mine": "1"}}},
+		{"[big]\n" + bigText.String(), "big", map[string]any{"big": big}},
+		{"[labels]\nl0 = \"x\"\n", "labels", map[string]any{"a": 1, "labels": labels}},
+		{"[labels]\nl0 = \"x\"\n", "labels", map[string]any{"labels": macro}},
+		{partsText.String(), "", parts}, // as costly each
+		{routesText.String(), "routes", map[string]any{"routes": kept}},
+	} {
+		if took, after, err := persist(tc.held, tc.values); !strings.HasSuffix(fmt.Sprint(err), tc.costliest+": the document needs more edits than its size allows") || took > time.Second || after != tc.held {
+			t.Errorf("%v past the budget: %v in %v", slices.Sorted(maps.Keys(tc.values)), err, took)
+		}
+	}
+	// Without a macro, toml writes each in its sorted place, after the 200: made
+	if _, _, err := persist("[labels]\nl0 = \"x\"\n", map[string]any{"labels": plain}); err != nil {
+		t.Errorf("200 keys, then a 1 MiB each: %v", err)
 	}
 }
 

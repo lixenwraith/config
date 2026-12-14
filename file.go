@@ -38,8 +38,10 @@ type Store interface {
 var updating sync.Mutex
 
 // Update replaces s's document with edit's result: under s's lock when it offers
-// one, it loads the document, old being nil when s holds nothing, and stores the
-// result only when it differs from old. edit must not call Update.
+// one, it loads the document (old, nil when s holds nothing) and stores the result
+// only when it differs, a FileStore's only over the file it loaded. One runs at a
+// time in the process: edit, s's methods or a Persist's or WriteUpgrade's validators
+// calling Update, Save, SaveSource, Persist or WriteUpgrade of any Config wait for good.
 func Update(s Store, edit func(old []byte) ([]byte, error)) error {
 	updating.Lock()
 	defer updating.Unlock()
@@ -50,7 +52,22 @@ func Update(s Store, edit func(old []byte) ([]byte, error)) error {
 		}
 		defer unlock()
 	}
-	old, err := s.Load()
+	load, store := s.Load, s.Store
+	if f, ok := fileOf(s); ok {
+		// A link re-pointed between the load and the store would carry one file's text,
+		// edited, into another
+		var loaded fs.FileInfo
+		load = func() ([]byte, error) {
+			snapshot, err := f.read(context.Background())
+			if err != nil {
+				return nil, err
+			}
+			loaded = snapshot.info
+			return snapshot.data, nil
+		}
+		store = func(data []byte) error { return f.store(data, &loaded) }
+	}
+	old, err := load()
 	if errors.Is(err, ErrConfigNotFound) {
 		old, err = nil, nil
 	}
@@ -61,7 +78,7 @@ func Update(s Store, edit func(old []byte) ([]byte, error)) error {
 	if err != nil || old == nil && data == nil || old != nil && bytes.Equal(old, data) {
 		return err
 	}
-	return s.Store(data)
+	return store(data)
 }
 
 // FileStore is the TOML file at Path, read and written under Security's checks.
@@ -192,112 +209,436 @@ func openConfig(path string) (*os.File, error) {
 	return os.OpenFile(path, os.O_RDONLY|openNonBlock, 0)
 }
 
-// maxLinks bounds the links a store follows from Path to its file
-const maxLinks = 8
+// maxLinks bounds the links a store follows on Path, on the way and to its file,
+// as Linux bounds a path's
+const maxLinks = 40
 
-// target follows the links at Path to the file a store replaces: the directory
-// that holds it, its name there, what stands there, nil for nothing yet, and
-// the links passed on the way. A link to nothing is refused.
-func (f FileStore) target() (dir, name string, held fs.FileInfo, links []fs.FileInfo, err error) {
+var (
+	errLinkOwner   = errors.New("a link and what it names belong to different users")
+	errLinkPlaced  = errors.New("a link in a directory another user may change")
+	errLinkNowhere = wrapError(ErrFileAccess, errors.New("the link names no file"))
+)
+
+func linkError(path string, why error) error {
+	return wrapError(ErrFileOwner, &fs.PathError{Op: "follow", Path: path, Err: why})
+}
+
+// trusted is an owner a store takes at its word: root, the writer, or none the
+// host tells
+func trusted(info fs.FileInfo) bool {
+	uid, _, ok := owner(info)
+	return !ok || uid == 0 || int(uid) == os.Geteuid()
+}
+
+// holds says no user but root and the writer can change what a name in dir
+// names, info standing there now (nil for nothing): dir is theirs and no other
+// may write it, or it is sticky and the name theirs and no link, which another
+// name may share. A group's write is another user's but for a writer, not root,
+// whose own group the directory's is: that group is often its alone.
+func holds(dir, info fs.FileInfo) bool {
+	_, gid, ok := owner(dir)
+	if !ok {
+		return true
+	}
+	others := fs.FileMode(0o022)
+	if os.Geteuid() != 0 && int(gid) == os.Getegid() {
+		others = 0o002
+	}
+	switch {
+	case !trusted(dir):
+		return false
+	case dir.Mode()&others == 0:
+		return true
+	}
+	return dir.Mode()&fs.ModeSticky != 0 && info != nil && trusted(info) && info.Mode()&fs.ModeSymlink == 0
+}
+
+// dirAt is a directory a store's walk reached: by its path while each directory
+// above holds the name walked, else held open, so that none swapped in after its
+// check is used
+type dirAt struct {
+	root *os.Root // nil while the path is enough
+	path string   // as walked
+	info fs.FileInfo
+}
+
+// onTheWay is what stands at a directory's path on a store's way: the walk reads
+// the links itself where the host tells their owners, else the system does
+func onTheWay(path string) (fs.FileInfo, error) {
+	if walkLinks {
+		return os.Lstat(path)
+	}
+	return os.Stat(path)
+}
+
+// begin is the directory at path, where a walk begins or climbs to; a host
+// that tells no owner needs nothing of it, and WASI tells nothing of "/"
+func begin(path string) (dirAt, error) {
+	d := dirAt{path: path}
+	info, err := onTheWay(path)
+	if err != nil && walkLinks {
+		return dirAt{}, d.failed("lstat", "", err)
+	}
+	d.info = info
+	return d, nil
+}
+
+// up is the directory above d by its path, which is free of links: the text is
+// where the system climbs. Climbing above where the walk began, one another user
+// may move d out of is held open at once, and so is any above a directory held,
+// whose text goes through what did not hold; one byPath passes is not.
+func (d dirAt) up() (dirAt, error) {
+	up, err := begin(filepath.Join(d.path, ".."))
+	if err != nil || filepath.Base(up.path) != ".." || d.root == nil && holds(up.info, d.info) {
+		return up, err
+	}
+	held, err := up.at()
+	if byPath(err) {
+		return up, nil
+	}
+	return held, err
+}
+
+// byPath says the walk goes on by the path through a directory it may not open:
+// never root's, whose write a swap there could send anywhere
+func byPath(err error) bool { return errors.Is(err, fs.ErrPermission) && os.Geteuid() != 0 }
+
+func (d dirAt) join(name string) string { return filepath.Join(d.path, name) }
+
+func (d dirAt) close() {
+	if d.root != nil {
+		d.root.Close()
+	}
+}
+
+// lstat is what stands at name in d, on the way as onTheWay reads it
+func (d dirAt) lstat(name string, last bool) (fs.FileInfo, error) {
+	switch {
+	case d.root != nil:
+		return d.root.Lstat(name)
+	case last:
+		return os.Lstat(d.join(name))
+	}
+	return onTheWay(d.join(name))
+}
+
+func (d dirAt) readlink(name string) (string, error) {
+	if d.root != nil {
+		return d.root.Readlink(name)
+	}
+	return os.Readlink(d.join(name))
+}
+
+func (d dirAt) mkdir(name string) error {
+	if d.root != nil {
+		return d.root.Mkdir(name, DirPermissions)
+	}
+	return os.Mkdir(d.join(name), DirPermissions)
+}
+
+// at holds d open where its path leads, the directory seen there: on Unix "/."
+// opens neither a FIFO nor a link; elsewhere a "\\?\" path would keep the "."
+func (d dirAt) at() (dirAt, error) {
+	path := d.path
+	if walkLinks {
+		path = strings.TrimRight(path, "/") + "/."
+	}
+	root, err := os.OpenRoot(path)
+	if err != nil {
+		return dirAt{}, d.failed("open", "", err)
+	}
+	return d.held(root, "", d.info)
+}
+
+// open opens the directory d holds at name, which must be the one seen there:
+// one gone or swapped since, which os.Root may find escaping it, is errMoved
+func (d dirAt) open(name string, seen fs.FileInfo) (dirAt, error) {
+	root, err := d.root.OpenRoot(name + "/.")
+	if err == nil {
+		return d.held(root, name, seen)
+	}
+	if now, e := d.root.Lstat(name); errors.Is(e, fs.ErrNotExist) || e == nil && !os.SameFile(now, seen) {
+		return dirAt{}, errMoved
+	}
+	return dirAt{}, d.failed("open", name, err)
+}
+
+// held is root, opened at name in d, when it is the directory seen there
+func (d dirAt) held(root *os.Root, name string, seen fs.FileInfo) (dirAt, error) {
+	info, err := root.Stat(".")
+	switch {
+	case err != nil:
+		err = d.failed("open", name, err)
+	case seen != nil && !os.SameFile(info, seen):
+		err = errMoved
+	default:
+		return dirAt{root, d.join(name), info}, nil
+	}
+	root.Close()
+	return dirAt{}, err
+}
+
+// failed is err, met at name in d, naming the path as walked
+func (d dirAt) failed(op, name string, err error) error {
+	if pe, ok := errors.AsType[*fs.PathError](err); ok {
+		err = pe.Err
+	}
+	return wrapError(ErrFileAccess, &fs.PathError{Op: op, Path: d.join(name), Err: err})
+}
+
+// place is where a store's file goes: file, in the directory held open, or,
+// for Writable, the nearest directory there is, those under it not made yet
+type place struct {
+	dirAt
+	file string
+	held fs.FileInfo // what stands at file, nil for nothing yet
+}
+
+func (p *place) close() {
+	if p != nil {
+		p.dirAt.close()
+	}
+}
+
+// names splits path into the directory it starts from and the names after it;
+// one ending in a separator ends in "."
+func names(path string) (from string, list []string) {
+	separator := func(r rune) bool { return r == '/' || r == filepath.Separator }
+	vol := filepath.VolumeName(path)
+	path, from = path[len(vol):], vol+"."
+	if path != "" && separator(rune(path[0])) {
+		from = vol + string(filepath.Separator)
+	}
+	if list = strings.FieldsFunc(path, separator); path != "" && separator(rune(path[len(path)-1])) {
+		list = append(list, ".")
+	}
+	return from, list
+}
+
+// target walks Path a name at a time, as the system resolves one, to where a
+// store's file goes: by the path while no other user may change a name walked,
+// else holding each directory open in the one before; each link judged where it
+// stands and against what it names. Directories it lacks are made when make asks,
+// else it stops at the first; on Unix a ".." after one is refused, as the system does.
+func (f FileStore) target(make bool) (*place, error) {
 	if err := f.climbs(); err != nil {
-		return "", "", nil, nil, err
+		return nil, err
 	}
-	for path := f.Path; ; {
-		// No path is cleaned by its text: ".." after a linked directory is the system's to read
-		dir, name = filepath.Split(path)
-		if name == "" || name == "." || name == ".." {
-			return "", "", nil, nil, wrapError(ErrFileAccess, errRegular)
+	path := f.Path
+	if !walkLinks {
+		// The Clean would drop a final separator, which names a directory
+		if _, list := names(path); len(list) == 0 || list[len(list)-1] == "." || list[len(list)-1] == ".." {
+			return nil, wrapError(ErrFileAccess, errRegular)
 		}
-		held, err = os.Lstat(path)
+		path = filepath.Clean(path) // as the host reads a "..": by the text
+	}
+	from, rest := names(path)
+	d, err := begin(from)
+	if err != nil {
+		return nil, err
+	}
+	walked := []dirAt{d} // the last is where the walk is; one alone while by path
+	release := func() {
+		for _, d := range walked {
+			d.close()
+		}
+	}
+	defer release()
+	type link struct {
+		path  string
+		by    uint32 // the user it is judged as
+		why   error  // its refusal where it names what is not by's, nil for none
+		until int    // the names left once the walk has read its text
+	}
+	var pending []link
+	named := func(what fs.FileInfo) error { // the links whose text is read, against what they name
+		for ; len(pending) > 0 && pending[len(pending)-1].until == len(rest); pending = pending[:len(pending)-1] {
+			l := pending[len(pending)-1]
+			if what == nil {
+				return errLinkNowhere
+			} else if uid, _, _ := owner(what); l.why != nil && uid != l.by {
+				return linkError(l.path, l.why)
+			}
+		}
+		return nil
+	}
+	for follows := 0; len(rest) > 0; {
+		name, d := rest[0], walked[len(walked)-1]
+		rest = rest[1:]
+		last := len(rest) == 0
 		switch {
-		case errors.Is(err, fs.ErrNotExist) && len(links) > 0:
-			return "", "", nil, nil, wrapError(ErrFileAccess, errors.New("the link names no file"))
-		case errors.Is(err, fs.ErrNotExist):
-			held, err = nil, nil
-		case err == nil && held.Mode()&fs.ModeSymlink != 0 && len(links) == maxLinks:
-			err = errors.New("too many links")
-		case err == nil && held.Mode()&fs.ModeSymlink != 0:
-			links = append(links, held)
-			next, err := os.Readlink(path)
+		case last && (name == "." || name == ".."):
+			return nil, wrapError(ErrFileAccess, errRegular)
+		case name == ".":
+		case name == ".." && len(walked) > 1:
+			d.close()
+			walked = walked[:len(walked)-1]
+		case name == "..":
+			up, err := d.up()
 			if err != nil {
-				return "", "", nil, nil, wrapError(ErrFileAccess, err)
+				return nil, err
 			}
-			if path = next; !filepath.IsAbs(next) {
-				path = dir + next
+			d.close()
+			walked[0] = up
+		default:
+			info, err := d.lstat(name, last)
+			if d.root == nil && !holds(d.info, info) {
+				// Another user may change the name: from here each directory is held open
+				if held, err := d.at(); !byPath(err) {
+					if walked[0] = held; err != nil {
+						return nil, err
+					}
+					rest = append([]string{name}, rest...)
+					continue
+				}
 			}
-			continue
+			if errors.Is(err, fs.ErrNotExist) && !last && len(pending) == 0 {
+				switch end := rest[len(rest)-1]; {
+				case end == "." || end == "..":
+					return nil, wrapError(ErrFileAccess, errRegular)
+				case slices.Contains(rest, ".."):
+					return nil, d.failed("open", name, err)
+				case !make:
+					walked = walked[:len(walked)-1]
+					return &place{dirAt: d, file: end}, nil
+				}
+				if err := f.refuses(d.path, nil); err != nil {
+					return nil, err
+				}
+				if err := d.mkdir(name); err != nil && !errors.Is(err, fs.ErrExist) {
+					return nil, d.failed("mkdir", name, err)
+				}
+				if info, err = d.lstat(name, false); errors.Is(err, fs.ErrNotExist) {
+					return nil, errMoved
+				}
+			}
+			switch {
+			case err == nil && info.Mode()&fs.ModeSymlink != 0:
+				if follows++; follows > maxLinks {
+					return nil, d.failed("follow", name, errors.New("too many links"))
+				}
+				// Root's and the writer's links stand as they are only where no other user
+				// can put one, and as that user's where one other user alone can, who could
+				// put the same; another's leads only to what it owns, from a directory held,
+				// its own or anyone's: else it may stand for a third user's choice
+				by, _, _ := owner(info)
+				of, _, _ := owner(d.info)
+				var why error
+				if !trusted(info) {
+					why = errLinkOwner
+				} else if !trusted(d.info) && d.info.Mode()&0o022 == 0 {
+					by, why = of, errLinkPlaced
+				}
+				if !holds(d.info, info) && (why == nil || !trusted(d.info) && by != of) {
+					return nil, linkError(d.join(name), errLinkPlaced)
+				}
+				text, err := d.readlink(name)
+				if err != nil {
+					return nil, d.failed("readlink", name, err)
+				}
+				pending = append(pending, link{d.join(name), by, why, len(rest)})
+				from, more := names(text)
+				if from != "." {
+					start, err := begin(from)
+					if err != nil {
+						return nil, err
+					}
+					release()
+					walked = []dirAt{start}
+				}
+				rest = append(more, rest...)
+			case errors.Is(err, fs.ErrNotExist) && len(pending) > 0:
+				return nil, errLinkNowhere
+			case last && (err == nil || errors.Is(err, fs.ErrNotExist)):
+				if d.root == nil {
+					if d, err = d.at(); err != nil {
+						return nil, err
+					}
+					walked[0] = d
+				}
+				held, err := d.root.Lstat(name)
+				if err != nil && !errors.Is(err, fs.ErrNotExist) {
+					return nil, d.failed("lstat", name, err)
+				}
+				if err := named(held); err != nil {
+					return nil, err
+				}
+				walked = walked[:len(walked)-1]
+				return &place{dirAt: d, file: name, held: held}, nil
+			case err != nil:
+				return nil, d.failed("lstat", name, err)
+			case !info.IsDir():
+				return nil, d.failed("open", name, errors.New("not a directory"))
+			case d.root == nil:
+				walked[0] = dirAt{path: d.join(name), info: info}
+			default:
+				sub, err := d.open(name, info)
+				if byPath(err) {
+					release()
+					sub, walked = dirAt{path: d.join(name), info: info}, nil
+				} else if err != nil {
+					return nil, err
+				}
+				walked = append(walked, sub)
+			}
 		}
-		if err != nil {
-			return "", "", nil, nil, wrapError(ErrFileAccess, err)
+		if err := named(walked[len(walked)-1].info); err != nil {
+			return nil, err
 		}
-		if dir == "" {
-			dir = "."
-		}
-		return dir, name, held, links, nil
 	}
+	return nil, wrapError(ErrFileAccess, errRegular)
 }
 
 var errOwnerLost = wrapError(ErrFileOwner, errors.New("the file belongs to another user, and the writer cannot leave it theirs"))
 
-// refuses says why a store may not replace held, the file its links lead to: a
-// link of another user than the file's, what is no regular file, a file no one
-// may write, another user's the writer cannot leave theirs, and what Load refuses
-func (f FileStore) refuses(held fs.FileInfo, links []fs.FileInfo) error {
+// refuses says why a store may not replace held, or make a file in dir where
+// held is nil: what is no regular file, a file no one may write, another user's
+// the writer cannot leave theirs, what Load refuses, of the new file Mode makes
+// too, and a directory the writer may not write
+func (f FileStore) refuses(dir string, held fs.FileInfo) error {
+	var err error
 	if held == nil {
-		return nil
-	}
-	uid, owned := owner(held)
-	for _, link := range links {
-		if by, _ := owner(link); owned && by != uid {
-			return wrapError(ErrFileOwner, errors.New("a link and the file it names belong to different users"))
+		if f.Security.EnforceFileOwnership {
+			err = checkFileMode(f.Mode)
+		}
+	} else {
+		uid, _, owned := owner(held)
+		switch {
+		case !held.Mode().IsRegular():
+			err = wrapError(ErrFileAccess, errRegular)
+		case held.Mode().Perm()&0o222 == 0:
+			err = wrapError(ErrFileAccess, errors.New("the file is read-only"))
+		case owned && int(uid) != os.Geteuid() && os.Geteuid() != 0:
+			err = errOwnerLost
+		case f.Security.EnforceFileOwnership:
+			err = checkFileOwner(held)
 		}
 	}
-	switch {
-	case !held.Mode().IsRegular():
-		return wrapError(ErrFileAccess, errRegular)
-	case held.Mode().Perm()&0o222 == 0:
-		return wrapError(ErrFileAccess, errors.New("the file is read-only"))
-	case owned && int(uid) != os.Geteuid() && os.Geteuid() != 0:
-		return errOwnerLost
-	case f.Security.EnforceFileOwnership:
-		return checkFileOwner(held)
+	if err == nil {
+		if err = dirWritable(dir); err != nil {
+			err = wrapError(ErrFileAccess, &fs.PathError{Op: "write", Path: dir, Err: err})
+		}
 	}
-	return nil
+	return err
 }
 
-// destination is target under every refusal Store makes before it writes: what
-// refuses names, and a directory, the nearest there is, the writer may not write
-func (f FileStore) destination() (dir, name string, held fs.FileInfo, err error) {
-	dir, name, held, links, err := f.target()
+// destination is target under every refusal Store makes before it writes
+func (f FileStore) destination(make bool) (*place, error) {
+	p, err := f.target(make)
 	if err == nil {
-		err = f.refuses(held, links)
+		err = f.refuses(p.path, p.held)
 	}
 	if err != nil {
-		return "", "", nil, err
+		p.close()
+		return nil, err
 	}
-	at := dir
-	info, err := os.Stat(at)
-	for errors.Is(err, fs.ErrNotExist) && filepath.Dir(at) != at {
-		at = filepath.Dir(at)
-		info, err = os.Stat(at)
-	}
-	if err == nil && !info.IsDir() {
-		err = fmt.Errorf("%s is not a directory", filepath.Clean(at))
-	}
-	if err == nil {
-		if err = dirWritable(at); err != nil {
-			err = &fs.PathError{Op: "write", Path: filepath.Clean(at), Err: err}
-		}
-	}
-	if err != nil {
-		return "", "", nil, wrapError(ErrFileAccess, err)
-	}
-	return dir, name, held, nil
+	return p, nil
 }
 
 // Writable reports what Store would refuse before it writes, and writes nothing
 func (f FileStore) Writable() error {
-	_, _, _, err := f.destination()
+	p, err := f.destination(false)
+	p.close()
 	return err
 }
 
@@ -309,33 +650,38 @@ func (f FileStore) Lock() (unlock func(), err error) {
 	if wait <= 0 {
 		wait = time.Second
 	}
-	dir, _, _, _, err := f.target()
+	p, err := f.destination(true)
 	if err != nil {
 		return func() {}, nil // Load and Store say what is wrong with the path
 	}
-	_ = os.MkdirAll(dir, DirPermissions)
-	return lockDir(dir, wait)
+	defer p.close()
+	return lockDir(p.root, wait)
 }
 
-// Store replaces the file whole by rename, through a link to the file it names
-// when both are one user's. A file there keeps its mode, its owner and, as far
-// as the writer may, its group; a new one gets Mode, its missing directories
-// DirPermissions. A file no one may write, another user's the writer cannot
-// leave theirs, and what Load refuses, are refused.
-func (f FileStore) Store(data []byte) error {
+// Store replaces the file whole by rename, through the links on Path, those
+// another user may have put there only to what they own. A file there keeps its
+// mode, its owner and, as far as the writer may, its group; a new one gets Mode,
+// its missing directories DirPermissions. A file no one may write, another user's
+// the writer cannot leave theirs, and what Load refuses, are refused.
+func (f FileStore) Store(data []byte) error { return f.store(data, nil) }
+
+// store is Store; given loaded, only over that file, or where none was if it is nil
+func (f FileStore) store(data []byte, loaded *fs.FileInfo) error {
 	if limit := f.Security.limit(); int64(len(data)) > limit {
 		return wrapError(ErrFileAccess, fmt.Errorf("exceeds maximum size %d", limit))
 	}
 	for try := 0; ; try++ {
-		dir, name, held, err := f.destination()
-		if err != nil {
-			return err
+		p, err := f.destination(true)
+		switch {
+		case err != nil:
+		case loaded != nil && !(p.held == nil && *loaded == nil || os.SameFile(p.held, *loaded)):
+			err = errMoved
+		default:
+			err = f.replace(p, data)
 		}
-		if err := os.MkdirAll(dir, DirPermissions); err != nil {
-			return wrapError(ErrFileAccess, err)
-		}
+		p.close()
 		// What stands there may move between the check and the write: checked again, twice
-		if err = f.replace(dir, name, held, data); err != errMoved || try == 2 {
+		if err != errMoved || try == 2 {
 			return err
 		}
 	}
@@ -343,15 +689,10 @@ func (f FileStore) Store(data []byte) error {
 
 var errMoved = wrapError(ErrFileAccess, errors.New("the file was replaced while it was checked"))
 
-// replace writes data beside name and renames it over held, which must still be
-// what stands there. The directory is opened once, so one swapped in after the
-// checks never takes the write.
-func (f FileStore) replace(dirPath, name string, held fs.FileInfo, data []byte) error {
-	dir, err := os.OpenRoot(dirPath)
-	if err != nil {
-		return wrapError(ErrFileAccess, err)
-	}
-	defer dir.Close()
+// replace writes data beside p's file and renames it over p.held, which must
+// still be what stands there, all in the directory the walk checked and opened
+func (f FileStore) replace(p *place, data []byte) error {
+	dir, name, held := p.root, p.file, p.held
 	now, err := dir.Lstat(name)
 	mode := f.Mode.Perm()
 	switch {
@@ -366,13 +707,20 @@ func (f FileStore) replace(dirPath, name string, held fs.FileInfo, data []byte) 
 	default:
 		return wrapError(ErrFileAccess, err)
 	}
+	// The temporary file's errors name its random name: the reason alone is kept
+	unnamed := func(err error) error {
+		if reason := errors.Unwrap(err); reason != nil {
+			err = reason
+		}
+		return wrapError(ErrFileAccess, err)
+	}
 	var tmp *os.File
 	temp := ""
 	for tries := 0; tmp == nil; tries++ {
 		temp = name + "." + strconv.FormatUint(rand.Uint64(), 36) + ".tmp"
 		tmp, err = dir.OpenFile(temp, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
 		if err != nil && (tries == 9 || !errors.Is(err, fs.ErrExist)) {
-			return wrapError(ErrFileAccess, err)
+			return unnamed(err)
 		}
 	}
 	defer func() {
@@ -400,7 +748,7 @@ func (f FileStore) replace(dirPath, name string, held fs.FileInfo, data []byte) 
 		return err
 	}
 	if err != nil {
-		return wrapError(ErrFileAccess, err)
+		return unnamed(err)
 	}
 	temp = ""
 	// Best effort: the rename stands, and not every host flushes a directory
@@ -436,15 +784,21 @@ func tomlName(path string) error {
 // only what hides stays escaped
 var pathText = strings.NewReplacer(`\\`, `\`, `\"`, `"`)
 
-// fileError starts a failed load's text with the file as the caller named it
+// fileError starts a failed load's or save's text with the file as the caller
+// named it
 func fileError(path string, err error) error {
-	where := `config file "` + pathText.Replace(debugText(path)) + `"`
+	where := `config file "` + nameText(path) + `"`
 	if errors.Is(err, ErrConfigNotFound) {
 		return &failure{text: where + " not found", err: err}
 	}
 	if pe, ok := errors.AsType[*os.PathError](err); ok {
-		// The os error names the file again, unquoted: its reason alone is worded
-		return &failure{text: where + ": " + pe.Err.Error(), err: err}
+		// The os error names the file again, unquoted: its reason alone is worded, but
+		// a directory or another name that failed is kept, escaped as the file is
+		text := pe.Err.Error()
+		if pe.Path != path {
+			text = pe.Op + " " + nameText(pe.Path) + ": " + text
+		}
+		return &failure{text: where + ": " + text, err: err}
 	}
 	return placed(where, err)
 }
@@ -476,6 +830,7 @@ func (c *Config) fileStore(path string) FileStore {
 // path's or a validator's refusal, start with the file a FileStore names;
 // another store's carry no place.
 func (c *Config) LoadStore(s Store) error {
+	s, generation := kept(s), c.generation()
 	root, data, err := readStore(s)
 	if err != nil && data == nil {
 		return err
@@ -485,15 +840,26 @@ func (c *Config) LoadStore(s Store) error {
 		err = c.publish(func(next *candidate) error { return next.applyFile(root, data, sum, s) })
 	}
 	if err != nil {
-		c.refuse(sum)
+		c.refuse(sum, generation)
 	}
 	return err
 }
 
+// kept is s as the file source keeps it: a FileStore by value, which its caller
+// cannot change after
+func kept(s Store) Store {
+	if file, ok := fileOf(s); ok {
+		return file
+	}
+	return s
+}
+
+var errNilStore = wrapError(ErrNotConfigured, errors.New("nil store"))
+
 // usable refuses no store at all, and a FileStore whose name says another format
 func usable(s Store) error {
-	if s == nil {
-		return wrapError(ErrNotConfigured, errors.New("nil store"))
+	if file, ok := s.(*FileStore); s == nil || ok && file == nil {
+		return errNilStore
 	}
 	if file, ok := fileOf(s); ok {
 		return storeError(s, tomlName(file.Path))
@@ -728,9 +1094,9 @@ const editBudget = 64 << 20
 
 type budget int64
 
-// spend charges edits edits of doc, and refuses them when they cost more than is left
-func (b *budget) spend(doc *toml.Document, edits int) error {
-	if *b -= budget(edits) * budget(len(doc.Bytes())); *b < 0 {
+// spend charges n bytes of parsing; past what is left it refuses them
+func (b *budget) spend(n int64) error {
+	if *b -= budget(n); *b < 0 {
 		return wrapError(ErrFileFormat, errors.New("the document needs more edits than its size allows"))
 	}
 	return nil
@@ -744,11 +1110,11 @@ func parseDocument(data []byte) (*toml.Document, error) {
 	return doc, nil
 }
 
-// Upgrade brings doc, a document of this Config's file, up to date: a key no
-// registration takes goes, a value its type or a validator refuses goes so the
-// default stands, and a key the template sets that doc lacks comes in, each
-// with its comments. It returns the text and what it did, in that order and by
-// path. A doc that does not parse, or refused with no key of its own named, fails.
+// Upgrade brings doc, a document of this Config's file, up to date, each change
+// with its comments: a key no registration takes goes, so register every path
+// first, GetTypedWithDefault's too; a value its type or a validator refuses goes,
+// the default standing; a key the template sets comes in. It returns the text and
+// the changes; a doc that does not parse, or refused with no key named, fails.
 func (c *Config) Upgrade(doc []byte) (out []byte, changes []Change, err error) {
 	c.mutex.RLock()
 	base := c.state
@@ -809,7 +1175,7 @@ func (c *Config) upgrade(base state, data []byte) ([]byte, []Change, error) {
 	if len(base.template) > 0 {
 		src, err := base.fillSource(read, &left)
 		if err == nil {
-			err = left.spend(doc, 1)
+			err = left.spend(int64(len(doc.Bytes())))
 		}
 		var keys []toml.Key
 		if err == nil {
@@ -839,15 +1205,15 @@ func (c *Config) upgrade(base state, data []byte) ([]byte, []Change, error) {
 	if err != nil {
 		return nil, nil, err
 	}
-	byPath := func(a, b Change) int { return strings.Compare(a.Path, b.Path) }
-	slices.SortFunc(reset, byPath)
-	slices.SortFunc(added, byPath)
+	pathOrder := func(a, b Change) int { return strings.Compare(a.Path, b.Path) }
+	slices.SortFunc(reset, pathOrder)
+	slices.SortFunc(added, pathOrder)
 	return slices.Clone(doc.Bytes()), slices.Concat(dropped, reset, added), nil
 }
 
 // remove deletes keys from doc, each with the comments that are its own
 func remove(doc *toml.Document, keys []toml.Key, left *budget) error {
-	err := left.spend(doc, len(keys))
+	err := left.spend(int64(len(keys)) * int64(len(doc.Bytes())))
 	for _, key := range keys {
 		if err == nil {
 			if _, err = doc.Delete(key); err != nil {
@@ -930,6 +1296,7 @@ func amend(s Store, edit func(old []byte) ([]byte, error)) error {
 // what Upgrade did. s is not written: WriteUpgrade does that. A watcher takes
 // the bytes s holds as loaded, and reloads later ones as they are, never upgraded.
 func (c *Config) LoadUpgraded(s Store) ([]Change, error) {
+	s, generation := kept(s), c.generation()
 	if err := usable(s); err != nil {
 		return nil, err
 	}
@@ -947,7 +1314,7 @@ func (c *Config) LoadUpgraded(s Store) ([]Change, error) {
 		err = c.publish(func(next *candidate) error { return next.applyFile(root, out, sum, s) })
 	}
 	if err != nil {
-		c.refuse(sum)
+		c.refuse(sum, generation)
 		return nil, err
 	}
 	return changes, nil
@@ -955,7 +1322,8 @@ func (c *Config) LoadUpgraded(s Store) ([]Change, error) {
 
 // WriteUpgrade stores s's document as Upgrade leaves it, by Update, and returns
 // what Upgrade did. With nothing to do, and in a store that holds nothing,
-// nothing is stored. No source changes: LoadUpgraded loads.
+// nothing is stored, though a FileStore's directory is made for its lock. No
+// source changes: LoadUpgraded loads.
 func (c *Config) WriteUpgrade(s Store) (changes []Change, err error) {
 	if err := usable(s); err != nil {
 		return nil, err
@@ -1001,7 +1369,7 @@ func (c *Config) Persist(s Store) error {
 	for _, path := range slices.Sorted(maps.Keys(owed)) {
 		value, err := fileForm(path, base.items[path], owed[path])
 		if err != nil {
-			return err
+			return storeError(s, err)
 		}
 		values[path] = value
 	}
@@ -1034,8 +1402,8 @@ func (c *Config) Persist(s Store) error {
 
 // edited is the text Persist, Save and SaveSource store: old, what the store
 // holds, else start, else nothing, with each of values, by path, set where the
-// text reads otherwise. No key goes, and a nil value, one with no TOML form,
-// leaves its key as it is.
+// text reads otherwise. Keys no path takes stay, but in a held list's table none
+// pairs with, and a nil value, one with no TOML form, leaves its key as it is.
 func (s *state) edited(old, start []byte, values map[string]any) ([]byte, error) {
 	text := old
 	if old == nil {
@@ -1052,29 +1420,269 @@ func (s *state) edited(old, start []byte, values map[string]any) ([]byte, error)
 	if err != nil {
 		return nil, err
 	}
-	var differ []string
+	var (
+		differ    []string
+		write     []any
+		costliest string // the path whose edits cost the most, which a refusal names
+		most      int64
+	)
+	cost := work{size: int64(len(text))}
 	for _, path := range slices.Sorted(maps.Keys(values)) {
-		if have, held := heldAt(doc.Tree(), path); values[path] != nil && !(held && reads(s.items[path], have, values[path])) {
-			differ = append(differ, path)
+		have, held := heldAt(doc.Tree(), path)
+		if values[path] == nil || held && reads(s.items[path], have, values[path]) {
+			continue
+		}
+		value := keeping(values[path], have, reflect.TypeOf(s.items[path].defaultValue), 0)
+		differ, write = append(differ, path), append(write, value)
+		// Set finds the key twice, and parses a table's text again before it starts
+		was := cost.spent
+		switch cost.charge(0, 2); have.(type) {
+		case map[string]any, []map[string]any:
+			cost.charge(1, 0)
+		}
+		if cost.set(path[strings.LastIndexByte(path, '.')+1:], have, value); cost.spent-was > most {
+			costliest, most = path, cost.spent-was
 		}
 	}
 	left := budget(editBudget)
-	if err := left.spend(doc, len(differ)); err != nil {
-		return nil, err
+	if err := left.spend(cost.spent); err != nil {
+		return nil, placed(costliest, err)
 	}
-	for _, path := range differ {
-		have, _ := heldAt(doc.Tree(), path)
-		value := keeping(values[path], have, reflect.TypeOf(s.items[path].defaultValue), 0)
-		if err := doc.Set(strings.Split(path, "."), value); err != nil {
+	for i, path := range differ {
+		if err := doc.Set(strings.Split(path, "."), write[i]); err != nil {
 			return nil, wrapError(ErrFileFormat, err)
 		}
 	}
 	return doc.Bytes(), nil
 }
 
+// work is what toml does to a text, in bytes: a parse of it whole after each
+// edit, and finds, walks of its statements to a key, each a sixteenth of a parse
+// as measured. size is the text's, grown by what each edit adds.
+type work struct{ size, spent int64 }
+
+func (w *work) charge(parses, finds int) { w.spent += int64(16*parses+finds) * w.size / 16 }
+
+// write charges toml's write of want at key over have, nil if not held: the text
+// grows by what the spelling of want adds to that of have, then is parsed
+func (w *work) write(key string, have, want any) {
+	spelled := func(v any) int64 {
+		text, _ := toml.Marshal(map[string]any{key: v})
+		return int64(len(text))
+	}
+	if w.spent <= editBudget { // past it the refusal is due whatever the size
+		w.size += max(0, spelled(want)-spelled(have))
+	}
+	w.charge(1, 0)
+}
+
+// set adds what toml's set does to make have, nil if not held, read as want at
+// key: a write for each key it writes or adds, a parse for each it drops, a nil
+// one among them, a find for each it looks up, in toml's order. A table written
+// inline costs one write.
+func (w *work) set(key string, have, want any) {
+	switch was := have.(type) {
+	case nil:
+		w.write(key, nil, want)
+	case map[string]any:
+		now, _ := want.(map[string]any)
+		for k := range was {
+			if now[k] == nil {
+				w.charge(1, 1)
+			}
+		}
+		keys := slices.Sorted(maps.Keys(now))
+		if _, ok := now["macro"]; ok { // toml writes a macro invocation's macro, then its each, first
+			lead := map[string]int{"macro": 2, "each": 1}
+			slices.SortStableFunc(keys, func(a, b string) int { return lead[b] - lead[a] })
+		}
+		for _, k := range keys {
+			if now[k] != nil {
+				w.charge(0, 1)
+				w.set(k, was[k], now[k])
+			}
+		}
+	case []map[string]any:
+		w.tables(key, was, want)
+	default:
+		if !alike(was, want) {
+			w.write(key, was, want)
+		}
+	}
+}
+
+// tables adds what toml's setTables does: a parse for each table dropped, a set
+// for each pair that reads otherwise, and one write of those added
+func (w *work) tables(key string, was []map[string]any, want any) {
+	now, _ := want.([]any)
+	var added []any
+	for _, st := range align(was, now, alignLimit) {
+		switch {
+		case st[1] < 0:
+			w.charge(1, 1)
+		case st[0] < 0:
+			added = append(added, now[st[1]])
+		case !alike(was[st[0]], now[st[1]]):
+			w.charge(0, 1)
+			w.set(key, was[st[0]], now[st[1]])
+		}
+	}
+	if added != nil {
+		w.charge(0, 1)
+		w.write(key, nil, added)
+	}
+}
+
+// alignLimit is toml's own: past that many pairs in a middle, align compares no
+// table with each other one
+const alignLimit = 1 << 12
+
+// align pairs was's tables with now's as toml's own align does, -1 for one only
+// the other has: those that read alike, then between them the kin, each by the
+// longest run of them where a middle holds at most limit pairs, and what is left
+// by its place
+func align(was []map[string]any, now []any, limit int) [][2]int {
+	steps := make([][2]int, 0, max(len(was), len(now)))
+	var pair func(i, a, j, b int, levels []func(x, y any) bool)
+	pair = func(i, a, j, b int, levels []func(x, y any) bool) {
+		if len(levels) == 0 {
+			for ; i < a && j < b; i, j = i+1, j+1 {
+				steps = append(steps, [2]int{i, j})
+			}
+			for ; i < a; i++ {
+				steps = append(steps, [2]int{i, -1})
+			}
+			for ; j < b; j++ {
+				steps = append(steps, [2]int{-1, j})
+			}
+			return
+		}
+		is := levels[0]
+		for ; i < a && j < b && is(was[i], now[j]); i, j = i+1, j+1 {
+			steps = append(steps, [2]int{i, j})
+		}
+		end := 0 // the pairs alike that close the run
+		for a-end > i && b-end > j && is(was[a-end-1], now[b-end-1]) {
+			end++
+		}
+		if x, y := was[i:a-end], now[j:b-end]; len(x) > 0 && len(y) > 0 && len(x) <= limit/len(y) {
+			r := len(y) + 1
+			run := make([]int, (len(x)+1)*r) // the most pairs alike from each pair on
+			for p := len(x) - 1; p >= 0; p-- {
+				for q := len(y) - 1; q >= 0; q-- {
+					if run[p*r+q] = max(run[(p+1)*r+q], run[p*r+q+1]); is(x[p], y[q]) {
+						run[p*r+q] = run[(p+1)*r+q+1] + 1
+					}
+				}
+			}
+			for p, q, i0, j0 := 0, 0, i, j; p < len(x) && q < len(y); {
+				switch {
+				case is(x[p], y[q]):
+					pair(i, i0+p, j, j0+q, levels[1:])
+					steps = append(steps, [2]int{i0 + p, j0 + q})
+					i, j, p, q = i0+p+1, j0+q+1, p+1, q+1
+				case run[(p+1)*r+q] >= run[p*r+q+1]:
+					p++
+				default:
+					q++
+				}
+			}
+		}
+		pair(i, a-end, j, b-end, levels[1:])
+		for ; end > 0; end-- {
+			steps = append(steps, [2]int{a - end, b - end})
+		}
+	}
+	pair(0, len(was), 0, len(now), []func(x, y any) bool{alike, kin})
+	return steps
+}
+
+// kin is toml's: two tables half the keys of the larger of which, or more, read
+// alike in both
+func kin(have, want any) bool {
+	x, ok := have.(map[string]any)
+	y, other := want.(map[string]any)
+	if !ok || !other {
+		return false
+	}
+	n := 0
+	if len(x) <= len(y) { // the smaller side: a large held table meets each wanted one
+		for k, v := range x {
+			if alike(v, y[k]) {
+				n++
+			}
+		}
+	} else {
+		for k, w := range y {
+			if alike(x[k], w) {
+				n++
+			}
+		}
+	}
+	return n > 0 && written(x, 2*n) <= 2*n && written(y, 2*n) <= 2*n
+}
+
+// written counts the keys of a table toml writes, a nil one it omits, up to one
+// past limit: the callers ask only whether it is past
+func written(m map[string]any, limit int) (n int) {
+	for _, v := range m {
+		if v != nil {
+			if n++; n > limit {
+				break
+			}
+		}
+	}
+	return n
+}
+
+// alike reports that toml reads want, as Set writes it, the same as have, a
+// value it parsed, and so writes nothing there
+func alike(have, want any) bool {
+	if now, ok := want.(map[string]any); ok {
+		was, ok := have.(map[string]any)
+		if !ok || written(now, len(was)) != len(was) {
+			return false
+		}
+		for k, v := range now {
+			if old, held := was[k]; v != nil && (!held || !alike(old, v)) {
+				return false
+			}
+		}
+		return true
+	}
+	v, h := reflect.ValueOf(want), reflect.ValueOf(have)
+	switch v.Kind() {
+	case reflect.Slice, reflect.Array:
+		if h.Kind() != reflect.Slice || h.Len() != v.Len() {
+			return false
+		}
+		for i := range v.Len() {
+			if !alike(h.Index(i).Interface(), v.Index(i).Interface()) {
+				return false
+			}
+		}
+		return true
+	case reflect.Bool:
+		return have == v.Bool()
+	case reflect.String:
+		return have == v.String()
+	case reflect.Int, reflect.Int8, reflect.Int16, reflect.Int32, reflect.Int64:
+		return have == v.Int()
+	case reflect.Uint, reflect.Uint8, reflect.Uint16, reflect.Uint32, reflect.Uint64:
+		return v.Uint() <= math.MaxInt64 && have == int64(v.Uint())
+	case reflect.Float32, reflect.Float64:
+		f, err := strconv.ParseFloat(strconv.FormatFloat(v.Float(), 'g', -1, v.Type().Bits()), 64)
+		old, ok := have.(float64)
+		return err == nil && ok && math.Float64bits(old) == math.Float64bits(f)
+	}
+	return v.IsValid() && v.Comparable() && have == want
+}
+
 // keeping is want, the value to write where a document holds have, with the
 // keys of have that t does not take, as untaken finds them, so that writing it
-// removes none. A list's tables keep theirs by place while its length stays.
+// removes none. A list's table keeps those of the held one whose taken keys read
+// the same, the one at its place first, else between two such in order those of
+// the one align pairs it with, kin where the counts differ.
 func keeping(want, have any, t reflect.Type, depth int) any {
 	for t != nil && t.Kind() == reflect.Pointer {
 		t = t.Elem()
@@ -1101,12 +1709,104 @@ func keeping(want, have any, t reflect.Type, depth int) any {
 	case reflect.Slice, reflect.Array:
 		to, ok := want.([]any)
 		from := reflect.ValueOf(have)
-		if !ok || !from.IsValid() || from.Kind() != reflect.Slice || from.Len() != len(to) {
+		if !ok || !from.IsValid() || from.Kind() != reflect.Slice {
 			return want
 		}
+		// form is a table's taken keys as a file holds them, nil for one that does not
+		// decode; text spells it one way (fmt sorts a map's keys), so tables pair by a lookup
+		form := func(v any) (any, string) {
+			out := reflect.New(t.Elem()).Elem()
+			if decodeInto(v, out, 0) != nil {
+				return nil, ""
+			}
+			plain, err := fileValue(out, 0)
+			if err != nil {
+				return nil, ""
+			}
+			return plain, fmt.Sprintf("%#v", plain)
+		}
+		was, wasText, now := make([]any, from.Len()), make([]string, from.Len()), make([]any, len(to))
+		waiting := make(map[string][]int) // by text, the held tables, in order
+		for j := range was {
+			was[j], wasText[j] = form(from.Index(j).Interface())
+			waiting[wasText[j]] = append(waiting[wasText[j]], j)
+		}
+		delete(waiting, "")
+		pair, taken := make([]int, len(to)), make([]bool, len(was)) // pair: 1 + the held table's index
+		// run is, by length, the last pair of the rising run ending lowest; back, the pair before each
+		run, back := []int(nil), make([]int, len(to))
+		for i := range to {
+			var s string
+			now[i], s = form(to[i])
+			for len(waiting[s]) > 0 && taken[waiting[s][0]] {
+				waiting[s] = waiting[s][1:]
+			}
+			if len(waiting[s]) == 0 {
+				continue
+			}
+			j := waiting[s][0]
+			if i < len(was) && !taken[i] && wasText[i] == s {
+				j = i // of tables that read the same, the one at its place
+			}
+			pair[i], taken[j] = j+1, true
+			k, _ := slices.BinarySearchFunc(run, pair[i], func(r, j int) int { return pair[r] - j })
+			if back[i] = -1; k > 0 {
+				back[i] = run[k-1]
+			}
+			if k == len(run) {
+				run = append(run, i)
+			} else {
+				run[k] = i
+			}
+		}
+		// toml keeps a table's text where the order holds: between two pairs of the longest
+		// run, the tables left pair as its align pairs them by their taken keys, only kin
+		// where the counts differ, a place pair there being as likely one gone beside one
+		// new. A pair off the run is a table moved, which toml writes anew, its keys its own.
+		ends, wanted, held := [][2]int{{len(to), len(was)}}, []int(nil), []int(nil)
+		for i := slices.Concat([]int{-1}, run)[len(run)]; i >= 0; i = back[i] {
+			ends = append(ends, [2]int{i, pair[i] - 1})
+		}
+		ends = append(ends, [2]int{-1, -1})
+		for k := 1; k < len(ends); k++ {
+			wanted, held = wanted[:0], held[:0]
+			for i := ends[k][0] + 1; i < ends[k-1][0]; i++ {
+				if pair[i] == 0 {
+					wanted = append(wanted, i)
+				}
+			}
+			for j := ends[k][1] + 1; j < ends[k-1][1]; j++ {
+				if !taken[j] {
+					held = append(held, j)
+				}
+			}
+			x, y, keys := make([]map[string]any, len(held)), make([]any, len(wanted)), 0
+			for n, j := range held {
+				x[n], _ = was[j].(map[string]any)
+				keys += len(x[n])
+			}
+			for n, i := range wanted {
+				y[n] = now[i]
+				m, _ := y[n].(map[string]any)
+				keys += len(m)
+			}
+			// align's longest run walks each table once per table of the other side: past
+			// a bound the gap pairs by the runs at either end and by place alone
+			limit := alignLimit
+			if keys > alignLimit<<6/max(len(x), len(y), 1) {
+				limit = 0
+			}
+			for _, st := range align(x, y, limit) {
+				if st[0] >= 0 && st[1] >= 0 && (len(x) == len(y) || kin(x[st[0]], y[st[1]])) {
+					pair[wanted[st[1]]] = held[st[0]] + 1
+				}
+			}
+		}
 		out := slices.Clone(to)
-		for i := range out {
-			out[i] = keeping(to[i], from.Index(i).Interface(), t.Elem(), depth+1)
+		for i, j := range pair {
+			if j > 0 {
+				out[i] = keeping(to[i], from.Index(j-1).Interface(), t.Elem(), depth+1)
+			}
 		}
 		return out
 	}
@@ -1141,9 +1841,9 @@ func reads(item configItem, have, want any) bool {
 
 // Save sets each registered path's effective value, in its default's type, in
 // the TOML file at path. It edits the text the file holds now: comments, layout,
-// keys no path takes and values that read the same stay as written. A file not
-// there starts as the template, else holds the values alone. A file that does
-// not parse, or that its own load would refuse, is never written.
+// values that read the same and keys no path takes, but in a list's table none
+// pairs with, stay as written. A file not there starts as the template, else holds
+// the values alone. What does not parse, or what the store refuses, is never written.
 func (c *Config) Save(path string) error { return c.save(path, "") }
 
 // SaveSource is Save of the values source holds, into a file that never starts
@@ -1167,7 +1867,7 @@ func (c *Config) save(path string, source Source) error {
 	c.mutex.RUnlock()
 	saved, err := base.saved(source)
 	if err != nil {
-		return err
+		return storeError(file, err)
 	}
 	start := base.template
 	if source != "" {
@@ -1308,7 +2008,10 @@ func fileValue(v reflect.Value, depth int) (any, error) {
 			out[i] = value
 		}
 		return out, nil
-	default:
-		return v.Interface(), nil
+	case reflect.Uint, reflect.Uint64, reflect.Uintptr:
+		if v.Uint() > math.MaxInt64 {
+			return nil, errors.New("exceeds the TOML integer range")
+		}
 	}
+	return v.Interface(), nil
 }

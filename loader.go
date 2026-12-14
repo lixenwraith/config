@@ -90,7 +90,8 @@ func validSource(source Source) bool {
 // LoadEnv replaces the environment source with the variables set now and keeps
 // prefix as the Config's own; without one, and without a custom transform, only
 // the paths with a variable of their own are read. Its errors match ErrEnvParse
-// and, but for a required path's or a validator's refusal, name the variable.
+// and, but for a required path's or a validator's refusal, name the variable or
+// the whitelist's path.
 func (c *Config) LoadEnv(prefix string) error {
 	opts, items := c.envOptions(prefix)
 	opts.EnvPrefix = prefix // none is a prefix too: this load reads by it, and keeps it
@@ -131,18 +132,18 @@ func (c *Config) DiscoverEnv(prefix string) map[string]string {
 
 // ExportEnv gives each effective value that differs from its default as the
 // variable LoadEnv reads, under prefix or else the Config's own, and the text it
-// reads back; a value without one, as a table, is left out
+// reads back; a value without one, as a table, is left out, as is a variable two
+// paths share, which LoadEnv refuses
 func (c *Config) ExportEnv(prefix string) map[string]string {
 	opts, items := c.envOptions(prefix)
-	texts := make(map[string]string)
-	for path, item := range items {
-		if text, ok := envText(item); ok {
-			texts[path] = text
-		}
+	names := envNames(opts, items)
+	readers := make(map[string]int, len(names))
+	for _, name := range names {
+		readers[name]++
 	}
 	exports := make(map[string]string)
-	for path, name := range envNames(opts, items) {
-		if text, ok := texts[path]; ok {
+	for path, name := range names {
+		if text, ok := envText(items[path]); ok && readers[name] == 1 {
 			exports[name] = text
 		}
 	}
@@ -187,14 +188,14 @@ type envRead struct {
 	unknown []string          // the variables set under the prefix that no path reads
 }
 
-func (e envRead) name(path string) string { return e.names[path] }
+func (e envRead) name(path string) string { return nameText(e.names[path]) }
 
 // loadEnv makes what env found the environment source
 func (n *candidate) loadEnv(env envRead) error {
 	if err := n.replaceSource(SourceEnv, env.values); err != nil {
 		return err
 	}
-	n.setUnknown(SourceEnv, env.unknown)
+	n.setUnknown(SourceEnv, slices.DeleteFunc(env.unknown, func(name string) bool { return name == n.envVar }))
 	return nil
 }
 
@@ -212,7 +213,7 @@ func readEnv(opts LoadOptions, items map[string]configItem) (envRead, error) {
 		name := env.names[path]
 		if value, set := lookupEnv(name); set {
 			if other, dup := byVar[name]; dup {
-				return env, wrapError(ErrEnvParse, fmt.Errorf("%s would set both %s and %s", name, other, path))
+				return env, wrapError(ErrInvalidPath, fmt.Errorf("%s would set both %s and %s", nameText(name), other, path))
 			}
 			byVar[name] = path
 			env.values[path] = value
@@ -343,7 +344,7 @@ func (n *candidate) parseArgs(args []string) (values map[string]any, unknown, wo
 		}
 		key, text, hasText := strings.Cut(key, "=")
 		if err := validatePath(key); err != nil {
-			return nil, nil, nil, placed("--"+debugText(key), err)
+			return nil, nil, nil, placed("--"+nameText(key), err)
 		}
 		item, registered := n.items[key]
 		switch {
@@ -361,7 +362,7 @@ func (n *candidate) parseArgs(args []string) (values map[string]any, unknown, wo
 	// After the last repeat won: a bare key is the bool true, which only a switch takes
 	for _, key := range slices.Sorted(maps.Keys(values)) {
 		if values[key] == true && !isSwitch(n.items[key]) {
-			return nil, nil, nil, wrapError(ErrCLIParse, fmt.Errorf("--%s needs a value", key))
+			return nil, nil, nil, wrapError(ErrTypeMismatch, fmt.Errorf("--%s needs a value", key))
 		}
 	}
 	return values, slices.Sorted(maps.Keys(untaken)), words, nil

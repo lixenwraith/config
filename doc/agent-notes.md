@@ -26,6 +26,9 @@ What earlier agents learned that neither `AGENTS.md` nor the docs state.
   are quadratic in a hostile document; the edit budget (64 MiB of parsing) is the
   bound, and a call that spends it whole takes 0.6 to 3.5 s. Count edits before
   adding one to those paths.
+- file.go's `align`, `kin`, `alike` and `work` mirror toml v0.10.1's pairing of a
+  list's tables and what its edits cost; a toml bump re-checks them against its
+  `align`, `kin`, `same`, `order`, `setTable` and `setTables`.
 - The ownership rules differ for root. Run the tests both ways from a root shell:
   `go test -c -o <dir>/config.test .`, then, in a directory uid 65534 can enter,
   `TMPDIR=<dir>/tmp HOME=<dir>/tmp setpriv --reuid 65534 --regid 65534
@@ -33,6 +36,17 @@ What earlier agents learned that neither `AGENTS.md` nor the docs state.
 - The two-process tests (TestUpdateLosesNoWriteBetweenProcesses and its
   neighbors) run the test binary again as the other writer, and skip on a host
   that locks no directory.
+- FileStore's walk (`target`) goes by the path while only root and the writer can
+  change the names on it (`holds`), and from the first directory another user can,
+  opens each directory inside the one before (`os.Root`, `name + "/."`, SameFile
+  against its Lstat): there a walk by text writes, after a swap between two calls,
+  in another directory, which a SameFile on the last cannot tell. A climb above a
+  held directory is held too (its text goes back through the cwd); a directory a
+  writer but root may not read is walked by text (todo.md). The three-user rules
+  run only as root (TestStoreKeepsToOneOwner), the group rule as a writer but root
+  through holds() on a stand-in FileInfo. A race shows only in a probe: strace's
+  `-e inject=<syscall>:delay_enter=2s` holds the window while the other user's
+  `setpriv --reuid` process swaps names, or a loop does.
 - Discovery tests isolate HOME, XDG_CONFIG_HOME, XDG_CONFIG_DIRS and
   XDGSystemPaths (isolateDiscovery) and name the app `zzdisc`, so the host's own
   `/etc` never matches. A FIFO in a test comes from the mkfifo helper, which

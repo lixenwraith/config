@@ -40,8 +40,12 @@ type Store interface {
   Builder. Errors of a store that is no FileStore carry no place.
 - `Update(s, edit)` owns a read-modify-write: one at a time in the process, under
   s's lock when it offers one, it loads (`old` is nil when s holds nothing), calls
-  `edit(old)` and stores the result only when it differs from old. No Config lock
-  is held meanwhile, so a store may read its Config. `edit` must not call Update.
+  `edit(old)` and stores the result only when it differs from old; a FileStore's
+  fails on a file made, replaced or removed between the read and the write (`the
+  file was replaced while it was checked`). No Config lock is held meanwhile, so a
+  store may read its Config. `edit`, the store's own methods and the validators
+  `Persist` and `WriteUpgrade` run must not call `Update`, nor `Save`,
+  `SaveSource`, `Persist` or `WriteUpgrade` of any Config: that waits for good.
 - `Persist`, `WriteUpgrade` and `Save` write through Update
   ([documents](document.md)).
 
@@ -58,19 +62,42 @@ writer.
   over the file and syncs the directory. A file there keeps its mode, its owner
   and, as far as the writer may, its group; a new one gets `Mode`, 0600 when zero,
   and missing directories are made 0755.
-- `Store` writes the file a link names and leaves the link, but only when every
-  link and the file have one owner, else `ErrFileOwner`. It refuses a link to
-  nothing, what is no regular file, a file no one may write, a directory the
-  writer may not write, another user's file the writer cannot leave its owner's,
-  data over the size limit and every path its Load refuses.
+- `Store` writes the file a link names and leaves the link. It walks the path a
+  name at a time, as the system resolves it, and writes in the directory reached:
+  - Where only root and the writer may change a name (their directory no other
+    user may write, or a sticky one and a name of theirs that is no link), it goes
+    by the path and follows their links.
+  - From the first directory another user may change, it holds each directory
+    open in the one before, so none swapped in after its check is used. There it
+    follows only that user's links, root's and the writer's as that user's where
+    that user alone may change a name (Android's /data/user/0), and anyone's but
+    root's and the writer's where anyone may write.
+  - Through a directory it may not read, a writer but root goes on by the path,
+    judging each link as it reads it: there a swap by that directory's owner, or by
+    one who may change a name above it, can send the write into any directory the
+    writer may write, under the file's name. Root is refused there. The file's
+    directory needs read permission.
+  - A link of another user leads only to what that user owns. A link refused is
+    `ErrFileOwner`, naming it.
+  - A group that may write a directory counts as another user, but for a writer,
+    not root, whose own group it is.
+  - On Windows and other hosts without Unix owners the system resolves the links
+    on the way, junctions too, and the file's link is followed: no owner is judged,
+    and a `..` climbs by the text, as the host reads it. Under Node.js a `..` after
+    a link names another file than a load reads: give such a path without the link.
+  - It refuses a link to nothing or past 40 links, on Unix a `..` after a
+    directory not made yet (making none), what is no regular file, a file no one
+    may write, a directory the writer may not write, another user's file the writer
+    cannot leave its owner's, data over the size limit and every path its Load
+    refuses.
 - `Writable()` reports each refusal Store makes before it writes, and writes
   nothing.
-- `Lock` takes an exclusive lock on the file's directory, making it first, trying
-  every 10 ms up to `LockWait` (a second when zero), then fails with
-  `ErrStoreBusy`. The lock is the system's advisory directory lock on Linux,
-  macOS and the BSDs: it holds between processes that update through config.
-  Elsewhere, and on a file system without it, an update goes on unlocked, guarded
-  within the process alone.
+- `Lock` takes an exclusive lock on the file's directory, made first as `Store`
+  makes it (nothing is made on a path `Store` refuses), trying every 10 ms up to
+  `LockWait` (a second when zero), then fails with `ErrStoreBusy`. The lock is
+  the system's advisory directory lock on Linux, macOS and the BSDs: it holds
+  between processes that update through config. Elsewhere, and on a file system
+  without it, an update goes on unlocked, guarded within the process alone.
 
 ## Security options
 
@@ -79,7 +106,7 @@ None is on unless set, and a file named explicitly is read whoever owns it.
 - `MaxFileSize`: bytes read or written, DefaultMaxFileSize (10 MiB) when zero.
 - `EnforceFileOwnership`: on Unix, refuses a file of another user but root
   (`ErrFileOwner`) and one its group or others may write (`ErrFileMode`), for a
-  write as for a read; it fails on other platforms.
+  write as for a read, a new file's `Mode` included; it fails on other platforms.
 - `PreventPathTraversal`: reads the path text only. It refuses a relative path
   climbing through `..`, not a link or an absolute path.
 - `SetSecurityOptions` sets what the next `LoadFile` and `Save` give their file.

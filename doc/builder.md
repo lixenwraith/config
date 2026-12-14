@@ -14,8 +14,10 @@ Use it from one goroutine; a second Build on one builder is an error.
     struct's defaults
 - Sources
   - `WithFile(path)` or `WithStore(store)`: the file source, the later call
-    winning. A missing file is kept, so a watcher finds it later. A store carries
-    its own checks: beside `WithSecurityOptions` it is a Build error.
+    winning. A missing file is kept, so a watcher finds it later; one the
+    precedence leaves out is [neither read nor followed](reconfiguration.md). A
+    store carries its own checks: beside `WithSecurityOptions` it is a Build
+    error, as is a nil one.
   - `WithFileDiscovery(options)`: has Build pick the file, see below
   - `WithEnvPrefix`, `WithEnvTransform`, `WithEnvWhitelist`: the
     [environment](env.md)'s names
@@ -57,13 +59,14 @@ store; when it picks none they stand.
 1. The flag `CLIFlag` names: `--config value` or `--config=value` in the
    arguments, the last repeat winning, taken out of the command line; with
    `WithFlags`, the set's flag of that name. A flag without a value fails Build,
-   and a one-dash name needs `WithFlags`.
+   as do a one-dash name without `WithFlags` and a name the set does not define.
 2. Else the variable `EnvVar`, when set.
 3. Else the first regular file `Name` with one of `Extensions`
    (DefaultConfigExtensions when empty), a link followed, searched in
    - each of `Paths`
    - the working directory, only with `UseCurrentDir`
-   - with `UseXDG`, the directory `Name` under `os.UserConfigDir`, then, on Unix,
+   - with `UseXDG`, the directory `Name` under `os.UserConfigDir` (on Unix but
+     macOS, `$HOME/.config` when `XDG_CONFIG_HOME` is relative), then, on Unix,
      under each absolute `XDG_CONFIG_DIRS` entry, `/usr/local/etc` and `/etc`
 
 A file the flag or the variable names is `WithFile` of that path: missing, Build

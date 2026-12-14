@@ -23,12 +23,14 @@ comments included. An empty doc takes the template away, the defaults staying.
 nothing and changes no source.
 
 - `ChangeDropped`: a key no registration takes goes, with its comments; an unknown
-  table is named once.
+  table is named once. Register every path first, one `GetTypedWithDefault`
+  registers included, or its key goes.
 - `ChangeReset`: a value its type or a validator refuses goes, so the default
   stands; Err is the reason alone. The validators judge the document's values over
-  the defaults, and each `*KeyError` they return resets the paths equal to, under
-  or above its Path, until they pass. A refusal that names no held path fails
-  Upgrade with that error.
+  the defaults alone, and each `*KeyError` they return resets the paths equal to,
+  under or above its Path, until they pass; a refusal that names no held path
+  fails Upgrade with that error. So a validator that needs another source's value
+  fails `Persist`, and, naming the path, has `WriteUpgrade` remove it from the file.
 - `ChangeAdded`: a key the template sets and the document lacked comes in where
   the template has it, with its comments. A table held by one registered path (a
   map) is the document's whole value and is not filled; an array of tables never
@@ -39,8 +41,9 @@ nothing and changes no source.
 `LoadUpgraded(store)` loads the store's document as Upgrade leaves it and returns
 the changes; the store is not written, and one that holds nothing is the not-found
 error. `WriteUpgrade(store)` stores the upgraded document by `Update` and loads
-nothing; with no change, or a store that holds nothing, nothing is stored. A
-watcher reloads a file as written, never upgraded.
+nothing; with no change, or a store that holds nothing, nothing is stored, though
+a `FileStore`'s directory is made for its lock. A watcher reloads a file as
+written, never upgraded.
 
 ## Persist
 
@@ -69,7 +72,7 @@ watcher reloads a file as written, never upgraded.
 in the file at path; `SaveSource(path, source)` the values one source holds.
 
 - Both edit the text the destination holds now: comments, layout, keys no path
-  takes and values that read the same stay as written. No key is removed.
+  takes and values that read the same stay as written, a list's tables as below.
 - A file not there starts as the template (Save alone), else holds the values as
   toml lays them out.
 - A destination that does not parse is refused, not replaced (`ErrDecode`), as is
@@ -80,6 +83,21 @@ in the file at path; `SaveSource(path, source)` the values one source holds.
 - Save writes the command line's and the environment's values into the file;
   `Persist` is the call that keeps them out.
 
-Persist and Save on one Config run one at a time. toml reparses the text per
-edit, so a call whose edits times the document's length pass 64 MiB fails with
-`ErrFileFormat` instead of running for minutes.
+Persist and Save on one Config run one at a time, and both edit a list of tables
+thus:
+
+- A table keeps the keys no path takes of the held one whose values read the
+  same, the one at its place first; else, between two such in order, of the one
+  toml pairs it with, only one sharing half its values where the counts differ,
+  and with no longest run where those tables' keys, times the larger count, pass
+  262144. A held table none pairs with goes with its own.
+- toml writes no nil field. It keeps a held table's text and comments for the
+  table it pairs it with, in order: those that read the same at either end, their
+  longest run between while held times wanted is at most 4096, likewise those
+  sharing half their values, the rest by place, which keeps only the held one's
+  comments where the counts differ. A table moved is written anew.
+- toml parses the whole text again, as its edits grow it, for each key it
+  writes, adds or drops, each table it drops and once for those it adds, and
+  walks it, a sixteenth of a parse, for each key of a table it sets. A call past
+  64 MiB of parsing fails with `ErrFileFormat`, naming its costliest path,
+  instead of running for minutes.

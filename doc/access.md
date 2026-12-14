@@ -46,13 +46,14 @@ state kept ([validation](validator.md)).
 
 ## Conversion
 
-Raw environment and command-line values remain strings, TOML integers are int64,
-defaults keep their declared types: use typed access instead of assuming a raw
-type. Matching uses `toml` tags, then case-sensitive Go field names; a tag with
-an empty name uses the field name and `-` skips a field. Unknown input fields and
-unexported destination fields are ignored. Maps and slices replace existing
-containers, fixed arrays require exact lengths, missing struct fields remain as
-the caller provided and a present nil clears its destination.
+Raw environment and command-line values are strings, a list path's strings or a
+bare switch's true; TOML integers are int64, defaults keep their declared types:
+use typed access instead of assuming a raw type. Matching uses `toml` tags, then
+case-sensitive Go field names; a tag with an empty name uses the field name and
+`-` skips a field. Unknown input fields and unexported destination fields are
+ignored. Maps and slices replace existing containers, fixed arrays require exact
+lengths, missing struct fields remain as the caller provided and a present nil
+clears its destination.
 
 Numbers, floats, booleans, strings, slices, arrays, string-keyed maps, structs
 and pointers convert. Durations, time.Time, net.IP, net.IPNet and url.URL are

@@ -21,7 +21,8 @@ func (c *Config) RegisterWithEnv(path string, defaultValue any, envVar string) e
 }
 
 // RegisterRequired registers a path that Validate, Build and every change after
-// Build require a source to set
+// Build require a source to set. Register it before Build: after it the
+// registration is itself such a change, and no source holds the path yet.
 func (c *Config) RegisterRequired(path string, defaultValue any) error {
 	return c.register(path, defaultValue, func(item *configItem) { item.required = true })
 }

@@ -27,7 +27,8 @@ type FileDiscoveryOptions struct {
 	// a key that takes a value, or the flag "config" of WithFlags' set
 	CLIFlag string
 
-	// UseXDG searches Name's directory under os.UserConfigDir's, then, on the
+	// UseXDG searches Name's directory under os.UserConfigDir's, or $HOME/.config
+	// for a relative XDG_CONFIG_HOME on the Unix-likes but macOS, then, on the
 	// Unix-likes, under each absolute XDG_CONFIG_DIRS entry and XDGSystemPaths
 	UseXDG bool
 
@@ -60,10 +61,13 @@ func (o FileDiscoveryOptions) dirs() []string {
 	if !o.UseXDG {
 		return dirs
 	}
-	roots := make([]string, 0, 4)
-	if dir, err := os.UserConfigDir(); err == nil {
-		roots = append(roots, dir)
+	// XDG ignores a relative XDG_CONFIG_HOME, so its default stands; on macOS,
+	// UserConfigDir fails only for want of a HOME
+	user, err := os.UserConfigDir()
+	if err != nil && systemDirs {
+		user = filepath.Join(os.Getenv("HOME"), ".config")
 	}
+	roots := []string{user}
 	if systemDirs {
 		roots = append(append(roots, filepath.SplitList(os.Getenv("XDG_CONFIG_DIRS"))...), XDGSystemPaths...)
 	}

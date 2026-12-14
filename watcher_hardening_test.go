@@ -276,7 +276,8 @@ func TestWatcherSameMetadataReplacementAndRecreation(t *testing.T) {
 }
 
 // A reload cannot publish once the watcher stopped or its timeout passed while
-// the validators ran: neither waits for them
+// the validators ran: neither waits for them. Refused after a stop, it is not
+// taken as judged: the next watcher judges the file again.
 func TestReloadCannotPublishAfterItsValidatorsOutlastIt(t *testing.T) {
 	type C struct {
 		Value int64 `toml:"value"`
@@ -287,9 +288,12 @@ func TestReloadCannotPublishAfterItsValidatorsOutlastIt(t *testing.T) {
 			writeTestFile(t, path, []byte("value = 1\n"), 0600)
 			var during func()
 			c, err := NewBuilder().WithTarget(&C{}).WithFile(path).WithEnvPrefix("QQ_").WithArgs(nil).
-				WithValidator(func(*Config) error {
+				WithValidator(func(c *Config) error {
 					if during != nil {
 						during()
+					}
+					if value, _ := c.Get("value"); mode == "stop" && value == int64(2) {
+						return errors.New("value: not 2")
 					}
 					return nil
 				}).Build()
@@ -314,6 +318,12 @@ func TestReloadCannotPublishAfterItsValidatorsOutlastIt(t *testing.T) {
 			default:
 				t.Fatal("neither an event nor a closed channel")
 			}
+			if during = nil; mode == "stop" {
+				w := manualWatcher(t, c, path)
+				if events := polled(c, w, w.subscribe(1)); !slices.Equal(events, []string{EventReloadError + ":value: not 2"}) {
+					t.Fatalf("the next watcher: events %q", events)
+				}
+			}
 		})
 	}
 }
@@ -329,7 +339,7 @@ func TestWatcherReportsARefusedReloadOnce(t *testing.T) {
 	c, err := NewBuilder().WithTarget(&C{}).WithFile(path).WithEnvPrefix("QQ_").WithArgs(nil).
 		WithValidator(func(c *Config) error {
 			if value, _ := c.Get("value"); value == int64(2) {
-				return errors.Join(errors.New("value: not 2"), errors.New("value: really\r\nnot\rever"))
+				return errors.Join(errors.New("value: not 2"), errors.New("value: really\r\nnot\rever\vat\fall\u0085by\x1cany\x1dmeans\x1eat\u2028all\u2029times"))
 			}
 			return nil
 		}).Build()
@@ -340,7 +350,7 @@ func TestWatcherReportsARefusedReloadOnce(t *testing.T) {
 		text, event string
 		value       int64
 	}{
-		{"value = 2\n", EventReloadError + ":value: not 2; value: really; not; ever", 1},
+		{"value = 2\n", EventReloadError + ":value: not 2; value: really; not; ever; at; all; by; any; means; at; all; times", 1},
 		{"value = 3\n", "value", 3},
 	} {
 		writeTestFile(t, path, []byte(step.text), 0600)
@@ -387,7 +397,12 @@ func TestWatcherAppliesAnEditThatComesWithAModeChange(t *testing.T) {
 		{"value=2\n", 0640, []string{EventPermissionsChanged}, 2},
 		{"value=3\n", 0600, []string{EventPermissionsChanged, "value"}, 3},
 		{"value=3\n", 0600, nil, 3},
+		{"value=3\n", 0000, nil, 3}, // a mode all the same, which root alone reads past
+		{"value=3\n", 0644, []string{EventPermissionsChanged}, 3},
 	} {
+		if step.mode == 0 && os.Geteuid() != 0 {
+			break
+		}
 		writeTestFile(t, path, []byte(step.text), 0600)
 		mustNoError(t, os.Chmod(path, step.mode))
 		if events := polled(c, w, ch); !slices.Equal(events, step.events) {
@@ -401,7 +416,8 @@ func TestWatcherAppliesAnEditThatComesWithAModeChange(t *testing.T) {
 
 // The watcher applies no bytes again that a load judged: the file as it was
 // loaded, when the watcher starts and when the program loads it again, and a
-// file LoadFile refused, which is not reported again either
+// file LoadFile refused, even during the watcher's read, which is not reported
+// again either
 func TestWatcherLeavesWhatALoadJudged(t *testing.T) {
 	type C struct {
 		Value int64 `toml:"value"`
@@ -409,6 +425,7 @@ func TestWatcherLeavesWhatALoadJudged(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "c.toml")
 	writeTestFile(t, path, []byte("value = 1\n"), 0600)
 	c, err := NewBuilder().WithTarget(&C{}).WithFile(path).WithEnvPrefix("QQ_").WithArgs(nil).
+		WithSecurityOptions(SecurityOptions{MaxFileSize: 64}).
 		WithValidator(func(c *Config) error {
 			if value, _ := c.Get("value"); value == int64(9) {
 				return errors.New("value: not 9")
@@ -438,17 +455,89 @@ func TestWatcherLeavesWhatALoadJudged(t *testing.T) {
 		t.Fatalf("LoadFile of a refused file: %v", err)
 	}
 	left("a file LoadFile refused", 2)
-	// The same bytes, coming back after another version, refused or applied, are a new edit
+	writeTestFile(t, path, []byte("value=9\n"), 0600)
+	w.read = func(file FileStore, ctx context.Context) (*fileSnapshot, error) {
+		w.read = FileStore.read
+		if err := c.LoadFile(path); !errors.Is(err, ErrValidation) {
+			t.Errorf("LoadFile during the read: %v", err)
+		}
+		return file.read(ctx)
+	}
+	left("a file LoadFile refused during the watcher's read", 2)
+	// The same bytes are a new edit when they come back after another version,
+	// refused, applied or too large to read, or after the file went
 	for _, step := range []struct{ text, event string }{
 		{"value = \n", EventReloadError + `:config file "` + path + `": failed to parse TOML: `},
 		{"value = 9\n", EventReloadError + ":value: not 9"},
 		{"value = 3\n", "value"},
 		{"value = 9\n", EventReloadError + ":value: not 9"},
+		{"value = 3\n", ""},
+		{"value = 9\n", EventReloadError + ":value: not 9"},
+		{"", EventFileDeleted},
+		{"value = 9\n", EventReloadError + ":value: not 9"},
+		{"# " + strings.Repeat("-", 64) + "\n", EventReloadError + `:config file "` + path + `": exceeds maximum size 64`},
+		{"value = 9\n", EventReloadError + ":value: not 9"},
 	} {
-		writeTestFile(t, path, []byte(step.text), 0600)
-		if events := polled(c, w, ch); len(events) != 1 || !strings.HasPrefix(events[0], step.event) {
+		if step.text == "" {
+			mustNoError(t, os.Remove(path))
+		} else {
+			writeTestFile(t, path, []byte(step.text), 0600)
+		}
+		if events := polled(c, w, ch); len(events) != min(len(step.event), 1) || step.event != "" && !strings.HasPrefix(events[0], step.event) {
 			t.Fatalf("%q: events %q, want %q", step.text, events, step.event)
 		}
+	}
+}
+
+// loadingStore holds data, and loads the file at path into c as it gives it
+type loadingStore struct {
+	c    *Config
+	path string
+	data []byte
+}
+
+func (s loadingStore) Load() ([]byte, error) { return s.data, s.c.LoadFile(s.path) }
+func (s loadingStore) Store([]byte) error    { return nil }
+
+// A refusal a load outdated, committing since its bytes were read, is told all
+// the same and not noted, so the watcher judges those bytes when it next reads
+// them: a load's own refusal, and the watcher's
+func TestARefusalALoadOutdatedIsToldButNotNoted(t *testing.T) {
+	type C struct {
+		Value int64 `toml:"value"`
+	}
+	path := filepath.Join(t.TempDir(), "c.toml")
+	writeTestFile(t, path, []byte("value = 1\n"), 0600)
+	c, err := NewBuilder().WithTarget(&C{}).WithFile(path).WithEnvPrefix("QQ_").WithArgs(nil).
+		WithValidator(func(c *Config) error {
+			if value, _ := c.Get("value"); value == int64(9) {
+				return errors.New("value: not 9")
+			}
+			return nil
+		}).Build()
+	mustNoError(t, err)
+	w := manualWatcher(t, c, path)
+	ch := w.subscribe(1)
+	if err := c.LoadStore(loadingStore{c, path, []byte("value = 9\n")}); !errors.Is(err, ErrValidation) {
+		t.Fatalf("LoadStore: %v", err)
+	}
+	writeTestFile(t, path, []byte("value = 9\n"), 0600)
+	if events := polled(c, w, ch); !slices.Equal(events, []string{EventReloadError + ":value: not 9"}) {
+		t.Errorf("bytes a load refused after another load: events %q", events)
+	}
+	writeTestFile(t, path, []byte("value = \n"), 0600)
+	w.read = func(file FileStore, ctx context.Context) (*fileSnapshot, error) {
+		w.read = FileStore.read
+		snapshot, err := file.read(ctx)
+		writeTestFile(t, path, []byte("value = 2\n"), 0600)
+		mustNoError(t, c.LoadFile(path))
+		writeTestFile(t, path, []byte("value = \n"), 0600)
+		mustNoError(t, os.Chmod(path, 0640)) // the same bytes, a new observation
+		return snapshot, err
+	}
+	want := EventReloadError + `:config file "` + path + `": failed to parse TOML`
+	if events := polled(c, w, ch); len(events) != 2 || !strings.HasPrefix(events[0], want) || events[1] != events[0] {
+		t.Errorf("a watcher's refusal a load outdated, its bytes read again: events %q", events)
 	}
 }
 
@@ -504,6 +593,40 @@ func TestLoadOfTheWatchedFileKeepsItsWatcher(t *testing.T) {
 	}
 	if !closed(ch) {
 		t.Fatal("a store that is no file is watched")
+	}
+}
+
+// The watcher follows the file as it was loaded, by LoadStore, LoadUpgraded or
+// Build: a FileStore the program handed in by pointer and changed after is not
+// followed to its new name or checks
+func TestWatcherFollowsTheFileAsLoaded(t *testing.T) {
+	c, path := watcherFixture(t)
+	loaded := &FileStore{Path: path}
+	mustNoError(t, c.LoadStore(loaded))
+	u, other := watcherFixture(t)
+	upgraded := &FileStore{Path: other}
+	if _, err := u.LoadUpgraded(upgraded); err != nil {
+		t.Fatal(err)
+	}
+	built := &FileStore{Path: filepath.Join(t.TempDir(), "c.toml")}
+	b, err := NewBuilder().WithDefaults(&struct {
+		Value uint8 `toml:"value"`
+	}{}).WithStore(built).WithArgs(nil).Build()
+	if !errors.Is(err, ErrConfigNotFound) {
+		t.Fatal(err)
+	}
+	for _, each := range []struct {
+		c     *Config
+		store *FileStore
+	}{{c, loaded}, {u, upgraded}, {b, built}} {
+		ch := each.c.WatchWithOptions(WatchOptions{PollInterval: time.Hour})
+		path := each.store.Path
+		each.store.Path, each.store.Security.MaxFileSize = path+".other", 4
+		writeTestFile(t, path, []byte("value=2\n"), 0600)
+		if events := polled(each.c, each.c.watcher, ch); !slices.Equal(events, []string{"value"}) {
+			t.Errorf("%s changed after its load: events %q", path, events)
+		}
+		each.c.StopAutoUpdate()
 	}
 }
 

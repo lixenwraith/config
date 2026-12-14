@@ -4,19 +4,22 @@ package config
 
 import (
 	"errors"
+	"io/fs"
 	"os"
 )
 
 const (
 	openNonBlock = 0
 	systemDirs   = false
+	walkLinks    = false // the system resolves the links on a store's way, junctions too
 )
 
-func checkFileOwner(os.FileInfo) error {
-	return wrapError(ErrFileAccess, errors.New("file ownership cannot be checked on this platform"))
-}
+var errNoOwners = wrapError(ErrFileAccess, errors.New("file ownership cannot be checked on this platform"))
+
+func checkFileOwner(os.FileInfo) error { return errNoOwners }
+func checkFileMode(fs.FileMode) error  { return errNoOwners }
 
 // A host that tells no owner keeps none, and says what it refuses when written to
-func owner(os.FileInfo) (uid uint32, ok bool) { return 0, false }
-func keepOwner(*os.File, os.FileInfo) error   { return nil }
-func dirWritable(string) error                { return nil }
+func owner(os.FileInfo) (uid, gid uint32, ok bool) { return 0, 0, false }
+func keepOwner(*os.File, os.FileInfo) error        { return nil }
+func dirWritable(string) error                     { return nil }

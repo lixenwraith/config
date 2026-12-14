@@ -11,8 +11,9 @@ An error has one kind, the one that says what failed.
   unreadable, not regular, too large, a climbing path. Three narrower errors each
   match it too:
   - `ErrFileOwner`: the file belongs to another user but root
-    (EnforceFileOwnership), or a store would write through a link of another owner
-    or over a file it cannot leave its owner's
+    (EnforceFileOwnership), or a store would follow a link of another owner than
+    what it names, or one another user may have put in its way, or write over a
+    file it cannot leave its owner's
   - `ErrFileMode`: its group or others may write it (EnforceFileOwnership)
   - `ErrStoreBusy`: the store's lock stayed held by another writer
 - `ErrFileFormat`: a `.json`, `.yaml` or `.yml` name, values TOML cannot hold, a
@@ -27,7 +28,8 @@ An error has one kind, the one that says what failed.
   flag's mapping, a template's key), `ErrPathNotFound` (a typed read),
   `ErrInvalidPath` (key syntax, an overlap), `ErrNotConfigured` (a setup that is
   lacking or contradicts itself: AsStruct or a typed validator without a target, a
-  second Build, a nil store, WithStore beside WithSecurityOptions)
+  second Build, a nil store or flag set, a `names` key or discovery flag the flag
+  set does not define, WithStore beside WithSecurityOptions)
 
 ## Origins
 
@@ -46,9 +48,12 @@ does an error of Build's joint judgment.
 ## Text
 
 config's own errors are one line and start with where the failure is, as the user
-wrote it: the file a FileStore names, the variable, the `--key`, the flag. Control
-runes in a file's name are escaped; a backslash and a quote stay as written.
-Another store's errors carry no place, and a validator's text is its own.
+wrote it: the file a Config's load or save names (then the directory or the link
+that refused it, if one did), the variable, the `--key`, the flag. Control runes in
+a name are escaped; a backslash and a quote stay as written. A `FileStore` called
+directly gives the system's error or its own refusal, any name in them unescaped;
+another store's errors carry no place, nor does a nil store's or flag set's error
+or a required path's refusal, and a validator's text is its own.
 
 ```
 config file "app.toml" not found
@@ -56,6 +61,7 @@ config file "app.toml": failed to parse TOML: unexpected value token Newline at 
 config file "app.toml": server.port: cannot convert int64 to uint16
 config file "app.toml": server: not a table
 config file "app.toml": unknown key "prot"
+config file "app.toml": write /etc/app: permission denied
 APP_SERVER_PORT: invalid unsigned integer: invalid syntax
 --server.port: invalid unsigned integer: invalid syntax
 --server.port needs a value

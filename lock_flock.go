@@ -11,8 +11,8 @@ import (
 // lockDir takes dir's exclusive lock, trying every 10 ms up to wait, then fails
 // with ErrStoreBusy; the system frees it when the process ends. A directory that
 // cannot be opened, or a file system that locks none, is left unlocked.
-func lockDir(dir string, wait time.Duration) (unlock func(), err error) {
-	d, err := os.Open(dir)
+func lockDir(dir *os.Root, wait time.Duration) (unlock func(), err error) {
+	d, err := dir.Open(".")
 	if err != nil {
 		return func() {}, nil
 	}

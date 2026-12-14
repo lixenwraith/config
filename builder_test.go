@@ -199,7 +199,7 @@ func TestDiscoveryReadsItsFlagAsLoadCLIDoes(t *testing.T) {
 func TestDiscoveryFlagWithoutAValueFailsBuild(t *testing.T) {
 	for _, args := range [][]string{{"--config"}, {"--config", "--debug"}, {"--config="}, {"--config", "f", "--config"}} {
 		cfg, err := discoveryBuilder(args...).WithFileDiscovery(FileDiscoveryOptions{CLIFlag: "--config"}).Build()
-		if cfg != nil || !errors.Is(err, ErrCLIParse) || err.Error() != "--config needs a value" {
+		if cfg != nil || !errors.Is(err, ErrCLIParse) || !errors.Is(err, ErrTypeMismatch) || err.Error() != "--config needs a value" {
 			t.Errorf("%q: Config %v, error %v, want --config needs a value", args, cfg != nil, err)
 		}
 	}
@@ -220,17 +220,21 @@ func TestDiscoveryReadsItsFlagFromTheFlagSet(t *testing.T) {
 		t.Errorf("debug = %v: the other flags are bound as without discovery", debug)
 	}
 
-	// The arguments have no single-dash flag
+	// The arguments have no single-dash flag, and a flag set none it does not define
 	_, err = discoveryBuilder("-c", file).WithFileDiscovery(FileDiscoveryOptions{CLIFlag: "-c"}).Build()
 	if !errors.Is(err, ErrNotConfigured) {
 		t.Errorf("a -c flag without a flag set: %v, want ErrNotConfigured", err)
+	}
+	_, err = discoveryBuilder().WithFlags(fs, nil).WithFileDiscovery(FileDiscoveryOptions{CLIFlag: "--cfg"}).Build()
+	if !errors.Is(err, ErrNotConfigured) || err.Error() != "WithFileDiscovery: the flag set defines no flag -cfg" {
+		t.Errorf("a flag the set does not define: %v", err)
 	}
 
 	empty := flag.NewFlagSet("app", flag.ContinueOnError)
 	empty.String("c", "", "")
 	mustNoError(t, empty.Parse([]string{"-c", ""}))
 	_, err = discoveryBuilder().WithFlags(empty, nil).WithFileDiscovery(FileDiscoveryOptions{CLIFlag: "-c"}).Build()
-	if !errors.Is(err, ErrCLIParse) || err.Error() != "flag -c needs a value" {
+	if !errors.Is(err, ErrCLIParse) || !errors.Is(err, ErrTypeMismatch) || err.Error() != "flag -c needs a value" {
 		t.Errorf("an empty flag: %v", err)
 	}
 }
@@ -263,6 +267,17 @@ func TestDiscoveryNamedFileIsWithFileOfThatPath(t *testing.T) {
 	opts.Paths = nil
 	cfg, err = discoveryBuilder().WithFileDiscovery(opts).WithFile(fallback).Build()
 	checkEqual(t, loadedName(t, cfg, err), "fallback")
+}
+
+// Discovery's variable is no unknown one under the prefix, at Build and at each later LoadEnv
+func TestDiscoveryVariableIsNoUnknownVariable(t *testing.T) {
+	t.Setenv("ZZDISC_CONFIG", planted(t, "named", t.TempDir(), "c.toml"))
+	t.Setenv("ZZDISC_NAEM", "typo")
+	cfg, err := discoveryBuilder().WithEnvPrefix("ZZDISC_").WithFileDiscovery(FileDiscoveryOptions{EnvVar: "ZZDISC_CONFIG"}).Build()
+	checkEqual(t, loadedName(t, cfg, err), "named")
+	checkEqual(t, fmt.Sprint(cfg.UnknownKeys(SourceEnv)), "[ZZDISC_NAEM]")
+	mustNoError(t, cfg.LoadEnv("ZZDISC_"))
+	checkEqual(t, fmt.Sprint(cfg.UnknownKeys(SourceEnv)), "[ZZDISC_NAEM]")
 }
 
 func TestBuilderWithTypedValidator(t *testing.T) {
@@ -451,8 +466,10 @@ func TestValidatorJudgesTheDocumentToLoad(t *testing.T) {
 }
 
 // WithStore loads the file source from a store, kept when it holds nothing yet,
-// so a later load or a watcher finds its document. A store carries its own
-// checks: beside WithSecurityOptions it is a Build error.
+// so a later load or a watcher finds its document, and kept not at all when the
+// precedence reads no file. A store carries its own checks: beside
+// WithSecurityOptions it is a Build error; no store, a nil FileStore too, is
+// ErrNotConfigured wherever one is taken, and at Build unless a later one wins.
 func TestBuildLoadsAStore(t *testing.T) {
 	type C struct {
 		Port int64 `toml:"port"`
@@ -482,12 +499,31 @@ func TestBuildLoadsAStore(t *testing.T) {
 			t.Errorf("%s: built %+v of %q", name, target, built.Document())
 		}
 	}
+	writeTestFile(t, path, []byte("port = 9\nzz = 1\n"), 0600)
+	c, err := NewBuilder().WithTarget(&C{}).WithFile(path).WithSources(SourceEnv).WithStrictKeys().WithArgs(nil).Build()
+	if mustNoError(t, err); !closed(c.WatchWithOptions(WatchOptions{PollInterval: time.Hour})) || c.Document() != nil {
+		t.Errorf("a file the precedence leaves out: watched, document %q", c.Document())
+	}
+	var none *FileStore
 	for name, b := range map[string]*Builder{
 		"the store first": NewBuilder().WithStore(&memStore{}).WithSecurityOptions(SecurityOptions{}),
 		"the store last":  NewBuilder().WithSecurityOptions(SecurityOptions{}).WithStore(&memStore{}),
+		"no store":        NewBuilder().WithStore(nil),
+		"no store unread": NewBuilder().WithStore(nil).WithSources(SourceEnv),
+		"a nil FileStore": NewBuilder().WithStore(none),
 	} {
 		if c, err := b.WithTarget(&C{}).WithArgs(nil).Build(); c != nil || !errors.Is(err, ErrNotConfigured) {
 			t.Errorf("%s: built %v, err = %v", name, c != nil, err)
+		}
+	}
+	if _, err := NewBuilder().WithStore(nil).WithFile(path).WithTarget(&C{}).WithArgs(nil).Build(); err != nil {
+		t.Errorf("no store, then a file: %v", err)
+	}
+	_, upgraded := c.LoadUpgraded(none)
+	_, written := c.WriteUpgrade(none)
+	for name, err := range map[string]error{"LoadStore": c.LoadStore(none), "LoadUpgraded": upgraded, "WriteUpgrade": written, "Persist": c.Persist(none)} {
+		if !errors.Is(err, ErrNotConfigured) {
+			t.Errorf("%s of a nil FileStore: %v", name, err)
 		}
 	}
 }

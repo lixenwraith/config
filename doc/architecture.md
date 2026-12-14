@@ -19,9 +19,11 @@ reload is one too, with a guard at the swap that drops a stale read.
 
 - `pub`: one publication at a time, held from assembly through commit, validators
   included. A validator that publishes to its own Config therefore waits for good.
-- `mutex`: write-locked for the swap alone; reads take its read lock and decode
-  after releasing it. Watch, Unwatch, StopAutoUpdate and the counters take it
-  alone, so a stop never waits for a validator.
+- `mutex`: write-locked by a publication for the swap alone, and by the
+  bookkeeping of options, the watcher, refusals and Persist's pending paths; reads
+  copy under its read lock and decode after, but AsStruct, which decodes once per
+  version under it and the cache's mutex. Watch, Unwatch, StopAutoUpdate and the
+  counters take it alone, so a stop never waits for a validator.
 - Order: `pub`, then `mutex`, then the struct cache's or the watcher's own mutex;
   `pub` is never taken with `mutex` held.
 - No file or store I/O under either: a load reads first, the watcher reads first.

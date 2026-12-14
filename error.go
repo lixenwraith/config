@@ -9,7 +9,8 @@ import (
 // Error kinds, matched with errors.Is: an error matches the one that says what failed
 var (
 	// ErrNotConfigured: the call's setup is lacking or contradicts itself, as AsStruct or a typed validator
-	// without a target, a second Build, a nil store, or WithStore beside WithSecurityOptions
+	// without a target, a second Build, a nil store or flag set, a flag name the set does not define, or
+	// WithStore beside WithSecurityOptions
 	ErrNotConfigured = errors.New("operation requires additional configuration")
 
 	ErrConfigNotFound = errors.New("configuration file not found")
@@ -47,8 +48,9 @@ var (
 
 	// ErrFileOwner and ErrFileMode are what EnforceFileOwnership refuses, a file of another
 	// user but root and one its group or others may write; ErrFileOwner is also a store through
-	// a link of another user than its file's, or over a file the writer cannot leave its
-	// owner's. ErrStoreBusy is a store's lock another writer held too long. Each is ErrFileAccess too.
+	// a link, on the way or at the file, of another user than what it names or one another user
+	// may have put in its way, or over a file the writer cannot leave its owner's. ErrStoreBusy
+	// is a store's lock another writer held too long. Each is ErrFileAccess too.
 	ErrFileOwner = wrapError(ErrFileAccess, errors.New("the file belongs to another user"))
 	ErrFileMode  = wrapError(ErrFileAccess, errors.New("the file's group or others may write it"))
 	ErrStoreBusy = wrapError(ErrFileAccess, errors.New("the store stayed locked by another writer"))

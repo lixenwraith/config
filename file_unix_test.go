@@ -47,18 +47,31 @@ func mkfifo(t *testing.T, path string) {
 
 type ownedBy struct {
 	os.FileInfo
-	uid uint32
+	uid, gid uint32
 }
 
-func (o ownedBy) Sys() any { return &syscall.Stat_t{Uid: o.uid} }
+func (o ownedBy) Sys() any { return &syscall.Stat_t{Uid: o.uid, Gid: o.gid} }
 
 // Another user's file is ErrFileOwner, root's excepted, and an owned one its
-// group or every user can write ErrFileMode, each ErrFileAccess too
+// group or every user can write ErrFileMode, each ErrFileAccess too; unless
+// EnforceFileOwnership asks, LoadFile and Build read either
 func TestOwnershipRefusesOtherOwnersAndWriters(t *testing.T) {
+	type C struct {
+		Value int64 `toml:"value"`
+	}
 	path := filepath.Join(t.TempDir(), "c.toml")
 	writeTestFile(t, path, []byte("value = 1\n"), 0600)
+	mustNoError(t, os.Chmod(path, 0o664))
+	if os.Geteuid() == 0 {
+		mustNoError(t, os.Chown(path, 12345, 12345))
+	}
 	c := New()
 	mustNoError(t, c.Register("value", int64(0)))
+	_, err := NewBuilder().WithTarget(&C{}).WithFile(path).WithArgs(nil).Build()
+	if mustNoError(t, err); c.LoadFile(path) != nil || c.Document() == nil {
+		t.Fatalf("a file of mode 0664, another user's when root, unless asked: %v", c.LoadFile(path))
+	}
+	mustNoError(t, os.Chown(path, os.Geteuid(), os.Getegid()))
 	c.SetSecurityOptions(SecurityOptions{EnforceFileOwnership: true})
 	for _, mode := range []os.FileMode{0o666, 0o664, 0o646} {
 		mustNoError(t, os.Chmod(path, mode))
@@ -70,10 +83,10 @@ func TestOwnershipRefusesOtherOwnersAndWriters(t *testing.T) {
 	mustNoError(t, c.LoadFile(path))
 	info, err := os.Stat(path)
 	mustNoError(t, err)
-	if err := checkFileOwner(ownedBy{info, uint32(os.Geteuid()) + 1}); err != ErrFileOwner || !errors.Is(err, ErrFileAccess) {
+	if err := checkFileOwner(ownedBy{info, uint32(os.Geteuid()) + 1, 0}); err != ErrFileOwner || !errors.Is(err, ErrFileAccess) {
 		t.Fatalf("another user's file: %v", err)
 	}
-	mustNoError(t, checkFileOwner(ownedBy{info, 0}))
+	mustNoError(t, checkFileOwner(ownedBy{info, 0, 0}))
 }
 
 // standing is what stands at path: its text, its mode, its owner and group
@@ -133,25 +146,30 @@ func TestStoreReplacesAFileKeepingWhatItIs(t *testing.T) {
 }
 
 // A store through a link writes the file the link names and leaves the link,
-// through a link to a link too; a link to nothing, or to itself, is refused
+// through 40 links in a row too, and ".." after a directory's link climbs from
+// the directory it names; a link to nothing, past 40 or to itself is refused
 func TestStoreWritesTheFileALinkNames(t *testing.T) {
-	dir := t.TempDir()
+	dir, err := filepath.EvalSymlinks(t.TempDir()) // the walk names the path as walked
+	mustNoError(t, err)
 	real := filepath.Join(dir, "real", "c.toml")
-	mustNoError(t, os.Mkdir(filepath.Dir(real), 0755))
+	mustNoError(t, os.MkdirAll(filepath.Join(dir, "real", "deep"), 0755))
 	writeTestFile(t, real, []byte("a = 1\n"), 0640)
-	for name, to := range map[string]string{"link": "real/c.toml", "chain": "sub/../link", "nowhere": "real/none.toml", "loop": "loop"} {
+	for name, to := range map[string]string{"link": "real/c.toml", "chain": "sub/../link", "into": "real/deep", "nowhere": "real/none.toml", "loop": "loop", "l40": "real/c.toml"} {
 		mustNoError(t, os.Symlink(to, filepath.Join(dir, name)))
+	}
+	for i := range 40 { // l1 is 40 links from the file, l0 41
+		mustNoError(t, os.Symlink(fmt.Sprintf("l%d", i+1), filepath.Join(dir, fmt.Sprintf("l%d", i))))
 	}
 	mustNoError(t, os.Mkdir(filepath.Join(dir, "sub"), 0755))
 	before := listed(t, dir)
-	for i, name := range []string{"link", "chain"} {
+	for i, name := range []string{"link", "chain", "into/../c.toml", "l1"} {
 		text := fmt.Sprintf("a = %d\n", i+2)
-		mustNoError(t, FileStore{Path: filepath.Join(dir, name)}.Store([]byte(text)))
+		mustNoError(t, FileStore{Path: dir + "/" + name}.Store([]byte(text))) // not joined: Join reads ".." as text
 		if got, _ := os.ReadFile(real); string(got) != text {
 			t.Errorf("a store through %s left the file as %q", name, got)
 		}
 	}
-	for name, text := range map[string]string{"nowhere": "the link names no file", "loop": "too many links"} {
+	for name, text := range map[string]string{"nowhere": "the link names no file", "loop": "follow " + filepath.Join(dir, "loop") + ": too many links", "l0": "follow " + filepath.Join(dir, "l40") + ": too many links"} {
 		f := FileStore{Path: filepath.Join(dir, name)}
 		if err := f.Store([]byte("a = 9\n")); !errors.Is(err, ErrFileAccess) || fmt.Sprint(err) != text || fmt.Sprint(f.Writable()) != text {
 			t.Errorf("a store through %s: %v, and Writable %v, want %q", name, err, f.Writable(), text)
@@ -165,9 +183,11 @@ func TestStoreWritesTheFileALinkNames(t *testing.T) {
 	}
 }
 
-// A store follows a link only to a file of the link's owner, each link of a
-// chain: a link another user planted makes no writer replace a file of theirs.
-// Another user's file is replaced only by a writer that can leave it theirs.
+// A store follows root's and the writer's links where no other user may change
+// them (a group of the writer's own counts as none, unless the writer is root),
+// and as that user's where one other alone may; where another may, only that
+// user's, and anywhere a link of another user only to what they own. Another
+// user's file is replaced only by a writer that can leave it theirs.
 func TestStoreKeepsToOneOwner(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "c.toml")
 	writeTestFile(t, path, []byte("a = 1\n"), 0600)
@@ -182,78 +202,183 @@ func TestStoreKeepsToOneOwner(t *testing.T) {
 	for name, tc := range map[string]struct {
 		store FileStore
 		file  uint32
-		links []uint32
 		want  error
 	}{
-		"own file":                 {FileStore{}, me, nil, nil},
-		"own file, own links":      {FileStore{}, me, []uint32{me, me}, nil},
-		"another's file":           {FileStore{}, me + 1, nil, theirs},
-		"another's link":           {FileStore{}, me, []uint32{me + 1}, ErrFileOwner},
-		"another's link in chain":  {FileStore{}, me, []uint32{me, me + 1, me}, ErrFileOwner},
-		"their file by their link": {FileStore{}, me + 1, []uint32{me + 1}, theirs},
-		"a file others may write":  {FileStore{Security: SecurityOptions{EnforceFileOwnership: true}}, me, nil, ErrFileMode},
+		"own file":                {FileStore{}, me, nil},
+		"another's file":          {FileStore{}, me + 1, theirs},
+		"a file others may write": {FileStore{Security: SecurityOptions{EnforceFileOwnership: true}}, me, ErrFileMode},
 	} {
-		var links []fs.FileInfo
-		for _, uid := range tc.links {
-			links = append(links, ownedBy{info, uid})
-		}
-		if err := tc.store.refuses(ownedBy{info, tc.file}, links); !errors.Is(err, tc.want) || err == nil != (tc.want == nil) {
+		if err := tc.store.refuses(filepath.Dir(path), ownedBy{info, tc.file, 0}); !errors.Is(err, tc.want) || err == nil != (tc.want == nil) {
 			t.Errorf("%s: refused as %v, want %v", name, err, tc.want)
 		}
 	}
+	group := uint32(os.Getegid())
+	for gid, want := range map[uint32]bool{group: me != 0, group + 1: false} { // info, mode 0664, stands for a directory
+		if holds(ownedBy{info, me, gid}, nil) != want {
+			t.Errorf("the writer's directory its group %d may write held: %v", gid, !want)
+		}
+	}
+	dir, err := filepath.EvalSymlinks(t.TempDir()) // the walk names the path as walked
+	mustNoError(t, err)
+	at := func(name string) string { return filepath.Join(dir, name) }
+	// The writer's own link where another user may put one is refused, whoever writes
+	for name, mode := range map[string]fs.FileMode{"to": 0755, "open": 0777, "sticky": 0777 | fs.ModeSticky} {
+		mustNoError(t, os.Mkdir(at(name), 0700))
+		mustNoError(t, os.Chmod(at(name), mode))
+	}
+	for _, name := range []string{"open/l", "sticky/l"} {
+		mustNoError(t, os.Symlink("../to", at(name)))
+		if err := (FileStore{Path: at(name + "/n.toml")}).Store([]byte("a = 2\n")); !errors.Is(err, ErrFileOwner) || listed(t, at("to")) != "" {
+			t.Errorf("a store through the writer's %s: %v; the directory it names%s", name, err, listed(t, at("to")))
+		}
+	}
 	if me != 0 {
-		return // the rest needs files of two users
+		return // the rest needs the directories and links of three users: run as root
 	}
-	link := path + ".link"
-	mustNoError(t, os.Symlink(path, link))
-	mustNoError(t, os.Chown(path, 12345, 23456))
-	if err := (FileStore{Path: link}).Store([]byte("a = 2\n")); !errors.Is(err, ErrFileOwner) || !errors.Is(err, ErrFileAccess) {
-		t.Errorf("a store through root's link to another user's file: %v", err)
+	const x, y = 65534, 12345
+	for _, d := range []struct {
+		name string
+		uid  int
+		mode fs.FileMode
+	}{{"etc", 0, 0755}, {"etc/app", 0, 0755}, {"x", x, 0755}, {"x/mine", x, 0755}, {"y", y, 0700}, {"group", 0, 0775}, {"xg", x, 0775}, {"xo", x, 0757}} {
+		mustNoError(t, os.Mkdir(at(d.name), 0700))
+		mustNoError(t, os.Chmod(at(d.name), d.mode))
+		mustNoError(t, os.Chown(at(d.name), d.uid, d.uid))
 	}
-	mustNoError(t, os.Lchown(link, 12345, 0))
-	mustNoError(t, FileStore{Path: link}.Store([]byte("a = 3\n")))
-	if got, want := standing(t, path), `"a = 3\n" -rw-rw-r-- 12345:23456`; got != want {
-		t.Errorf("a store through their own link: %s, want %s", got, want)
+	writeTestFile(t, at("etc/root.toml"), []byte("r = 1\n"), 0644)
+	writeTestFile(t, at("y/y.toml"), []byte("y = 1\n"), 0600)
+	mustNoError(t, os.Chown(at("y/y.toml"), y, y))
+	for _, l := range []struct {
+		name, to string
+		uid      int
+	}{
+		{"x/a.toml", "../y/y.toml", x}, {"x/b", "../y", x}, {"x/c", "../etc/app", x}, {"x/d", "../etc", x},
+		{"x/own", "mine", x}, {"y/l.toml", "y.toml", y}, {"x/theirs", "../y", y}, {"x/rooted", "../etc", 0}, {"x/ours", "mine", 0},
+		{"group/l", "../etc", 0}, {"etc/svc", "../x", 0}, {"etc/yours", "../y/y.toml", 0}, {"etc/tmp", "../sticky", 0}, {"xg/l", "../x", 0}, {"xo/l", "../x", 0},
+	} {
+		mustNoError(t, os.Symlink(l.to, at(l.name)))
+		mustNoError(t, os.Lchown(at(l.name), l.uid, l.uid))
+	}
+	before := listed(t, dir)
+	for _, name := range []string{"x/a.toml", "x/b/y.toml", "x/c/app.toml", "x/d/root.toml", "x/theirs/n.toml", "x/rooted/n.toml", "group/l/n.toml", "xg/l/n.toml", "xo/l/n.toml"} {
+		if err := (FileStore{Path: at(name)}).Store([]byte("a = 2\n")); !errors.Is(err, ErrFileOwner) || !errors.Is(err, ErrFileAccess) || listed(t, dir) != before {
+			t.Errorf("a store of %s: %v; the directory%s", name, err, listed(t, dir))
+		}
+	}
+	err = Update(FileStore{Path: at("x/c/made/by/c.toml")}, func([]byte) ([]byte, error) { return []byte("a = 2\n"), nil })
+	if want := "follow " + at("x/c") + ": a link and what it names belong to different users"; fmt.Sprint(err) != want || listed(t, dir) != before {
+		t.Errorf("an update through another user's link to root's directory: %v, want %s; the directory%s", err, want, listed(t, dir))
+	}
+	for _, tc := range []struct{ name, lands, want string }{
+		{"x/own/o.toml", "x/mine/o.toml", "0:0"},
+		{"x/ours/r.toml", "x/mine/r.toml", "0:0"},
+		{"y/l.toml", "y/y.toml", "12345:12345"},
+		{"etc/svc/s.toml", "x/s.toml", "0:0"},
+		{"etc/yours", "y/y.toml", "12345:12345"},
+		{"etc/tmp/t.toml", "sticky/t.toml", "0:0"},
+	} {
+		mustNoError(t, FileStore{Path: at(tc.name)}.Store([]byte("a = 3\n")))
+		if got, want := standing(t, at(tc.lands)), `"a = 3\n" -rw------- `+tc.want; got != want {
+			t.Errorf("a store of %s: %s %s, want %s", tc.name, tc.lands, got, want)
+		}
 	}
 }
 
-// A store writes only over the file it checked: one moved in after the checks,
-// or gone since, is checked again and never written through unseen
+// A store writes only in the directories it checked and over the file it
+// checked: a directory or a FIFO swapped in for one, and a file moved in after
+// the checks, or gone since, are found, and no open of them blocks. A climb from
+// a directory held holds the one above; Update writes only over the file it
+// loaded, or where none was, while that stands.
 func TestStoreWritesOnlyOverTheFileItChecked(t *testing.T) {
 	dir := t.TempDir()
+	t.Chdir(dir) // a climb from "." is the cwd's, which another user may move
 	checked, moved := filepath.Join(dir, "checked.toml"), filepath.Join(dir, "moved.toml")
 	writeTestFile(t, checked, []byte("a = 1\n"), 0600)
 	writeTestFile(t, moved, []byte("a = 2\n"), 0600)
+	mustNoError(t, os.Mkdir(filepath.Join(dir, "sub"), 0755))
+	mkfifo(t, filepath.Join(dir, "fifo"))
 	held, err := os.Lstat(checked)
 	mustNoError(t, err)
+	start, err := begin(".")
+	mustNoError(t, err)
+	at, err := start.at()
+	mustNoError(t, err)
+	defer at.close()
 	before := listed(t, dir)
-	for name, tc := range map[string]struct {
-		name string
-		held fs.FileInfo
-	}{"another file": {"moved.toml", held}, "a file where none was": {"moved.toml", nil}, "none where a file was": {"gone.toml", held}} {
-		if err := (FileStore{}).replace(dir, tc.name, tc.held, []byte("a = 3\n")); err != errMoved || !errors.Is(err, ErrFileAccess) {
+	for _, name := range []string{"sub", "fifo"} {
+		done := make(chan error, 1)
+		go func() {
+			d, err := at.open(name, start.info)
+			d.close()
+			done <- err
+		}()
+		select {
+		case err := <-done:
+			if err != errMoved {
+				t.Errorf("%s opened where another directory was seen: %v", name, err)
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatalf("the open of %s blocked", name)
+		}
+	}
+	for name, tc := range map[string]place{
+		"another file":          {dirAt: at, file: "moved.toml", held: held},
+		"a file where none was": {dirAt: at, file: "moved.toml"},
+		"none where a file was": {dirAt: at, file: "gone.toml", held: held},
+	} {
+		if err := (FileStore{}).replace(&tc, []byte("a = 3\n")); err != errMoved || !errors.Is(err, ErrFileAccess) {
 			t.Errorf("%s: %v", name, err)
 		}
 	}
 	if got, _ := os.ReadFile(moved); string(got) != "a = 2\n" || listed(t, dir) != before {
 		t.Errorf("the file moved in holds %q; the directory%s", got, listed(t, dir))
 	}
-	mustNoError(t, FileStore{}.replace(dir, "checked.toml", held, []byte("a = 3\n")))
+	mustNoError(t, FileStore{}.replace(&place{dirAt: at, file: "checked.toml", held: held}, []byte("a = 3\n")))
+	if up, err := at.up(); err != nil || up.root == nil {
+		t.Errorf("a climb from a directory held went by its path: %v", err)
+	} else {
+		up.close()
+	}
+	mustNoError(t, os.Symlink("checked.toml", "link.toml"))
+	err = Update(FileStore{Path: "link.toml"}, func([]byte) ([]byte, error) {
+		mustNoError(t, os.Remove("link.toml"))
+		mustNoError(t, os.Symlink("moved.toml", "link.toml"))
+		return []byte("a = 4\n"), nil
+	})
+	if got, _ := os.ReadFile(moved); err != errMoved || string(got) != "a = 2\n" {
+		t.Errorf("an update its link was re-pointed under: %v; the file it names now holds %q", err, got)
+	}
+	for name, left := range map[string]string{"made.toml": "a = 5\n", "checked.toml": ""} { // what each edit leaves
+		err = Update(FileStore{Path: name}, func([]byte) ([]byte, error) {
+			if left == "" {
+				return []byte("a = 6\n"), os.Remove(name)
+			}
+			return []byte("a = 6\n"), os.WriteFile(name, []byte(left), 0600)
+		})
+		if got, _ := os.ReadFile(name); err != errMoved || string(got) != left {
+			t.Errorf("an update its file was made or removed under, %s: %v; the file holds %q", name, err, got)
+		}
+	}
 }
 
 // Writable refuses what Store refuses before it writes, in the same words, and
 // neither writes anything: a path climbing out, what is no regular file, a file
-// no one may write, and a directory that is none or that the writer may not write
+// no one may write or a new one its load would refuse, a directory that is none,
+// that the writer may not write or climbed out of before it is made, ".." after
+// a link read as the system does
 func TestWritableRefusesWhatStoreWould(t *testing.T) {
 	dir := t.TempDir()
 	t.Chdir(dir)
-	for _, name := range []string{"sub", "isdir.toml", "closed"} {
+	for _, name := range []string{"sub", "isdir.toml", "closed", "closed/inner", "open", "open/search", "open/search/sub"} {
 		mustNoError(t, os.Mkdir(name, 0755))
 	}
+	mustNoError(t, os.Chmod("open", 0777))
+	mustNoError(t, os.Symlink("closed/inner", "into"))
 	writeTestFile(t, "readonly.toml", []byte("a = 1\n"), 0444)
 	writeTestFile(t, "file", nil, 0600)
 	mkfifo(t, "fifo.toml")
 	mustNoError(t, os.Chmod("closed", 0555))
+	t.Cleanup(func() { os.Chmod(filepath.Join(dir, "closed"), 0755) })
 	before := listed(t, dir)
 	climbs := SecurityOptions{PreventPathTraversal: true}
 	for _, tc := range []struct {
@@ -265,12 +390,15 @@ func TestWritableRefusesWhatStoreWould(t *testing.T) {
 		{FileStore{Path: "sub/"}, "must be a regular file"},
 		{FileStore{Path: "fifo.toml"}, "must be a regular file"},
 		{FileStore{Path: "readonly.toml"}, "the file is read-only"},
-		{FileStore{Path: "file/c.toml"}, "lstat file/c.toml: not a directory"},
-		{FileStore{Path: "file/new/c.toml"}, "lstat file/new/c.toml: not a directory"},
+		{FileStore{Path: "new.toml", Mode: 0664, Security: SecurityOptions{EnforceFileOwnership: true}}, "the file's group or others may write it"},
+		{FileStore{Path: "file/c.toml"}, "open file: not a directory"},
+		{FileStore{Path: "file/new/c.toml"}, "open file: not a directory"},
+		{FileStore{Path: "gone/../../c.toml"}, "open gone: no such file or directory"},
 		{FileStore{Path: "closed/c.toml"}, "write closed: permission denied"},
 		{FileStore{Path: "closed/new/c.toml"}, "write closed: permission denied"},
+		{FileStore{Path: "into/../new/c.toml"}, "write closed: permission denied"},
 	} {
-		if os.Geteuid() == 0 && strings.HasPrefix(tc.store.Path, "closed") {
+		if os.Geteuid() == 0 && strings.HasSuffix(tc.text, "permission denied") {
 			continue // root writes a directory whatever its mode
 		}
 		stored, writable := tc.store.Store([]byte("a = 2\n")), tc.store.Writable()
@@ -278,10 +406,21 @@ func TestWritableRefusesWhatStoreWould(t *testing.T) {
 			t.Errorf("%s: Store %v, Writable %v, want %q", tc.store.Path, stored, writable, tc.text)
 		}
 	}
-	// What Store would write, Writable passes, and makes none of it
-	for _, path := range []string{"c.toml", "sub/new/dir/c.toml", "file"} {
+	// A save's words start with the file, then name the directory that refused it
+	c := New()
+	mustNoError(t, c.Register("a", 1))
+	if os.Geteuid() != 0 {
+		if err := c.Save("closed/c.toml"); fmt.Sprint(err) != `config file "closed/c.toml": write closed: permission denied` {
+			t.Errorf("a save into a closed directory: %v", err)
+		}
+	}
+	// What Store would write, Writable passes, and makes none of it, through a
+	// directory others may change that the writer may not read too
+	mustNoError(t, os.Chmod("open/search", 0333))
+	for _, path := range []string{"c.toml", "sub/new/dir/c.toml", "file", "open/search/sub/c.toml"} {
 		mustNoError(t, FileStore{Path: path, Security: climbs}.Writable())
 	}
+	mustNoError(t, os.Chmod("open/search", 0755))
 	if after := listed(t, dir); after != before {
 		t.Errorf("the refusals left %s, want %s", after, before)
 	}
@@ -461,8 +600,10 @@ func isolateDiscovery(t *testing.T) string {
 	return dir
 }
 
+// A relative directory the environment names is never searched; in place of a
+// relative XDG_CONFIG_HOME, XDG's default $HOME/.config is, but on macOS
 func TestDiscoverySearchesNoRelativeDirectory(t *testing.T) {
-	isolateDiscovery(t)
+	dir := isolateDiscovery(t)
 	opts := DefaultDiscoveryOptions("zzdisc")
 	opts.EnvVar = ""
 	planted(t, "cwd", "zzdisc.toml")
@@ -480,6 +621,15 @@ func TestDiscoverySearchesNoRelativeDirectory(t *testing.T) {
 			t.Errorf("XDG_CONFIG_HOME=%q HOME=%q XDG_CONFIG_DIRS=%q: read the planted %s file", env[0], env[1], env[2], name)
 		}
 	}
+	t.Setenv("XDG_CONFIG_HOME", "rel")
+	t.Setenv("HOME", filepath.Join(dir, "home"))
+	planted(t, "home", dir, "home", ".config", "zzdisc", "zzdisc.toml")
+	want := "home"
+	if runtime.GOOS == "darwin" || runtime.GOOS == "ios" {
+		want = "default"
+	}
+	cfg, err := discoveryBuilder().WithFileDiscovery(opts).Build()
+	checkEqual(t, loadedName(t, cfg, err), want)
 }
 
 func TestDiscoverySearchOrder(t *testing.T) {
