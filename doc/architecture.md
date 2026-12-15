@@ -38,8 +38,8 @@ reload is one too, with a guard at the swap that drops a stale read.
 Values are copied on admission and never changed afterward; public reads return
 copies. The decoder handles the configuration object model alone: TOML tags,
 standard containers and the single-value duration, time and network types. It
-leaves numeric conversion to lixenwraith/toml and parses environment and
-command-line text explicitly. A typed snapshot is cached per version behind its
+leaves numeric conversion to lixenwraith/toml, takes a document's values by their
+TOML type and parses environment and command-line text explicitly. A typed snapshot is cached per version behind its
 own mutex; every AsStruct call returns a detached copy. Clone shares the
 published maps, keeps options and validators, and takes no watcher, subscription
 or owed path.

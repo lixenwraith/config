@@ -22,6 +22,10 @@ The file source is one TOML document, held by a `Store`. `LoadFile(path)` is
   `pipelines[0].sinks[1].confg`. A key under a registered map is taken; inside a
   registered struct or list of tables the element type's fields decide. With
   StrictKeys they fail the load (`unknown key "prot"`), before any value is judged.
+- A value keeps its TOML type: a text path takes a string, a whole number an
+  integer, a number an integer or a float, true or false a boolean, a list an
+  array and a table a table. `port = "8080"` is refused (`port: takes a whole
+  number`), as are `name = 3` and `port = 80.0`; the template's values too.
 - Durations and time and network values are strings in the file. time.Time is RFC
   3339 text; native TOML datetimes are unsupported. Integers have signed 64-bit
   range. Syntax limits are the [toml package](https://github.com/lixenwraith/toml)'s.

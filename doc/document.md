@@ -11,7 +11,7 @@ then `Set` and `Persist` for what the program changes.
 ## Template
 
 `SetTemplate(doc)`, Builder `WithTemplate(doc)`: a TOML document the program
-ships. Each value becomes its path's default, which it must convert to; a key no
+ships. Each value becomes its path's default, of the path's TOML type; a key no
 registration takes is an error, being the program's own mistake. The document is
 kept: a file not there yet starts as it, and Upgrade fills missing keys from it,
 comments included. An empty doc takes the template away, the defaults staying.

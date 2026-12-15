@@ -82,14 +82,17 @@ func decodeConfig(data any, target any) error {
 	}
 	next := reflect.New(rv.Elem().Type()).Elem()
 	next.Set(rv.Elem())
-	if err := decodeInto(data, next, 0); err != nil {
+	if err := decodeInto(data, next, 0, false); err != nil {
 		return wrapError(ErrDecode, err)
 	}
 	rv.Elem().Set(next)
 	return nil
 }
 
-func decodeInto(data any, dst reflect.Value, depth int) error {
+// decodeInto converts data into dst. A strict decode takes a TOML document's value
+// by its own type alone: no text as a number, true or false or a list, no number or
+// true or false as text, and no fraction, nor any float, as a whole number.
+func decodeInto(data any, dst reflect.Value, depth int, strict bool) error {
 	if depth > maxValueDepth {
 		return fmt.Errorf("decode nesting exceeds %d", maxValueDepth)
 	}
@@ -115,7 +118,7 @@ func decodeInto(data any, dst reflect.Value, depth int) error {
 		if !dst.IsNil() {
 			next.Elem().Set(dst.Elem())
 		}
-		if err := decodeInto(data, next.Elem(), depth+1); err != nil {
+		if err := decodeInto(data, next.Elem(), depth+1, strict); err != nil {
 			return err
 		}
 		dst.Set(next)
@@ -189,6 +192,9 @@ func decodeInto(data any, dst reflect.Value, depth int) error {
 			dst.Set(reflect.ValueOf(*v))
 			return nil
 		}
+		if strict && dst.Kind() != reflect.String && dst.Kind() != reflect.Interface {
+			return takes(dst.Type())
+		}
 		switch dst.Kind() {
 		case reflect.Int, reflect.Int8, reflect.Int16, reflect.Int32, reflect.Int64:
 			v, err := strconv.ParseInt(s, 10, dst.Type().Bits())
@@ -258,7 +264,7 @@ func decodeInto(data any, dst reflect.Value, depth int) error {
 			}
 			seen[key] = true
 			if v, ok := m[key]; ok {
-				if err := decodeInto(v, dst.Field(i), depth+1); err != nil {
+				if err := decodeInto(v, dst.Field(i), depth+1, strict); err != nil {
 					return fmt.Errorf("%s: %w", toml.Key{key}, err)
 				}
 			}
@@ -274,7 +280,7 @@ func decodeInto(data any, dst reflect.Value, depth int) error {
 		next := reflect.MakeMapWithSize(dst.Type(), len(m))
 		for key, value := range m {
 			v := reflect.New(dst.Type().Elem()).Elem()
-			if err := decodeInto(value, v, depth+1); err != nil {
+			if err := decodeInto(value, v, depth+1, strict); err != nil {
 				return &keyRefusal{key: key, err: err}
 			}
 			next.SetMapIndex(reflect.ValueOf(key).Convert(dst.Type().Key()), v)
@@ -294,12 +300,15 @@ func decodeInto(data any, dst reflect.Value, depth int) error {
 			next = reflect.MakeSlice(dst.Type(), src.Len(), src.Len())
 		}
 		for i := 0; i < src.Len(); i++ {
-			if err := decodeInto(src.Index(i).Interface(), next.Index(i), depth+1); err != nil {
+			if err := decodeInto(src.Index(i).Interface(), next.Index(i), depth+1, strict); err != nil {
 				return fmt.Errorf("index %d: %w", i, err)
 			}
 		}
 		dst.Set(next)
 	case reflect.String:
+		if strict && src.Kind() != reflect.String {
+			return takes(dst.Type())
+		}
 		switch src.Kind() {
 		case reflect.String:
 			dst.SetString(src.String())
@@ -324,7 +333,7 @@ func decodeInto(data any, dst reflect.Value, depth int) error {
 		dst.SetBool(src.Bool())
 	default:
 		// toml words an overflow with the number, which a refusal never echoes
-		if toml.Decode(data, dst.Addr().Interface()) != nil {
+		if strict && (dst.CanInt() || dst.CanUint()) && src.CanFloat() || toml.Decode(data, dst.Addr().Interface()) != nil {
 			return takes(dst.Type())
 		}
 	}

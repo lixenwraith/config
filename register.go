@@ -126,7 +126,7 @@ func (n *candidate) register(path string, value any, set func(*configItem)) erro
 	item := n.items[path]
 	item.defaultValue = value
 	for _, held := range item.values {
-		if _, err := typedValue(item, held); err != nil {
+		if _, err := typedValue(item, held, false); err != nil {
 			return refused(path, err)
 		}
 	}
@@ -140,13 +140,13 @@ func (n *candidate) register(path string, value any, set func(*configItem)) erro
 }
 
 // admitValue is value as source holds it for path: a text source's list split,
-// checked against the default's type and detached from the caller. A refusal is
-// a KeyError at path.
+// a file's kept to its own TOML type, checked against the default's type and
+// detached from the caller. A refusal is a KeyError at path.
 func admitValue(path string, item configItem, source Source, value any) (any, error) {
 	if source == SourceEnv || source == SourceCLI {
 		value = textList(item.defaultValue, value)
 	}
-	_, err := typedValue(item, value)
+	_, err := typedValue(item, value, source == SourceFile)
 	if err == nil {
 		value, err = copyValue(value)
 	}
@@ -157,13 +157,14 @@ func admitValue(path string, item configItem, source Source, value any) (any, er
 }
 
 // typedValue converts value to the type of item's default, which an untyped nil
-// default leaves open; its error is the bare reason
-func typedValue(item configItem, value any) (any, error) {
+// default leaves open, a strict one a TOML document's by its own type alone; its
+// error is the bare reason
+func typedValue(item configItem, value any, strict bool) (any, error) {
 	if item.defaultValue == nil {
 		return value, nil
 	}
 	target := reflect.New(reflect.TypeOf(item.defaultValue)).Elem()
-	if err := decodeInto(value, target, 0); err != nil {
+	if err := decodeInto(value, target, 0, strict); err != nil {
 		return nil, err
 	}
 	// What a snapshot could not copy is refused here, not when a reader asks for it
@@ -236,7 +237,7 @@ func (n *candidate) merge(staged map[string]configItem) error {
 			return err
 		}
 		for _, held := range n.items[path].values {
-			if _, err := typedValue(staged[path], held); err != nil {
+			if _, err := typedValue(staged[path], held, false); err != nil {
 				return refused(path, err)
 			}
 		}

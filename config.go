@@ -399,7 +399,7 @@ func (n *candidate) set(source Source, path string, value any) error {
 		}
 		return nil
 	}
-	if value, err = typedValue(item, value); err != nil {
+	if value, err = typedValue(item, value, false); err != nil {
 		return refused(path, err)
 	}
 	item = n.own(path)

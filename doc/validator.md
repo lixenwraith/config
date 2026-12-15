@@ -11,8 +11,8 @@ and leaves the prior state.
 
 1. Each admitted value against its path's default type: overflow, a fractional
    integer, a non-finite float, text that is no duration, time, address or URL,
-   and a bare number for a duration are refused. An untyped nil default leaves
-   the type open.
+   a bare number for a duration and a file's value of another TOML type are
+   refused. An untyped nil default leaves the type open.
 2. The required paths, once Build has run: `RegisterRequired` and
    `required:"true"` fields must be set by a source that outranks the defaults,
    even to the default's value. A Config made by `New` checks them only in

@@ -5,7 +5,6 @@
 - Build admits no program-set values and no upgraded file into its one publication: a required path only a `Set` gives, or a file `Upgrade` would mend, fails Build. A `WithValues` and an upgrading file option on the Builder.
 - `Set`, `SetAll` and `SetSource` send no event: a subscriber learns of a program's own change only by reading. Notify the changed paths after the swap.
 - `Debug` and `Dump` print every value: a path cannot be declared secret. A mark at registration that masks it in both.
-- A file value converts as leniently as text does (`port = "8080"` loads on a number path). An option that takes a file's values by their TOML type alone.
 - `FileStore.Lock` holds between processes on Linux, macOS and the BSDs alone. A lock file, or the system's own lock, elsewhere.
 - A path registered after a load never receives what that load held, and stays in `UnknownKeys` until the next load, so a required path registered after Build always fails. Re-admit the kept document, variables and arguments on registration.
 - `EnvPrefix` beside `EnvTransform` is ignored without a word. Refuse the pair, or hand the prefix to the transform.
