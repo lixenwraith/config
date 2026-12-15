@@ -3,8 +3,10 @@
 package config
 
 import (
+	"errors"
 	"io/fs"
 	"os"
+	"strings"
 	"syscall"
 )
 
@@ -32,6 +34,29 @@ func checkFileMode(mode fs.FileMode) error {
 		return ErrFileMode
 	}
 	return nil
+}
+
+// checkPerm refuses a mode holding a permission bit of refuse, saying who may do
+// what with the file
+func checkPerm(mode, refuse fs.FileMode) error {
+	bad := mode.Perm() & refuse & 0o077
+	if bad == 0 {
+		return nil
+	}
+	who := "the file's group or others"
+	switch {
+	case bad&0o070 == 0:
+		who = "others"
+	case bad&0o007 == 0:
+		who = "the file's group"
+	}
+	var may []string
+	for i, verb := range []string{"read", "write", "run"} {
+		if bad&(0o044>>i) != 0 {
+			may = append(may, verb)
+		}
+	}
+	return wrapError(ErrFileMode, errors.New(who+" may "+strings.Join(may, " or ")+" it"))
 }
 
 func owner(info os.FileInfo) (uid, gid uint32, ok bool) {

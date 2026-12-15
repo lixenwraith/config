@@ -6,6 +6,7 @@ package config
 import (
 	"errors"
 	"fmt"
+	"io/fs"
 	"maps"
 	"reflect"
 	"slices"
@@ -34,9 +35,10 @@ type structCache struct {
 // SecurityOptions are the checks a FileStore applies to the file it reads and
 // writes; none is on unless set
 type SecurityOptions struct {
-	PreventPathTraversal bool  // refuse a relative path climbing above the working directory
-	EnforceFileOwnership bool  // Unix only: refuse a file of another user but root, or one writable by its group or all
-	MaxFileSize          int64 // bytes; zero for DefaultMaxFileSize
+	PreventPathTraversal bool        // refuse a relative path climbing above the working directory
+	EnforceFileOwnership bool        // Unix only: refuse a file of another user but root, or one writable by its group or all
+	RefusePerm           fs.FileMode // Unix only: refuse a file holding any of these permission bits, as 0o077 for its owner's alone
+	MaxFileSize          int64       // bytes; zero for DefaultMaxFileSize
 }
 
 // state is what a publication replaces whole. Once published, its items map and

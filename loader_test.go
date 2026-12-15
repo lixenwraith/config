@@ -101,7 +101,8 @@ unregistered = "ignored"
 
 // Update holds the store's lock, when it has one, across one load and one
 // store, gives edit nil for a store that holds nothing, stores only a result
-// that differs, and passes edit's error on with nothing stored
+// that differs, passes edit's error on with nothing stored, and reads and edits
+// again, twice, the document a store finds changed
 func TestUpdateStoresOnlyAChange(t *testing.T) {
 	m, stop := &memStore{}, errors.New("stop")
 	for i, step := range []struct {
@@ -135,6 +136,55 @@ func TestUpdateStoresOnlyAChange(t *testing.T) {
 	if string(m.data) != "a = 4\n" || m.unlocked != 2 {
 		t.Fatalf("a store without a lock holds %q after %d calls", m.data, m.unlocked)
 	}
+	// One that finds its document changed has it read and edited again, twice
+	again, edits := &memStore{}, 0
+	again.storing = func() error {
+		if edits%3 != 0 {
+			return ErrStoreChanged
+		}
+		return nil
+	}
+	edit := func([]byte) ([]byte, error) { edits++; return fmt.Appendf(nil, "a = %d\n", edits), nil }
+	if err := Update(again, edit); err != nil || edits != 3 || string(again.data) != "a = 3\n" {
+		t.Fatalf("a store changed twice: %v after %d edits, holding %q", err, edits, again.data)
+	}
+	again.storing = func() error { return ErrStoreChanged }
+	if err := Update(again, edit); err != ErrStoreChanged || edits != 6 || again.stores != 1 {
+		t.Fatalf("a store changed every time: %v after %d edits and %d stores", err, edits-3, again.stores)
+	}
+}
+
+// gate is a memStore whose lock is not granted until free is closed
+type gate struct {
+	memStore
+	waiting, free chan struct{}
+}
+
+func (g *gate) Lock() (func(), error) {
+	close(g.waiting)
+	<-g.free
+	return func() {}, nil
+}
+
+// An update waiting for its store's lock holds no other store's update: the
+// process's turn is taken once the lock is
+func TestAnUpdateWaitingForItsLockHoldsNoOther(t *testing.T) {
+	g := &gate{waiting: make(chan struct{}), free: make(chan struct{})}
+	one := func([]byte) ([]byte, error) { return []byte("a = 1\n"), nil }
+	held, other := make(chan error, 1), make(chan error, 1)
+	go func() { held <- Update(g, one) }()
+	<-g.waiting
+	go func() { other <- Update(&memStore{}, one) }()
+	select {
+	case err := <-other:
+		mustNoError(t, err)
+	case <-time.After(2 * time.Second):
+		t.Error("an update of another store waited for a lock it does not take")
+	}
+	close(g.free)
+	if mustNoError(t, <-held); string(g.data) != "a = 1\n" {
+		t.Errorf("the update that waited stored %q", g.data)
+	}
 }
 
 // LoadStore makes a store's document the file source and Document its text, a
@@ -151,8 +201,8 @@ func TestLoadStoreMakesADocumentTheFileSource(t *testing.T) {
 	}{
 		{"", ErrConfigNotFound, "nothing stored"},
 		{"value = ", ErrDecode, "failed to parse TOML: "},
-		{`value = "x"`, ErrTypeMismatch, "value: invalid integer: invalid syntax"},
-		{"[value]\nk = 1", ErrTypeMismatch, "value: cannot convert map[string]interface {} to int64"},
+		{`value = "x"`, ErrTypeMismatch, "value: takes a whole number"},
+		{"[value]\nk = 1", ErrTypeMismatch, "value: takes a whole number"},
 	} {
 		if tc.stored != "" {
 			mustNoError(t, m.Store([]byte(tc.stored)))
@@ -164,7 +214,7 @@ func TestLoadStoreMakesADocumentTheFileSource(t *testing.T) {
 	if err := c.LoadStore(nil); !errors.Is(err, ErrNotConfigured) {
 		t.Errorf("a nil store: %v", err)
 	}
-	mustNoError(t, m.Store(nil))
+	mustNoError(t, m.Store([]byte{}))
 	mustNoError(t, c.LoadStore(m))
 	if document := c.Document(); document == nil || len(document) != 0 {
 		t.Errorf("an empty document applied reads %#v", document)
@@ -197,6 +247,32 @@ func TestLoadStoreMakesADocumentTheFileSource(t *testing.T) {
 	}
 	if err := c.LoadStore(missing); !errors.Is(err, ErrConfigNotFound) || fmt.Sprint(err) != `config file "`+missing.Path+`" not found` {
 		t.Errorf("LoadStore of no file: %v", err)
+	}
+}
+
+// A Memory holds nothing until a document is stored and again once an empty one
+// is, hands out and keeps copies, and serves a Config as a file does: a Persist
+// into an empty one starts as the template
+func TestMemoryHoldsADocumentAsAFileDoes(t *testing.T) {
+	var m Memory
+	if _, err := m.Load(); !errors.Is(err, ErrConfigNotFound) {
+		t.Fatalf("the zero value loads: %v", err)
+	}
+	c := documentConfig(t)
+	mustNoError(t, c.Set("cell", 2.0))
+	mustNoError(t, c.Persist(&m))
+	held, err := m.Load()
+	if mustNoError(t, err); !strings.Contains(string(held), "cell = 2.0\n") || !strings.HasPrefix(string(held), "# settings\n") {
+		t.Fatalf("persisted into an empty one:\n%s", held)
+	}
+	held[0] = 'X'
+	if again, _ := m.Load(); again[0] == 'X' {
+		t.Error("a loaded document is the store's own bytes")
+	}
+	mustNoError(t, c.LoadStore(&m))
+	mustNoError(t, m.Store([]byte{}))
+	if _, err := m.Load(); !errors.Is(err, ErrConfigNotFound) {
+		t.Errorf("an empty document loads: %v", err)
 	}
 }
 
@@ -522,8 +598,8 @@ func TestTemplateValuesBecomeTheDefaults(t *testing.T) {
 		kind      error
 	}{
 		{"nope = 1\n[play]\nsfx_volme = 1\n", `template: unknown keys "nope", "play.sfx_volme"`, ErrPathNotRegistered},
-		{"[audio]\nbuffer_ms = \"fifty\"\n", "template: audio.buffer_ms: invalid integer: invalid syntax", ErrTypeMismatch},
-		{"play = 1\n", "template: play: not a table", ErrTypeMismatch},
+		{"[audio]\nbuffer_ms = \"fifty\"\n", "template: audio.buffer_ms: " + wholeInt, ErrTypeMismatch},
+		{"play = 1\n", "template: play: takes a table", ErrTypeMismatch},
 		{"cell = [", "template: failed to parse TOML: unexpected value token EOF at line 1", ErrDecode},
 		{"[play]\nsfx_volume = 3\n", "play.sfx_volume: is not 0 to 1", ErrValidation},
 	} {
@@ -545,10 +621,10 @@ func TestTemplateValuesBecomeTheDefaults(t *testing.T) {
 }
 
 // Upgrade drops each key no registration takes, an unknown table named once,
-// resets each value its type or a validator refuses, a value where a table
-// belongs too, and fills what the document lacks from the template, comments
-// included; the rest stays byte for byte, the changes come dropped, reset,
-// added, and upgrading the result changes nothing
+// resets each value its type or a validator refuses, its reason matching which,
+// a value where a table belongs too, and fills what the document lacks from the
+// template, comments included; the rest stays byte for byte, the changes come
+// dropped, reset, added, and upgrading the result changes nothing
 func TestUpgradeDropsResetsAndFills(t *testing.T) {
 	c := documentConfig(t)
 	mustNoError(t, c.Set("play.sfx_volume", 0.9)) // the document's own value is judged, not the one that masks it
@@ -557,11 +633,17 @@ func TestUpgradeDropsResetsAndFills(t *testing.T) {
 	want := "# my notes\ncell = 12 # wide\n\n[paths]\n# where content lives\nroot = \"\"\n\n" +
 		"[audio]\n# 0 or 10 to 200\nbuffer_ms = 50\n\n# play\n[play]\nsfx = true # keep me\n# 0 to 1\nsfx_volume = 0.5\n# the beat range\nslowest = 7\nfastest = 27\n"
 	wantChanges := `dropped journal <nil>; dropped paths."dotted.key" <nil>; dropped play.sfx_volme <nil>; dropped stray <nil>; ` +
-		"reset audio.buffer_ms invalid integer: invalid syntax; reset play.fastest " + errBeats.Error() + "; reset play.sfx_volume is not 0 to 1; reset play.slowest " + errBeats.Error() + "; " +
-		"added paths.root <nil>; "
-	list := func(changes []Change) (text string) {
+		"reset audio.buffer_ms " + wholeInt + " (a type's); reset play.fastest " + errBeats.Error() + " (a validator's); reset play.sfx_volume is not 0 to 1 (a validator's); " +
+		"reset play.slowest " + errBeats.Error() + " (a validator's); added paths.root <nil>; "
+	list := func(changes []Change) (text string) { // each with the kind its reason matches
 		for _, change := range changes {
-			text += fmt.Sprintf("%s %s %v; ", change.Kind, change.Path, change.Err)
+			text += fmt.Sprintf("%s %s %v", change.Kind, change.Path, change.Err)
+			for kind, whose := range map[error]string{ErrTypeMismatch: " (a type's)", ErrValidation: " (a validator's)"} {
+				if errors.Is(change.Err, kind) {
+					text += whose
+				}
+			}
+			text += "; "
 		}
 		return text
 	}
@@ -577,7 +659,7 @@ func TestUpgradeDropsResetsAndFills(t *testing.T) {
 		t.Errorf("a valid pair, %v: %s\n%s", err, list(changes), out)
 	}
 	// A reset table comes back from the template, and its keys are not named as added
-	if out, changes, err := c.Upgrade([]byte("play = 5\ncell = 1\n")); err != nil || list(changes) != "reset play not a table; added audio.buffer_ms <nil>; added paths.root <nil>; " ||
+	if out, changes, err := c.Upgrade([]byte("play = 5\ncell = 1\n")); err != nil || list(changes) != "reset play takes a table (a type's); added audio.buffer_ms <nil>; added paths.root <nil>; " ||
 		!strings.HasPrefix(string(out), "cell = 1\n") || !strings.HasSuffix(string(out), "# the beat range\nslowest = 7\nfastest = 27\n") {
 		t.Errorf("a value where a table belongs, %v: %s\n%s", err, list(changes), out)
 	}
@@ -766,7 +848,7 @@ func TestFailedPersistStoresNothingAndKeepsAllPending(t *testing.T) {
 		text string
 	}{
 		{"[play]\nfastest = 20 # another program's\n", ErrValidation, "play.slowest: " + errBeats.Error() + "\nplay.fastest: " + errBeats.Error()},
-		{"[audio]\nbuffer_ms = \"fifty\"\n", ErrTypeMismatch, "audio.buffer_ms: invalid integer: invalid syntax"},
+		{"[audio]\nbuffer_ms = \"fifty\"\n", ErrTypeMismatch, "audio.buffer_ms: " + wholeInt},
 		{"play = 1\n", ErrFileFormat, "key play.slowest is inside the value of play"},
 		{"cell = [", ErrDecode, "failed to parse TOML: unexpected value token EOF at line 1"},
 		{"[play]\nfastest = 35\n", full, "the disk is full"},
@@ -868,12 +950,13 @@ func TestEditBudgetRefusesInsteadOfRunningLong(t *testing.T) {
 	var doc strings.Builder
 	c := New()
 	values := make(map[string]any)
-	for i := range keys {
-		fmt.Fprintf(&doc, "stray%d = 1\n", i)
+	for i := range keys { // each refused by its type, which an upgrade resets a round apiece
+		fmt.Fprintf(&doc, "known%d = \"x\"\n", i)
 		mustNoError(t, c.Register(fmt.Sprint("known", i), 0))
 		values[fmt.Sprint("known", i)] = 1
 	}
-	doc.WriteString(strings.Repeat("# "+strings.Repeat("x", 1021)+"\n", 1<<10))
+	filler := strings.Repeat("# "+strings.Repeat("x", 1021)+"\n", 1<<10)
+	doc.WriteString(filler)
 	mustNoError(t, c.SetAll(SourceRuntime, values))
 	path := filepath.Join(t.TempDir(), "c.toml")
 	writeTestFile(t, path, []byte(doc.String()), 0600)
@@ -889,6 +972,15 @@ func TestEditBudgetRefusesInsteadOfRunningLong(t *testing.T) {
 	}
 	if held, _ := os.ReadFile(path); string(held) != doc.String() {
 		t.Error("a refused edit wrote the file")
+	}
+	// Keys no path takes go in one edit, whatever their number: 3000 over 1 MiB
+	strays := strings.Builder{}
+	strays.WriteString(filler + "\n")
+	for i := range 3000 {
+		fmt.Fprintf(&strays, "stray%d = 1\n", i)
+	}
+	if out, changes, err := New().Upgrade([]byte(strays.String())); err != nil || len(changes) != 3000 || strings.Contains(string(out), "stray") {
+		t.Errorf("3000 keys no path takes: %d changes, %v", len(changes), err)
 	}
 	// A list's tables that read the same cost nothing, a nil field being no key: one
 	// port of 300 tables is written

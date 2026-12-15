@@ -356,9 +356,9 @@ func TestBuildErrorOrder(t *testing.T) {
 		text           string
 		matches        []error
 	}{
-		{bad, "x", "--port=y", false, `config file "` + bad + `": port: invalid integer: invalid syntax`, []error{ErrTypeMismatch}},
-		{missing, "x", "--port=y", false, "ZZ_PORT: invalid integer: invalid syntax\n--port: invalid integer: invalid syntax", []error{ErrTypeMismatch, ErrEnvParse, ErrCLIParse}},
-		{missing, "", "--port=y", false, "--port: invalid integer: invalid syntax", []error{ErrTypeMismatch, ErrCLIParse}},
+		{bad, "x", "--port=y", false, `config file "` + bad + `": port: takes a whole number`, []error{ErrTypeMismatch}},
+		{missing, "x", "--port=y", false, "ZZ_PORT: takes a whole number\n--port: takes a whole number", []error{ErrTypeMismatch, ErrEnvParse, ErrCLIParse}},
+		{missing, "", "--port=y", false, "--port: takes a whole number", []error{ErrTypeMismatch, ErrCLIParse}},
 		{missing, "", "", false, "missing required configuration: port", []error{ErrValidation}},
 		{missing, "", "--port=80", false, "port 80 is below 1024", []error{ErrValidation}},
 		{missing, "", "--port=1500", false, "port 1500 is below 2000", []error{ErrValidation}},
@@ -568,7 +568,7 @@ func TestBuildBindsFlagsInItsOnePublication(t *testing.T) {
 	}{
 		{[]string{"-p", "9090"}, ErrValidation, "tls needs a cert"},
 		{[]string{"-cert=c.pem"}, ErrValidation, "missing required configuration: port"},
-		{[]string{"-p", "x"}, ErrCLIParse, "flag -p: invalid integer: invalid syntax"},
+		{[]string{"-p", "x"}, ErrCLIParse, "flag -p: takes a whole number"},
 	} {
 		if c, _, err := build(tc.args...); c != nil || !errors.Is(err, tc.kind) || fmt.Sprint(err) != tc.text {
 			t.Errorf("%q: built %v, err = %v, want %q", tc.args, c != nil, err, tc.text)

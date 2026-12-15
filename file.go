@@ -33,18 +33,41 @@ type Store interface {
 	Store(data []byte) error
 }
 
+// Memory is a Store in memory, for a test or a host with no file system. It holds
+// nothing, as a file not there yet, while its document is empty; the zero value
+// is ready, and it is safe for concurrent use.
+type Memory struct {
+	mu  sync.Mutex
+	doc []byte
+}
+
+func (m *Memory) Load() ([]byte, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if len(m.doc) == 0 {
+		return nil, wrapError(ErrConfigNotFound, errors.New("nothing stored"))
+	}
+	return slices.Clone(m.doc), nil
+}
+
+func (m *Memory) Store(data []byte) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.doc = slices.Clone(data)
+	return nil
+}
+
 // updating makes Update one read and write at a time in this process: not every
 // host locks across processes
 var updating sync.Mutex
 
 // Update replaces s's document with edit's result: under s's lock when it offers
-// one, it loads the document (old, nil when s holds nothing) and stores the result
-// only when it differs, a FileStore's only over the file it loaded. One runs at a
-// time in the process: edit, s's methods or a Persist's or WriteUpgrade's validators
-// calling Update, Save, SaveSource, Persist or WriteUpgrade of any Config wait for good.
+// one, it loads (old, nil when s holds nothing) and stores only a result that
+// differs, a FileStore's only over the file it loaded; one that changed meanwhile
+// is read and edited again, twice, then ErrStoreChanged. One runs at a time in the
+// process: an Update or a save called from within one waits for good.
 func Update(s Store, edit func(old []byte) ([]byte, error)) error {
-	updating.Lock()
-	defer updating.Unlock()
+	// Before the process's turn: another process's hold delays no other store's update
 	if locker, ok := s.(interface{ Lock() (func(), error) }); ok {
 		unlock, err := locker.Lock()
 		if err != nil {
@@ -52,6 +75,17 @@ func Update(s Store, edit func(old []byte) ([]byte, error)) error {
 		}
 		defer unlock()
 	}
+	updating.Lock()
+	defer updating.Unlock()
+	for try := 0; ; try++ {
+		if err := update(s, edit); try == 2 || !errors.Is(err, ErrStoreChanged) {
+			return err
+		}
+	}
+}
+
+// update is one read, edit and write of s's document, its locks held
+func update(s Store, edit func(old []byte) ([]byte, error)) error {
 	load, store := s.Load, s.Store
 	if f, ok := fileOf(s); ok {
 		// A link re-pointed between the load and the store would carry one file's text,
@@ -82,12 +116,14 @@ func Update(s Store, edit func(old []byte) ([]byte, error)) error {
 }
 
 // FileStore is the TOML file at Path, read and written under Security's checks.
-// A file Store makes gets Mode, 0600 when zero; Lock waits LockWait for another
-// writer, a second when zero.
+// A file Store makes gets Mode, 0600 when zero, and a directory DirMode,
+// DirPermissions when zero; Lock waits LockWait for another writer, a second
+// when zero.
 type FileStore struct {
 	Path     string
 	Security SecurityOptions
 	Mode     fs.FileMode
+	DirMode  fs.FileMode
 	LockWait time.Duration
 }
 
@@ -174,6 +210,9 @@ func (f FileStore) read(ctx context.Context) (*fileSnapshot, error) {
 			return nil, err
 		}
 	}
+	if err := checkPerm(info.Mode(), f.Security.RefusePerm); err != nil {
+		return nil, err
+	}
 	limit := f.Security.limit()
 	if info.Size() > limit {
 		return nil, wrapError(ErrFileAccess, fmt.Errorf("exceeds maximum size %d", limit))
@@ -194,7 +233,7 @@ func (f FileStore) read(ctx context.Context) (*fileSnapshot, error) {
 		return nil, wrapError(ErrFileAccess, err)
 	}
 	if info.Size() != after.Size() || !info.ModTime().Equal(after.ModTime()) {
-		return nil, wrapError(ErrFileAccess, errors.New("changed during read"))
+		return nil, wrapError(ErrStoreChanged, errors.New("changed during read"))
 	}
 	if err := ctx.Err(); err != nil {
 		return nil, err
@@ -329,11 +368,14 @@ func (d dirAt) readlink(name string) (string, error) {
 	return os.Readlink(d.join(name))
 }
 
-func (d dirAt) mkdir(name string) error {
-	if d.root != nil {
-		return d.root.Mkdir(name, DirPermissions)
+func (d dirAt) mkdir(name string, mode fs.FileMode) error {
+	if mode = mode.Perm(); mode == 0 {
+		mode = DirPermissions
 	}
-	return os.Mkdir(d.join(name), DirPermissions)
+	if d.root != nil {
+		return d.root.Mkdir(name, mode)
+	}
+	return os.Mkdir(d.join(name), mode)
 }
 
 // at holds d open where its path leads, the directory seen there: on Unix "/."
@@ -351,14 +393,14 @@ func (d dirAt) at() (dirAt, error) {
 }
 
 // open opens the directory d holds at name, which must be the one seen there:
-// one gone or swapped since, which os.Root may find escaping it, is errMoved
+// one gone or swapped since, which os.Root may find escaping it, is ErrStoreChanged
 func (d dirAt) open(name string, seen fs.FileInfo) (dirAt, error) {
 	root, err := d.root.OpenRoot(name + "/.")
 	if err == nil {
 		return d.held(root, name, seen)
 	}
 	if now, e := d.root.Lstat(name); errors.Is(e, fs.ErrNotExist) || e == nil && !os.SameFile(now, seen) {
-		return dirAt{}, errMoved
+		return dirAt{}, ErrStoreChanged
 	}
 	return dirAt{}, d.failed("open", name, err)
 }
@@ -370,7 +412,7 @@ func (d dirAt) held(root *os.Root, name string, seen fs.FileInfo) (dirAt, error)
 	case err != nil:
 		err = d.failed("open", name, err)
 	case seen != nil && !os.SameFile(info, seen):
-		err = errMoved
+		err = ErrStoreChanged
 	default:
 		return dirAt{root, d.join(name), info}, nil
 	}
@@ -505,11 +547,11 @@ func (f FileStore) target(make bool) (*place, error) {
 				if err := f.refuses(d.path, nil); err != nil {
 					return nil, err
 				}
-				if err := d.mkdir(name); err != nil && !errors.Is(err, fs.ErrExist) {
+				if err := d.mkdir(name, f.DirMode); err != nil && !errors.Is(err, fs.ErrExist) {
 					return nil, d.failed("mkdir", name, err)
 				}
 				if info, err = d.lstat(name, false); errors.Is(err, fs.ErrNotExist) {
-					return nil, errMoved
+					return nil, ErrStoreChanged
 				}
 			}
 			switch {
@@ -597,13 +639,14 @@ var errOwnerLost = wrapError(ErrFileOwner, errors.New("the file belongs to anoth
 // too, and a directory the writer may not write
 func (f FileStore) refuses(dir string, held fs.FileInfo) error {
 	var err error
+	mode := f.Mode // what the file has once stored
 	if held == nil {
 		if f.Security.EnforceFileOwnership {
 			err = checkFileMode(f.Mode)
 		}
 	} else {
 		uid, _, owned := owner(held)
-		switch {
+		switch mode = held.Mode(); {
 		case !held.Mode().IsRegular():
 			err = wrapError(ErrFileAccess, errRegular)
 		case held.Mode().Perm()&0o222 == 0:
@@ -613,6 +656,9 @@ func (f FileStore) refuses(dir string, held fs.FileInfo) error {
 		case f.Security.EnforceFileOwnership:
 			err = checkFileOwner(held)
 		}
+	}
+	if err == nil {
+		err = checkPerm(mode, f.Security.RefusePerm)
 	}
 	if err == nil {
 		if err = dirWritable(dir); err != nil {
@@ -675,19 +721,17 @@ func (f FileStore) store(data []byte, loaded *fs.FileInfo) error {
 		switch {
 		case err != nil:
 		case loaded != nil && !(p.held == nil && *loaded == nil || os.SameFile(p.held, *loaded)):
-			err = errMoved
+			err = ErrStoreChanged
 		default:
 			err = f.replace(p, data)
 		}
 		p.close()
 		// What stands there may move between the check and the write: checked again, twice
-		if err != errMoved || try == 2 {
+		if err != ErrStoreChanged || try == 2 {
 			return err
 		}
 	}
 }
-
-var errMoved = wrapError(ErrFileAccess, errors.New("the file was replaced while it was checked"))
 
 // replace writes data beside p's file and renames it over p.held, which must
 // still be what stands there, all in the directory the walk checked and opened
@@ -703,7 +747,7 @@ func (f FileStore) replace(p *place, data []byte) error {
 	case err == nil && held != nil && os.SameFile(held, now):
 		mode = held.Mode().Perm()
 	case err == nil || errors.Is(err, fs.ErrNotExist):
-		return errMoved
+		return ErrStoreChanged
 	default:
 		return wrapError(ErrFileAccess, err)
 	}
@@ -914,7 +958,7 @@ type keysRead struct {
 	scalars []string       // the keys holding a value where registered paths need a table
 }
 
-var errTable = errors.New("not a table")
+var errTable = takes(reflect.TypeFor[map[string]any]())
 
 // refusal is what a load makes of the keys before a value is typed: a value
 // where a table belongs, at its key, then, when strict, the keys no path takes
@@ -1081,7 +1125,8 @@ const (
 )
 
 // Change is one thing an Upgrade did. Path is the key as UnknownKeys spells
-// one; Err is why a value was reset, the reason alone.
+// one; Err is why a value was reset, the reason alone, matching ErrTypeMismatch
+// for a type's refusal and ErrValidation for a validator's.
 type Change struct {
 	Kind ChangeKind
 	Path string
@@ -1147,7 +1192,7 @@ func (c *Config) upgrade(base state, data []byte) ([]byte, []Change, error) {
 		delete(read.values, path)
 	}
 	for _, path := range read.scalars {
-		resetPath(path, errTable)
+		resetPath(path, wrapError(ErrTypeMismatch, errTable))
 	}
 	read.unknown, read.strays, read.scalars = nil, nil, nil
 	// Each round resets what a type, then the validators, refuse of what the document still holds; one that resets nothing ends it
@@ -1161,10 +1206,14 @@ func (c *Config) upgrade(base state, data []byte) ([]byte, []Change, error) {
 			break
 		}
 		held := slices.Sorted(maps.Keys(read.values))
+		kind := ErrValidation // a validator's refusal, unless a type's
+		if f, ok := refusal.(*failure); ok && f.kind == ErrTypeMismatch {
+			kind = ErrTypeMismatch
+		}
 		for _, named := range keyErrors(refusal, nil) {
 			for _, path := range held {
 				if _, still := read.values[path]; still && related(path, named.Path) {
-					resetPath(path, named.Err)
+					resetPath(path, wrapError(kind, named.Err))
 				}
 			}
 		}
@@ -1211,17 +1260,19 @@ func (c *Config) upgrade(base state, data []byte) ([]byte, []Change, error) {
 	return slices.Clone(doc.Bytes()), slices.Concat(dropped, reset, added), nil
 }
 
-// remove deletes keys from doc, each with the comments that are its own
+// remove deletes keys from doc, each with the comments that are its own: one
+// edit, which toml parses for once, and once more where a key leaves an inline value
 func remove(doc *toml.Document, keys []toml.Key, left *budget) error {
-	err := left.spend(int64(len(keys)) * int64(len(doc.Bytes())))
-	for _, key := range keys {
-		if err == nil {
-			if _, err = doc.Delete(key); err != nil {
-				err = wrapError(ErrFileFormat, err)
-			}
-		}
+	if len(keys) == 0 {
+		return nil
 	}
-	return err
+	if err := left.spend(2 * int64(len(doc.Bytes()))); err != nil {
+		return err
+	}
+	if _, err := doc.Delete(keys...); err != nil {
+		return wrapError(ErrFileFormat, err)
+	}
+	return nil
 }
 
 // fillSource is the template as Upgrade fills a document from it: less each key

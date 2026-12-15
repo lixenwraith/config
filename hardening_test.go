@@ -521,6 +521,48 @@ func TestConversionErrorsOmitValues(t *testing.T) {
 	}
 }
 
+// A value of another kind, or out of its path's range, is refused by what the
+// path takes, in no Go type's words: a number where true or false belongs, text
+// or a fraction where a whole number does, a value where a table or a list does
+func TestARefusalSaysWhatThePathTakes(t *testing.T) {
+	type C struct {
+		On    bool              `toml:"on"`
+		Count int64             `toml:"count"`
+		Port  uint16            `toml:"port"`
+		Tiny  int8              `toml:"tiny"`
+		Size  uint64            `toml:"size"`
+		Ratio float64           `toml:"ratio"`
+		Name  string            `toml:"name"`
+		Tags  []string          `toml:"tags"`
+		Meta  map[string]string `toml:"meta"`
+		Sub   struct {
+			K int64 `toml:"k"`
+		} `toml:"sub"`
+		At time.Time `toml:"at"`
+	}
+	c := New()
+	mustNoError(t, c.RegisterStruct("", C{}))
+	for doc, want := range map[string]string{
+		"on = 3":          "on: takes true or false",
+		`count = "x"`:     "count: takes a whole number",
+		"count = 1.5":     "count: takes a whole number",
+		"port = 70000":    "port: takes a whole number from 0 to 65535",
+		"tiny = [1]":      "tiny: takes a whole number from -128 to 127",
+		"size = -1":       "size: takes a whole number, 0 or more",
+		"ratio = true":    "ratio: takes a number",
+		"name = [1]":      "name: takes text",
+		"tags = 3":        "tags: takes a list",
+		"meta = 3":        "meta: takes a table",
+		"sub = 3":         "sub: takes a table",
+		"[sub]\nk = true": "sub.k: takes a whole number",
+		"at = 5":          "at: invalid time: want RFC 3339",
+	} {
+		if err := c.LoadStore(holding(doc)); !errors.Is(err, ErrTypeMismatch) || err.Error() != want {
+			t.Errorf("%q: %v, want %s", doc, err, want)
+		}
+	}
+}
+
 // An error quotes the text it echoes and escapes the names it gives as a file's,
 // a quote kept as written, so a control rune from a source or a program's name
 // reaches a log or a terminal escaped
@@ -896,7 +938,7 @@ func TestFileErrorsCarryOneKind(t *testing.T) {
 		{dir, ErrFileAccess, ": must be a regular file"},
 		{file("named.json", "port = 1"), ErrFileFormat, ": unsupported file format"},
 		{file("syntax.toml", "port = "), ErrDecode, ": failed to parse TOML: "},
-		{file("type.toml", `port = "x"`), ErrTypeMismatch, ": port: invalid integer: invalid syntax"},
+		{file("type.toml", `port = "x"`), ErrTypeMismatch, ": port: takes a whole number"},
 	} {
 		c := New()
 		mustNoError(t, c.RegisterStruct("", C{}))
@@ -929,11 +971,11 @@ func TestTextSourceErrorsNameWhatTheUserWrote(t *testing.T) {
 		origin, kind error
 		text         string
 	}{
-		{c.LoadEnv("ZZ_"), ErrEnvParse, ErrTypeMismatch, "ZZ_PORT: invalid integer: invalid syntax"},
-		{c.LoadCLI([]string{"--port=x"}), ErrCLIParse, ErrTypeMismatch, "--port: invalid integer: invalid syntax"},
+		{c.LoadEnv("ZZ_"), ErrEnvParse, ErrTypeMismatch, "ZZ_PORT: takes a whole number"},
+		{c.LoadCLI([]string{"--port=x"}), ErrCLIParse, ErrTypeMismatch, "--port: takes a whole number"},
 		{c.LoadCLI([]string{"--po!rt=1"}), ErrCLIParse, ErrInvalidPath, `--po!rt: invalid path segment "po!rt"`},
-		{c.BindFlags(parsedFlags(t, "-port=x"), nil), ErrCLIParse, ErrTypeMismatch, "flag -port: invalid integer: invalid syntax"},
-		{c.BindFlags(parsedFlags(t, "-other=x"), map[string]string{"other": "port"}), ErrCLIParse, ErrTypeMismatch, "flag -other: invalid integer: invalid syntax"},
+		{c.BindFlags(parsedFlags(t, "-port=x"), nil), ErrCLIParse, ErrTypeMismatch, "flag -port: takes a whole number"},
+		{c.BindFlags(parsedFlags(t, "-other=x"), map[string]string{"other": "port"}), ErrCLIParse, ErrTypeMismatch, "flag -other: takes a whole number"},
 	} {
 		if !errors.Is(tc.err, tc.origin) || !errors.Is(tc.err, tc.kind) || fmt.Sprint(tc.err) != tc.text {
 			t.Errorf("err = %v, want %q under %v and %v", tc.err, tc.text, tc.origin, tc.kind)
@@ -1175,7 +1217,7 @@ func TestRefusedValueIsAKeyError(t *testing.T) {
 			t.Errorf("%s: %v", layer, err)
 		}
 	}
-	if err := c.Set("server.port", "x"); err.Error() != "server.port: invalid integer: invalid syntax" {
+	if err := c.Set("server.port", "x"); err.Error() != "server.port: takes a whole number" {
 		t.Errorf("Set: %v", err)
 	}
 }

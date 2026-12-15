@@ -47,13 +47,18 @@ var (
 	ErrFileAccess = errors.New("file access denied")
 
 	// ErrFileOwner and ErrFileMode are what EnforceFileOwnership refuses, a file of another
-	// user but root and one its group or others may write; ErrFileOwner is also a store through
-	// a link, on the way or at the file, of another user than what it names or one another user
-	// may have put in its way, or over a file the writer cannot leave its owner's. ErrStoreBusy
-	// is a store's lock another writer held too long. Each is ErrFileAccess too.
+	// user but root and one its group or others may write, ErrFileMode a bit RefusePerm names
+	// too; ErrFileOwner is also a store through a link, on the way or at the file, of another
+	// user than what it names or one another user may have put in its way, or over a file the
+	// writer cannot leave its owner's. Each is ErrFileAccess too.
 	ErrFileOwner = wrapError(ErrFileAccess, errors.New("the file belongs to another user"))
 	ErrFileMode  = wrapError(ErrFileAccess, errors.New("the file's group or others may write it"))
-	ErrStoreBusy = wrapError(ErrFileAccess, errors.New("the store stayed locked by another writer"))
+
+	// ErrStoreBusy is a store's lock another writer held too long, ErrStoreChanged a document
+	// another writer replaced or changed under a read or an update, which Update tries again
+	// twice. Each is ErrFileAccess too.
+	ErrStoreBusy    = wrapError(ErrFileAccess, errors.New("the store stayed locked by another writer"))
+	ErrStoreChanged = wrapError(ErrFileAccess, errors.New("the file was replaced while it was checked"))
 )
 
 // failure is the one error type config makes. errors.Is matches its kind and, for
