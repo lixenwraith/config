@@ -1122,8 +1122,10 @@ func (n *candidate) setTemplate(root map[string]any, doc []byte) error {
 		err = wrapError(ErrPathNotRegistered, errors.New(unknownText(read.unknown)))
 	}
 	for _, path := range slices.Sorted(maps.Keys(read.values)) {
-		if err == nil {
-			err = n.set(SourceDefault, path, read.values[path])
+		if err == nil { // a value keeps its TOML type, as a file's does
+			if _, err = admitValue(path, n.items[path], SourceFile, read.values[path]); err == nil {
+				err = n.set(SourceDefault, path, read.values[path])
+			}
 		}
 	}
 	if err != nil {
@@ -1899,7 +1901,7 @@ func keeping(want, have any, t reflect.Type, depth int) any {
 		// decode; text spells it one way (fmt sorts a map's keys), so tables pair by a lookup
 		form := func(v any) (any, string) {
 			out := reflect.New(t.Elem()).Elem()
-			if decodeInto(v, out, 0) != nil {
+			if decodeInto(v, out, 0, false) != nil {
 				return nil, ""
 			}
 			plain, err := fileValue(out, 0)
@@ -2014,11 +2016,11 @@ func heldAt(tree map[string]any, path string) (any, bool) {
 // reads reports that have, a value a document holds, reads as want in item's
 // type: 0 on a float path reads as 0.0, and is not written again
 func reads(item configItem, have, want any) bool {
-	a, err := typedValue(item, have)
+	a, err := typedValue(item, have, false)
 	if err != nil {
 		return false
 	}
-	b, err := typedValue(item, want)
+	b, err := typedValue(item, want, false)
 	return err == nil && reflect.DeepEqual(a, b)
 }
 
@@ -2090,7 +2092,7 @@ func fileForm(path string, item configItem, value any) (any, error) {
 	if value == nil {
 		return nil, nil
 	}
-	value, err := typedValue(item, value)
+	value, err := typedValue(item, value, false)
 	if err == nil {
 		value, err = fileValue(reflect.ValueOf(value), 0)
 	}

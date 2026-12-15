@@ -456,9 +456,51 @@ func TestRegistrationAndRequiredContracts(t *testing.T) {
 	}
 }
 
-// A string from a file, a map or a Set is one list entry, as a pattern or a DN
-// may hold commas; environment and command-line text splits at commas, a byte
-// list's too
+// A file's value, and a template's, keeps its TOML type: text is no number, true
+// or false or list, a number or true or false is no text, and a float no whole
+// number, though a whole number is a number. Environment and command-line text,
+// and a program's Set, still convert.
+func TestAFileValueKeepsItsTOMLType(t *testing.T) {
+	type C struct {
+		Port  int64         `toml:"port"`
+		Ratio float64       `toml:"ratio"`
+		On    bool          `toml:"on"`
+		Name  string        `toml:"name"`
+		Tags  []string      `toml:"tags"`
+		Wait  time.Duration `toml:"wait"`
+	}
+	c, err := NewBuilder().WithTarget(&C{}).WithArgs(nil).Build()
+	mustNoError(t, err)
+	m := &memStore{}
+	for doc, want := range map[string]string{
+		`port = "8080"`: "port: takes a whole number",
+		`port = 80.0`:   "port: takes a whole number",
+		`on = "true"`:   "on: takes true or false",
+		`name = 3`:      "name: takes text",
+		`name = true`:   "name: takes text",
+		`tags = "a,b"`:  "tags: takes a list",
+		`tags = [1]`:    "tags: index 0: takes text",
+	} {
+		mustNoError(t, m.Store([]byte(doc+"\n")))
+		if err := c.LoadStore(m); !errors.Is(err, ErrTypeMismatch) || err.Error() != want {
+			t.Errorf("%s: %v, want %q", doc, err, want)
+		}
+	}
+	mustNoError(t, m.Store([]byte("port = 80\nratio = 1\non = true\nname = \"x\"\ntags = [\"a\"]\nwait = \"1s\"\n")))
+	mustNoError(t, c.LoadStore(m))
+	mustNoError(t, c.LoadCLI([]string{"--port=8081"}))
+	mustNoError(t, c.Set("ratio", "0.5"))
+	if v, _ := c.AsStruct(); v.(*C).Port != 8081 || v.(*C).Ratio != 0.5 || v.(*C).Wait != time.Second {
+		t.Errorf("read %+v", v)
+	}
+	if err := c.SetTemplate([]byte("name = 3\n")); !errors.Is(err, ErrTypeMismatch) || err.Error() != "template: name: takes text" {
+		t.Errorf("a template's number as text: %v", err)
+	}
+}
+
+// A string from a map or a Set is one list entry, as a pattern or a DN may hold
+// commas, and so is one in a file's array; environment and command-line text
+// splits at commas, a byte list's too
 func TestOnlyTextSourcesSplitLists(t *testing.T) {
 	type C struct {
 		Patterns []string `toml:"patterns"`
@@ -467,7 +509,7 @@ func TestOnlyTextSourcesSplitLists(t *testing.T) {
 		Key      []byte   `toml:"key"`
 	}
 	path := filepath.Join(t.TempDir(), "c.toml")
-	writeTestFile(t, path, []byte(`patterns = "password=\\S{8,64}"`+"\n"), 0600)
+	writeTestFile(t, path, []byte(`patterns = ["password=\\S{8,64}"]`+"\n"), 0600)
 	t.Setenv("ZZ_HOSTS", "a,b")
 	t.Setenv("ZZ_KEY", "1,2,255")
 	cfg, err := NewBuilder().WithTarget(&C{}).WithEnvPrefix("ZZ_").WithArgs([]string{"--tags=x,y"}).WithFile(path).Build()

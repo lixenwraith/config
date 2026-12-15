@@ -154,7 +154,7 @@ func (c *Config) ExportEnv(prefix string) map[string]string {
 // differs from the default: a scalar, or a list's scalars joined by commas, which
 // none may hold. Empty text reads as unset, and a variable holds no NUL.
 func envText(item configItem) (string, bool) {
-	value, err := typedValue(item, item.currentValue)
+	value, err := typedValue(item, item.currentValue, false)
 	if err != nil || reflect.DeepEqual(value, item.defaultValue) {
 		return "", false
 	}
