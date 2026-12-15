@@ -8,7 +8,8 @@ The file source is one TOML document, held by a `Store`. `LoadFile(path)` is
 - A load parses and checks before it publishes: a syntax error, a refused value,
   an unknown key under strict keys, a required path or a validator's refusal, and
   a failed read all leave the prior values, document and store.
-- Only registered paths are applied; a registered map takes a whole table. A value
+- Only registered paths are applied; a registered map takes a whole table, less
+  the keys an [open table](document.md#open-tables) does not take. A value
   where registered paths need a table is refused at that key (`server: takes a
   table`). A key the document lacks takes the file's value away, exposing the next
   source.

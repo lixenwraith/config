@@ -992,8 +992,9 @@ func (s *state) fileKeys(root map[string]any) keysRead {
 			case strings.Contains(k, "."), !registered && !above[path]: // no registered segment holds a dot
 				read.unknown, read.strays = append(read.unknown, key.String()), append(read.strays, key)
 			case registered:
-				read.values[path] = table[k]
-				read.untaken(table[k], reflect.TypeOf(item.defaultValue), key.String(), key, 0)
+				value := read.taken(table[k], key, s.open[path])
+				read.values[path] = value
+				read.untaken(value, reflect.TypeOf(item.defaultValue), key.String(), key, 0)
 			case isTable:
 				walk(sub, key)
 			default:
@@ -1003,6 +1004,25 @@ func (s *state) fileKeys(root map[string]any) keysRead {
 	}
 	walk(root, nil)
 	return read
+}
+
+// taken is v, the value at key, less the keys keyOf refuses where it is an open
+// table's, each of which it adds to the unknown keys
+func (r *keysRead) taken(v any, at toml.Key, keyOf keyNames) any {
+	table, ok := v.(map[string]any)
+	if keyOf == nil || !ok {
+		return v
+	}
+	kept := make(map[string]any, len(table))
+	for _, k := range slices.Sorted(maps.Keys(table)) {
+		if _, takes := keyOf(k); takes {
+			kept[k] = table[k]
+		} else {
+			key := append(slices.Clip(at), k)
+			r.unknown, r.strays = append(r.unknown, key.String()), append(r.strays, key)
+		}
+	}
+	return kept
 }
 
 // untaken adds the keys of v, the value at name, that t does not take: a struct
@@ -1191,6 +1211,15 @@ func (c *Config) upgrade(base state, data []byte) ([]byte, []Change, error) {
 		reset, gone, back = append(reset, Change{Kind: ChangeReset, Path: path, Err: reason}), append(gone, key), append(back, key)
 		delete(read.values, path)
 	}
+	// An open table's key goes alone; it stands reset if the fill brings the template's back
+	var keyed []openReset
+	resetKey := func(path, name string, reason error) {
+		key := append(toml.Key(strings.Split(path, ".")), name)
+		table := maps.Clone(read.values[path].(map[string]any))
+		delete(table, name)
+		read.values[path], keyed = table, append(keyed, openReset{len(reset), path, name})
+		reset, gone = append(reset, Change{Kind: ChangeReset, Path: key.String(), Err: reason}), append(gone, key)
+	}
 	for _, path := range read.scalars {
 		resetPath(path, wrapError(ErrTypeMismatch, errTable))
 	}
@@ -1205,28 +1234,48 @@ func (c *Config) upgrade(base state, data []byte) ([]byte, []Change, error) {
 		if refusal == nil {
 			break
 		}
-		held := slices.Sorted(maps.Keys(read.values))
 		kind := ErrValidation // a validator's refusal, unless a type's
 		if f, ok := refusal.(*failure); ok && f.kind == ErrTypeMismatch {
 			kind = ErrTypeMismatch
 		}
+		// The first refusal at a path or a key stands; a path reset whole takes its keys' with it
+		whole, keys := make(map[string]error), make(map[string]map[string]error)
 		for _, named := range keyErrors(refusal, nil) {
-			for _, path := range held {
-				if _, still := read.values[path]; still && related(path, named.Path) {
-					resetPath(path, wrapError(kind, named.Err))
+			for path, value := range read.values {
+				switch name, held, why := base.openKey(path, named, value); {
+				case held:
+					if keys[path] == nil {
+						keys[path] = make(map[string]error)
+					}
+					if _, said := keys[path][name]; !said {
+						keys[path][name] = wrapError(kind, why)
+					}
+				case related(path, named.Path):
+					if _, said := whole[path]; !said {
+						whole[path] = wrapError(kind, named.Err)
+					}
 				}
+			}
+		}
+		for _, path := range slices.Sorted(maps.Keys(read.values)) {
+			if reason, ok := whole[path]; ok {
+				resetPath(path, reason)
+				continue
+			}
+			for _, name := range slices.Sorted(maps.Keys(keys[path])) {
+				resetKey(path, name, keys[path][name])
 			}
 		}
 		if len(gone) == 0 {
 			return nil, nil, refusal
 		}
 	}
+	var keys []toml.Key // what the fill added
 	if len(base.template) > 0 {
 		src, err := base.fillSource(read, &left)
 		if err == nil {
 			err = left.spend(int64(len(doc.Bytes())))
 		}
-		var keys []toml.Key
 		if err == nil {
 			if keys, err = doc.Fill(src); err != nil {
 				err = wrapError(ErrFileFormat, err)
@@ -1235,10 +1284,16 @@ func (c *Config) upgrade(base state, data []byte) ([]byte, []Change, error) {
 		if err != nil {
 			return nil, nil, err
 		}
-		for _, key := range keys {
-			if !slices.ContainsFunc(back, func(r toml.Key) bool { return len(key) >= len(r) && slices.Equal(key[:len(r)], r) }) {
-				added = append(added, Change{Kind: ChangeAdded, Path: key.String()})
-			}
+	}
+	for _, key := range keys {
+		whole := slices.ContainsFunc(back, func(r toml.Key) bool { return len(key) >= len(r) && slices.Equal(key[:len(r)], r) })
+		if !whole && !slices.ContainsFunc(keyed, func(r openReset) bool { return base.sameKey(r.path, r.name, key) }) {
+			added = append(added, Change{Kind: ChangeAdded, Path: key.String()})
+		}
+	}
+	for _, r := range keyed {
+		if !slices.ContainsFunc(keys, func(key toml.Key) bool { return base.sameKey(r.path, r.name, key) }) {
+			reset[r.at].Kind = ChangeDropped
 		}
 	}
 	// What the edits left must be what they were for: no key to drop, and values that were judged
@@ -1257,7 +1312,71 @@ func (c *Config) upgrade(base state, data []byte) ([]byte, []Change, error) {
 	pathOrder := func(a, b Change) int { return strings.Compare(a.Path, b.Path) }
 	slices.SortFunc(reset, pathOrder)
 	slices.SortFunc(added, pathOrder)
-	return slices.Clone(doc.Bytes()), slices.Concat(dropped, reset, added), nil
+	lost := slices.DeleteFunc(slices.Clone(reset), func(c Change) bool { return c.Kind != ChangeDropped })
+	reset = slices.DeleteFunc(reset, func(c Change) bool { return c.Kind == ChangeDropped })
+	return slices.Clone(doc.Bytes()), slices.Concat(dropped, lost, reset, added), nil
+}
+
+// openReset is a key of the open table at path that Upgrade reset alone, the
+// change at reset[at] saying so
+type openReset struct {
+	at         int
+	path, name string
+}
+
+// openKey is the key of value, the document's table at path, that named means
+// when path is an open table: the key a type refused there, or the one named
+// below path as UnknownKeys spells it. held says the table holds it; why is the
+// reason alone.
+func (s *state) openKey(path string, named *KeyError, value any) (name string, held bool, why error) {
+	table, ok := value.(map[string]any)
+	if _, open := s.open[path]; !open || !ok {
+		return "", false, nil
+	}
+	if r, ok := named.Err.(*keyRefusal); ok && named.Path == path {
+		_, held = table[r.key]
+		return r.key, held, r.err
+	}
+	name, below := strings.CutPrefix(named.Path, path+".")
+	if _, held = table[name]; below && !held {
+		name, below = keyNamed(name)
+		_, held = table[name]
+	}
+	return name, below && held, named.Err
+}
+
+// keyNamed is the first segment of rest where rest is a key as toml.Key spells one
+func keyNamed(rest string) (string, bool) {
+	tree, err := toml.NewParser([]byte(rest + " = 0")).Parse()
+	var key toml.Key
+	for v := any(tree); err == nil; {
+		table, ok := v.(map[string]any)
+		if !ok || len(table) != 1 {
+			break
+		}
+		for k, next := range table {
+			key, v = append(key, k), next
+		}
+	}
+	if len(key) == 0 || key.String() != rest {
+		return "", false
+	}
+	return key[0], true
+}
+
+// sameKey reports that key, which a fill added, is name of the open table at
+// path in a spelling its key function takes as the same
+func (s *state) sameKey(path, name string, key toml.Key) bool {
+	at := strings.Split(path, ".")
+	return len(key) == len(at)+1 && slices.Equal(key[:len(at)], at) && s.keyID(path, key[len(at)]) == s.keyID(path, name)
+}
+
+// keyID is the key k, a key the open table at path takes, stands for
+func (s *state) keyID(path, k string) string {
+	if keyOf := s.open[path]; keyOf != nil {
+		k, _ = keyOf(k)
+	}
+	return k
 }
 
 // remove deletes keys from doc, each with the comments that are its own: one
@@ -1276,8 +1395,9 @@ func remove(doc *toml.Document, keys []toml.Key, left *budget) error {
 }
 
 // fillSource is the template as Upgrade fills a document from it: less each key
-// the registration no longer takes, and less each table the document holds a
-// table for at a registered path, whose value is the document's whole
+// the registration no longer takes, each table the document holds a table for
+// at a registered path, whose value is the document's whole, but an open
+// table's, and each key of one the document holds in another spelling
 func (s *state) fillSource(held keysRead, left *budget) (*toml.Document, error) {
 	src, err := parseDocument(s.template)
 	if err != nil {
@@ -1289,10 +1409,22 @@ func (s *state) fillSource(held keysRead, left *budget) (*toml.Document, error) 
 		cut = append(cut, strings.Split(path, "."))
 	}
 	for _, path := range slices.Sorted(maps.Keys(shipped.values)) {
-		_, table := shipped.values[path].(map[string]any)
-		_, both := held.values[path].(map[string]any)
-		if _, err := admitValue(path, s.items[path], SourceFile, shipped.values[path]); err != nil || table && both {
+		table, isTable := shipped.values[path].(map[string]any)
+		mine, both := held.values[path].(map[string]any)
+		_, open := s.open[path]
+		switch _, err := admitValue(path, s.items[path], SourceFile, shipped.values[path]); {
+		case err != nil, isTable && both && !open:
 			cut = append(cut, strings.Split(path, "."))
+		case isTable && both:
+			ids := make(map[string]bool, len(mine))
+			for k := range mine {
+				ids[s.keyID(path, k)] = true
+			}
+			for _, k := range slices.Sorted(maps.Keys(table)) {
+				if _, as := mine[k]; !as && ids[s.keyID(path, k)] {
+					cut = append(cut, append(strings.Split(path, "."), k))
+				}
+			}
 		}
 	}
 	return src, remove(src, cut, left)

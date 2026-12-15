@@ -106,10 +106,21 @@ func (n *candidate) overlaps(path string) error {
 	return nil
 }
 
+// tableOnly refuses value as the default of path, an open table, unless a map
+func (n *candidate) tableOnly(path string, value any) error {
+	if _, open := n.open[path]; open && reflect.ValueOf(value).Kind() != reflect.Map {
+		return wrapError(ErrNotConfigured, fmt.Errorf("open table %q: its default is no map", path))
+	}
+	return nil
+}
+
 // register gives path the default value, which the values it holds must convert
 // to, then lets set mark the item
 func (n *candidate) register(path string, value any, set func(*configItem)) error {
 	if err := n.overlaps(path); err != nil {
+		return err
+	}
+	if err := n.tableOnly(path, value); err != nil {
 		return err
 	}
 	item := n.items[path]
@@ -219,6 +230,9 @@ func stageStruct(prefix string, structWithDefaults any) (map[string]configItem, 
 func (n *candidate) merge(staged map[string]configItem) error {
 	for _, path := range slices.Sorted(maps.Keys(staged)) {
 		if err := n.overlaps(path); err != nil {
+			return err
+		}
+		if err := n.tableOnly(path, staged[path].defaultValue); err != nil {
 			return err
 		}
 		for _, held := range n.items[path].values {

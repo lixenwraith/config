@@ -12,6 +12,9 @@ Use it from one goroutine; a second Build on one builder is an error.
     under a prefix
   - `WithTemplate(doc)`: a TOML [template](document.md) whose values replace the
     struct's defaults
+  - `WithOpenTable(path, key)`: a map, registered now or later, that `Upgrade`
+    judges and fills [key by key](document.md#open-tables); another type at the
+    path is a Build or registration error
 - Sources
   - `WithFile(path)` or `WithStore(store)`: the file source, the later call
     winning. A missing file is kept, so a watcher finds it later; one the

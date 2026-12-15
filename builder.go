@@ -29,6 +29,7 @@ type Builder struct {
 	err             error
 	validators      []ValidatorFunc
 	typedValidators []reflect.Value
+	open            map[string]keyNames
 }
 
 // ValidatorFunc judges a state before it is published: c answers for that state
@@ -145,6 +146,7 @@ func (b *Builder) Build() (*Config, error) {
 		if b.discovery != nil {
 			next.envVar = b.discovery.EnvVar
 		}
+		next.open = maps.Clone(b.open)
 		if err := next.merge(staged); err != nil {
 			return err
 		}
@@ -319,6 +321,22 @@ func (b *Builder) WithTarget(target any) *Builder {
 	}
 	return b
 }
+
+// WithOpenTable marks path, a map registered now or later, an open table, which
+// Upgrade judges and fills key by key. key, unless nil, names the key each
+// spelling stands for, so two spellings are one, and refuses with false a key
+// the table does not take, which is unknown. The mark stays with the Config.
+func (b *Builder) WithOpenTable(path string, key func(string) (string, bool)) *Builder {
+	if b.open == nil {
+		b.open = make(map[string]keyNames)
+	}
+	b.open[path] = key
+	return b
+}
+
+// keyNames names the key a spelling of an open table's stands for, false for one
+// the table does not take; nil takes each as spelled
+type keyNames func(string) (string, bool)
 
 // WithFileDiscovery has Build pick the file, whatever WithFile or WithStore
 // named: the flag's value, taken out of the command line, else the variable's,

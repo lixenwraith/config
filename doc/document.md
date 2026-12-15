@@ -24,7 +24,8 @@ nothing and changes no source.
 
 - `ChangeDropped`: a key no registration takes goes, with its comments; an unknown
   table is named once. Register every path first, one `GetTypedWithDefault`
-  registers included, or its key goes.
+  registers included, or its key goes. An [open table](#open-tables)'s refused
+  key that no template value replaces goes too, Err saying why.
 - `ChangeReset`: a value its type or a validator refuses goes, so the default
   stands; Err is the reason alone, matching `ErrTypeMismatch` for a type's
   refusal and `ErrValidation` for a validator's. The validators judge the document's values over
@@ -34,8 +35,8 @@ nothing and changes no source.
   fails `Persist`, and, naming the path, has `WriteUpgrade` remove it from the file.
 - `ChangeAdded`: a key the template sets and the document lacked comes in where
   the template has it, with its comments. A table held by one registered path (a
-  map) is the document's whole value and is not filled; an array of tables never
-  is.
+  map) is the document's whole value and is not filled, but an open table's; an
+  array of tables never is.
 - Changes are ordered dropped, reset, added. The result loads, and upgrading it
   again changes nothing. A document that does not parse is `ErrDecode`.
 - The keys a round drops or resets go in one edit, two parses of the text
@@ -49,6 +50,23 @@ error. `WriteUpgrade(store)` stores the upgraded document by `Update` and loads
 nothing; with no change, or a store that holds nothing, nothing is stored, though
 a `FileStore`'s directory is made for its lock. A watcher reloads a file as
 written, never upgraded.
+
+### Open tables
+
+`WithOpenTable(path, key)` marks a map an open table, upgraded key by key. Its
+effective value stays the document's whole table.
+
+- `key(k)` names the key the spelling k stands for, so two spellings are one, and
+  returns false for a key the table does not take; nil takes each as spelled. A
+  key it refuses is unknown: listed by `UnknownKeys`, never applied, refused under
+  StrictKeys and dropped by Upgrade.
+- A value its type refuses, or one a validator names below the path, spelled as
+  `UnknownKeys` spells a key (`keys."/"`), goes alone, the rest of the table
+  staying: `ChangeReset` where the fill brings the template's value of that key
+  back, in any spelling, else `ChangeDropped` with Err. A refusal of the path
+  itself, or of a key the table does not hold, resets the table whole.
+- Each key of the template's table that the document's holds in no spelling comes
+  in, with its comments; one written inline joins its line.
 
 ## Persist
 
