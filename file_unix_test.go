@@ -89,6 +89,40 @@ func TestOwnershipRefusesOtherOwnersAndWriters(t *testing.T) {
 	mustNoError(t, checkFileOwner(ownedBy{info, 0, 0}))
 }
 
+// RefusePerm refuses a file holding one of its group's or others' bits, saying who
+// may do what, for a read, a store over it and a new file's Mode alike, each
+// ErrFileMode; a file without them, and every file when it names none, passes
+func TestRefusePermRefusesTheBitsItNames(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "c.toml")
+	writeTestFile(t, path, []byte("a = 1\n"), 0600)
+	for _, tc := range []struct {
+		mode, refuse fs.FileMode
+		want         string // "" for a file that passes
+	}{
+		{0600, 0o077, ""},
+		{0640, 0o004, ""},
+		{0644, 0, ""},
+		{0644, 0o004, "others may read it"},
+		{0640, 0o077, "the file's group may read it"},
+		{0664, 0o077, "the file's group or others may read or write it"},
+		{0701, 0o077, "others may run it"},
+	} {
+		mustNoError(t, os.Chmod(path, tc.mode))
+		f := FileStore{Path: path, Security: SecurityOptions{RefusePerm: tc.refuse}}
+		_, loadErr := f.Load()
+		for op, err := range map[string]error{"load": loadErr, "writable": f.Writable(), "store": f.Store([]byte("a = 1\n"))} {
+			if tc.want == "" && err != nil || tc.want != "" && (!errors.Is(err, ErrFileMode) || !errors.Is(err, ErrFileAccess) || err.Error() != tc.want) {
+				t.Errorf("%s of a %o file refusing %o: %v, want %q", op, tc.mode, tc.refuse, err, tc.want)
+			}
+		}
+	}
+	made := FileStore{Path: filepath.Join(dir, "new.toml"), Mode: 0644, Security: SecurityOptions{RefusePerm: 0o077}}
+	if err := made.Store([]byte("a = 1\n")); !errors.Is(err, ErrFileMode) || listed(t, dir) != " /c.toml" {
+		t.Errorf("a new file of a mode refused: %v; the directory%s", err, listed(t, dir))
+	}
+}
+
 // standing is what stands at path: its text, its mode, its owner and group
 func standing(t *testing.T, path string) string {
 	t.Helper()
@@ -142,6 +176,33 @@ func TestStoreReplacesAFileKeepingWhatItIs(t *testing.T) {
 	}
 	if got, want := listed(t, dir), " /c.toml /new /new/plain /new/plain/c.toml /new/shared /new/shared/c.toml /other.toml"; got != want {
 		t.Errorf("the stores left %s, want %s", got, want)
+	}
+}
+
+// A store makes its missing directories DirMode, DirPermissions without one, and
+// leaves one already there as it is
+func TestStoreMakesItsDirectoriesDirMode(t *testing.T) {
+	there := filepath.Join(t.TempDir(), "there")
+	mustNoError(t, os.Mkdir(there, 0700))
+	mustNoError(t, os.Chmod(there, 0750))
+	as := func(mode fs.FileMode) fs.FileMode { // a directory of mode as the system makes one here
+		ref := filepath.Join(t.TempDir(), "ref")
+		mustNoError(t, os.Mkdir(ref, mode))
+		info, err := os.Stat(ref)
+		mustNoError(t, err)
+		return info.Mode()
+	}
+	for _, tc := range []struct{ dirMode, want fs.FileMode }{{0, as(DirPermissions)}, {0700, as(0700)}} {
+		deep := filepath.Join(there, fmt.Sprintf("%o", tc.dirMode), "deep")
+		mustNoError(t, FileStore{Path: filepath.Join(deep, "c.toml"), DirMode: tc.dirMode}.Store([]byte("a = 1\n")))
+		for _, made := range []string{deep, filepath.Dir(deep)} {
+			if info, err := os.Stat(made); err != nil || info.Mode() != tc.want {
+				t.Errorf("a directory made under DirMode %o is %v, %v; want %v", tc.dirMode, info.Mode(), err, tc.want)
+			}
+		}
+	}
+	if info, err := os.Stat(there); err != nil || info.Mode().Perm() != 0750 {
+		t.Errorf("the directory already there is %v, %v", info.Mode(), err)
 	}
 }
 
@@ -288,7 +349,7 @@ func TestStoreKeepsToOneOwner(t *testing.T) {
 // checked: a directory or a FIFO swapped in for one, and a file moved in after
 // the checks, or gone since, are found, and no open of them blocks. A climb from
 // a directory held holds the one above; Update writes only over the file it
-// loaded, or where none was, while that stands.
+// loaded, or where none was, reading and editing again one replaced meanwhile.
 func TestStoreWritesOnlyOverTheFileItChecked(t *testing.T) {
 	dir := t.TempDir()
 	t.Chdir(dir) // a climb from "." is the cwd's, which another user may move
@@ -314,7 +375,7 @@ func TestStoreWritesOnlyOverTheFileItChecked(t *testing.T) {
 		}()
 		select {
 		case err := <-done:
-			if err != errMoved {
+			if err != ErrStoreChanged {
 				t.Errorf("%s opened where another directory was seen: %v", name, err)
 			}
 		case <-time.After(2 * time.Second):
@@ -326,7 +387,7 @@ func TestStoreWritesOnlyOverTheFileItChecked(t *testing.T) {
 		"a file where none was": {dirAt: at, file: "moved.toml"},
 		"none where a file was": {dirAt: at, file: "gone.toml", held: held},
 	} {
-		if err := (FileStore{}).replace(&tc, []byte("a = 3\n")); err != errMoved || !errors.Is(err, ErrFileAccess) {
+		if err := (FileStore{}).replace(&tc, []byte("a = 3\n")); err != ErrStoreChanged || !errors.Is(err, ErrFileAccess) {
 			t.Errorf("%s: %v", name, err)
 		}
 	}
@@ -339,24 +400,38 @@ func TestStoreWritesOnlyOverTheFileItChecked(t *testing.T) {
 	} else {
 		up.close()
 	}
+	// Its link re-pointed under it, an update reads the file named now and edits that
 	mustNoError(t, os.Symlink("checked.toml", "link.toml"))
-	err = Update(FileStore{Path: "link.toml"}, func([]byte) ([]byte, error) {
-		mustNoError(t, os.Remove("link.toml"))
-		mustNoError(t, os.Symlink("moved.toml", "link.toml"))
-		return []byte("a = 4\n"), nil
+	var read []string
+	err = Update(FileStore{Path: "link.toml"}, func(old []byte) ([]byte, error) {
+		if read = append(read, string(old)); len(read) == 1 {
+			mustNoError(t, os.Remove("link.toml"))
+			mustNoError(t, os.Symlink("moved.toml", "link.toml"))
+		}
+		return append(old, "b = 4\n"...), nil
 	})
-	if got, _ := os.ReadFile(moved); err != errMoved || string(got) != "a = 2\n" {
-		t.Errorf("an update its link was re-pointed under: %v; the file it names now holds %q", err, got)
+	was, _ := os.ReadFile(checked)
+	if got, _ := os.ReadFile(moved); err != nil || string(got) != "a = 2\nb = 4\n" || string(was) != "a = 3\n" || len(read) != 2 {
+		t.Errorf("an update its link was re-pointed under: %v after reading %q; the files hold %q and %q", err, read, was, got)
 	}
-	for name, left := range map[string]string{"made.toml": "a = 5\n", "checked.toml": ""} { // what each edit leaves
-		err = Update(FileStore{Path: name}, func([]byte) ([]byte, error) {
-			if left == "" {
-				return []byte("a = 6\n"), os.Remove(name)
+	// Replaced by rename, or removed and made in turn, under each try: given up, nothing stored
+	for name, renamed := range map[string]bool{"made.toml": true, "checked.toml": false} {
+		edits := 0
+		err = Update(FileStore{Path: name}, func(old []byte) ([]byte, error) {
+			switch edits++; {
+			case renamed:
+				mustNoError(t, os.WriteFile("next", fmt.Appendf(nil, "a = %d\n", edits), 0600))
+				mustNoError(t, os.Rename("next", name))
+			case old != nil:
+				mustNoError(t, os.Remove(name))
+			default:
+				mustNoError(t, os.WriteFile(name, []byte("a = 5\n"), 0600))
 			}
-			return []byte("a = 6\n"), os.WriteFile(name, []byte(left), 0600)
+			return []byte("a = 6\n"), nil
 		})
-		if got, _ := os.ReadFile(name); err != errMoved || string(got) != left {
-			t.Errorf("an update its file was made or removed under, %s: %v; the file holds %q", name, err, got)
+		got, _ := os.ReadFile(name)
+		if want := map[bool]string{true: "a = 3\n"}[renamed]; err != ErrStoreChanged || edits != 3 || string(got) != want {
+			t.Errorf("an update its file was replaced under, %s: %v after %d edits; the file holds %q", name, err, edits, got)
 		}
 	}
 }

@@ -29,8 +29,8 @@ reload is one too, with a guard at the swap that drops a stale read.
 - No file or store I/O under either: a load reads first, the watcher reads first.
 - `writing`: one Persist or Save at a time on a Config, from the values it takes
   to its store, so an older set of values never lands over a newer one.
-- `Update` holds one process-wide mutex and the store's own lock, and no Config
-  lock. The validators Upgrade and Persist run for their judgment take none
+- `Update` takes the store's own lock, then one process-wide mutex, and no
+  Config lock: a wait for another process's hold delays no other store. The validators Upgrade and Persist run for their judgment take none
   either.
 
 ## Reads

@@ -150,7 +150,7 @@ func decodeInto(data any, dst reflect.Value, depth int) error {
 				_, err = v.MarshalText() // the parser takes a 24-hour offset; RFC 3339 has none
 			}
 			if err != nil {
-				return errors.New("invalid time: want RFC 3339")
+				return errTime
 			}
 			dst.Set(reflect.ValueOf(v))
 			return nil
@@ -160,7 +160,7 @@ func decodeInto(data any, dst reflect.Value, depth int) error {
 			}
 			v := net.ParseIP(s)
 			if v == nil {
-				return errors.New("invalid IP address")
+				return errIP
 			}
 			dst.Set(reflect.ValueOf(v))
 			return nil
@@ -170,7 +170,7 @@ func decodeInto(data any, dst reflect.Value, depth int) error {
 			}
 			_, v, err := net.ParseCIDR(s)
 			if err != nil {
-				return errors.New("invalid CIDR")
+				return errCIDR
 			}
 			dst.Set(reflect.ValueOf(*v))
 			return nil
@@ -184,7 +184,7 @@ func decodeInto(data any, dst reflect.Value, depth int) error {
 				_, err = copyReflect(reflect.ValueOf(*v), 0)
 			}
 			if err != nil {
-				return errors.New("invalid URL")
+				return errURL
 			}
 			dst.Set(reflect.ValueOf(*v))
 			return nil
@@ -193,27 +193,27 @@ func decodeInto(data any, dst reflect.Value, depth int) error {
 		case reflect.Int, reflect.Int8, reflect.Int16, reflect.Int32, reflect.Int64:
 			v, err := strconv.ParseInt(s, 10, dst.Type().Bits())
 			if err != nil {
-				return valueless("integer", err)
+				return takes(dst.Type())
 			}
 			dst.SetInt(v)
 			return nil
 		case reflect.Uint, reflect.Uint8, reflect.Uint16, reflect.Uint32, reflect.Uint64:
 			v, err := strconv.ParseUint(s, 10, dst.Type().Bits())
 			if err != nil {
-				return valueless("unsigned integer", err)
+				return takes(dst.Type())
 			}
 			dst.SetUint(v)
 			return nil
 		case reflect.Float32, reflect.Float64:
 			v, err := strconv.ParseFloat(s, dst.Type().Bits())
 			if err != nil {
-				return valueless("float", err)
+				return takes(dst.Type())
 			}
 			return toml.Decode(v, dst.Addr().Interface())
 		case reflect.Bool:
 			v, err := strconv.ParseBool(s)
 			if err != nil {
-				return valueless("bool", err)
+				return takes(dst.Type())
 			}
 			dst.SetBool(v)
 			return nil
@@ -239,12 +239,9 @@ func decodeInto(data any, dst reflect.Value, depth int) error {
 		}
 		dst.Set(v)
 	case reflect.Struct:
-		if atomicType(dst.Type()) {
-			return fmt.Errorf("cannot decode %T as %s", data, dst.Type())
-		}
 		m, err := normalizeMap(data)
-		if err != nil {
-			return err
+		if err != nil || atomicType(dst.Type()) {
+			return takes(dst.Type())
 		}
 		seen := make(map[string]bool)
 		for i := 0; i < dst.NumField(); i++ {
@@ -272,7 +269,7 @@ func decodeInto(data any, dst reflect.Value, depth int) error {
 		}
 		m, err := normalizeMap(data)
 		if err != nil {
-			return err
+			return takes(dst.Type())
 		}
 		next := reflect.MakeMapWithSize(dst.Type(), len(m))
 		for key, value := range m {
@@ -285,7 +282,7 @@ func decodeInto(data any, dst reflect.Value, depth int) error {
 		dst.Set(next)
 	case reflect.Slice, reflect.Array:
 		if src.Kind() != reflect.Slice && src.Kind() != reflect.Array {
-			return fmt.Errorf("expected array, got %T", data)
+			return takes(dst.Type())
 		}
 		var next reflect.Value
 		if dst.Kind() == reflect.Array {
@@ -318,31 +315,67 @@ func decodeInto(data any, dst reflect.Value, depth int) error {
 			}
 			dst.SetString(strconv.FormatFloat(src.Float(), 'g', -1, src.Type().Bits()))
 		default:
-			return fmt.Errorf("cannot convert %T to string", data)
+			return takes(dst.Type())
 		}
 	case reflect.Bool:
 		if src.Kind() != reflect.Bool {
-			return fmt.Errorf("cannot convert %T to bool", data)
+			return takes(dst.Type())
 		}
 		dst.SetBool(src.Bool())
 	default:
 		// toml words an overflow with the number, which a refusal never echoes
 		if toml.Decode(data, dst.Addr().Interface()) != nil {
-			return fmt.Errorf("cannot convert %T to %s", data, dst.Type())
+			return takes(dst.Type())
 		}
 	}
 	return nil
 }
 
-var errDuration = errors.New("invalid duration: want a number and a unit, as 30s")
+var (
+	errDuration = errors.New("invalid duration: want a number and a unit, as 30s")
+	errTime     = errors.New("invalid time: want RFC 3339")
+	errIP       = errors.New("invalid IP address")
+	errCIDR     = errors.New("invalid CIDR")
+	errURL      = errors.New("invalid URL")
+)
 
-// valueless reports a failed conversion without the input, which may be a
-// secret misplaced into a numeric field and would reach logs and events
-func valueless(kind string, err error) error {
-	if ne, ok := errors.AsType[*strconv.NumError](err); ok {
-		return fmt.Errorf("invalid %s: %w", kind, ne.Err)
+// takes refuses a value t cannot hold by what t takes, never by the value, which
+// may be a secret misplaced into a numeric field, nor by a Go type
+func takes(t reflect.Type) error {
+	switch t {
+	case durationType:
+		return errDuration
+	case timeType:
+		return errTime
+	case ipType:
+		return errIP
+	case ipNetType:
+		return errCIDR
+	case urlType:
+		return errURL
 	}
-	return fmt.Errorf("invalid %s", kind)
+	what := "a " + t.String()
+	switch t.Kind() {
+	case reflect.Bool:
+		what = "true or false"
+	case reflect.Int, reflect.Int8, reflect.Int16, reflect.Int32, reflect.Int64:
+		if what = "a whole number"; t.Bits() < 64 {
+			what += fmt.Sprintf(" from %d to %d", -int64(1)<<(t.Bits()-1), int64(1)<<(t.Bits()-1)-1)
+		}
+	case reflect.Uint, reflect.Uint8, reflect.Uint16, reflect.Uint32, reflect.Uint64, reflect.Uintptr:
+		if what = "a whole number, 0 or more"; t.Bits() < 64 {
+			what = fmt.Sprintf("a whole number from 0 to %d", uint64(1)<<t.Bits()-1)
+		}
+	case reflect.Float32, reflect.Float64:
+		what = "a number"
+	case reflect.String:
+		what = "text"
+	case reflect.Slice, reflect.Array:
+		what = "a list"
+	case reflect.Struct, reflect.Map:
+		what = "a table"
+	}
+	return errors.New("takes " + what)
 }
 
 // textList splits a string for a list path at commas: environment and

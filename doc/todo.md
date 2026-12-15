@@ -7,9 +7,10 @@
 - `Debug` and `Dump` print every value: a path cannot be declared secret. A mark at registration that masks it in both.
 - A file value converts as leniently as text does (`port = "8080"` loads on a number path). An option that takes a file's values by their TOML type alone.
 - `FileStore.Lock` holds between processes on Linux, macOS and the BSDs alone. A lock file, or the system's own lock, elsewhere.
-- A byte order mark fails the parse, and an edit of a CRLF document writes LF lines. Both are toml's to take and keep.
 - A path registered after a load never receives what that load held, and stays in `UnknownKeys` until the next load, so a required path registered after Build always fails. Re-admit the kept document, variables and arguments on registration.
 - `EnvPrefix` beside `EnvTransform` is ignored without a word. Refuse the pair, or hand the prefix to the transform.
+- `Update` tells a file replaced by its identity alone: a writer that rewrites it in place between the read and the write is written over. Compare its size and time too.
+- An upgrade resets one value its type refuses a round, two parses each, so some thirty such values in a 1 MiB document pass the edit budget. Judge every held value's type in one round.
 - A crash between the temporary file and the rename leaves `.tmp` files beside the destination. Sweep the store's own stale ones at the next Store.
 - `FileStore` follows the links on its path that only root and the writer can change, and others' only to what their owner owns, and walks the path again at each call. A switch that refuses any link, and one walk held across a read-modify-write.
 - A writer but root takes a directory of its own group, that the group may write, for its own, so a link a member of the group puts there is followed as the writer's. An option that counts the group's writes for every writer.
@@ -21,6 +22,7 @@
 - `LoadFile` and `LoadStore` take no context: a read the system blocks cannot be abandoned by the caller, only by the watcher's timeout. A context variant.
 - A value with no TOML form (a nil pointer, an empty address or network) is not written by Persist or Save, and the key the file holds stays: after a restart the old value is back. Delete the key, or refuse the Set.
 - A template's arrays of tables are defaults but are never filled into a document. Fill a missing array whole.
+- A table of free keys (a map path) is one value to an upgrade: a rule refusing one key resets the table whole, and a key the template gained is never filled in. A path declared an open table, upgraded key by key.
 - An upgrade that drops a document's first key takes the file's opening comment with it when no blank line parts them. Keep a comment block that starts the file.
 - `Persist` fails over a file whose own values are refused until `WriteUpgrade` mends it, and nothing tells which paths are still owed. A method that lists them, and a Persist that upgrades first when asked.
 - Persist and Save price toml's edits by a copy of its pairing and costs (`align`, `kin`, `alike`, `work`), which drifts when toml changes. A budget that toml's `Document.Set` takes, or a cost it reports, and config drops the copy.
@@ -34,7 +36,6 @@
 - `XDG_CONFIG_DIRS` is searched whatever its length. Bound the entries tried.
 - Build reports a failing file alone, hiding the environment's and the command line's errors: a deploy check stops at the first failing source. Report every source's errors together.
 - A required path's error names the path alone (`missing required configuration: key`). Name the variable and the flag that could supply it; a caller can word the variable with `EnvName` meanwhile.
-- `FileStore.Load` under EnforceFileOwnership checks the owner and group or other write, not other read: a key file readable by all passes. An "others cannot read" option.
 - `SetPrecedence()` with no source gives `[runtime default]`, while `WithSources()`, an empty `LoadOptions` and `NewWithOptions` give the default precedence. One rule for an empty list.
 - A program on `WithFileDiscovery` cannot name the file it runs on to `Persist`, `Save` or `WriteUpgrade`, nor to `LoadFile` the one a precedence left out at Build, which is not kept: nothing returns discovery's pick. A `Store()` accessor, the pick kept.
 - On Windows a variable's name is matched as spelled: one set in another case than `EnvName`'s is read, and listed unknown too when its prefix is spelled as given; two names that differ in case alone are one variable, read by both paths past the duplicate check. Match names case-insensitively there.

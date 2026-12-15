@@ -9,7 +9,7 @@ The file source is one TOML document, held by a `Store`. `LoadFile(path)` is
   an unknown key under strict keys, a required path or a validator's refusal, and
   a failed read all leave the prior values, document and store.
 - Only registered paths are applied; a registered map takes a whole table. A value
-  where registered paths need a table is refused at that key (`server: not a
+  where registered paths need a table is refused at that key (`server: takes a
   table`). A key the document lacks takes the file's value away, exposing the next
   source.
 - A name ending `.json`, `.yaml` or `.yml` is refused; any other extension is
@@ -36,23 +36,32 @@ type Store interface {
 
 - `Load` of a store that holds nothing returns an error matching
   `ErrConfigNotFound`. A store may also offer `Lock() (unlock func(), err error)`.
+- `Memory` is a store in memory, for a test or a host with no file system: its
+  zero value is ready, it holds nothing while its document is empty, it hands
+  out and keeps copies, and it is safe for concurrent use.
 - `LoadStore(s)` makes s's document the file source; `WithStore(s)` does so in a
   Builder. Errors of a store that is no FileStore carry no place.
-- `Update(s, edit)` owns a read-modify-write: one at a time in the process, under
-  s's lock when it offers one, it loads (`old` is nil when s holds nothing), calls
-  `edit(old)` and stores the result only when it differs from old; a FileStore's
-  fails on a file made, replaced or removed between the read and the write (`the
-  file was replaced while it was checked`). No Config lock is held meanwhile, so a
-  store may read its Config. `edit`, the store's own methods and the validators
-  `Persist` and `WriteUpgrade` run must not call `Update`, nor `Save`,
-  `SaveSource`, `Persist` or `WriteUpgrade` of any Config: that waits for good.
+- `Update(s, edit)` owns a read-modify-write: under s's lock when it offers one,
+  then one at a time in the process, it loads (`old` is nil when s holds
+  nothing), calls `edit(old)` and stores the result only when it differs from
+  old, a FileStore's only over the file it loaded. A file changed as it is read,
+  or made, replaced or removed between the read and the write, is read and
+  edited again, twice, so
+  `edit` may run three times; then Update fails with `ErrStoreChanged` (`the file
+  was replaced while it was checked`), which another store's `Store` may return
+  to ask the same. The lock is taken before the process's turn: a wait for
+  another process's hold delays no other store's update. No Config lock is held
+  meanwhile, so a store may read its Config. `edit`, the store's own methods and
+  the validators `Persist` and `WriteUpgrade` run must not call `Update`, nor
+  `Save`, `SaveSource`, `Persist` or `WriteUpgrade` of any Config: that waits for
+  good.
 - `Persist`, `WriteUpgrade` and `Save` write through Update
   ([documents](document.md)).
 
 ## FileStore
 
-`FileStore{Path, Security, Mode, LockWait}` is the one hardened file reader and
-writer.
+`FileStore{Path, Security, Mode, DirMode, LockWait}` is the one hardened file
+reader and writer.
 
 - `Load` reads a regular file, checked on the opened descriptor, without blocking
   on a FIFO, up to the size limit. Its errors keep the os error
@@ -61,7 +70,7 @@ writer.
 - `Store` writes a temporary file in the file's directory, syncs it, renames it
   over the file and syncs the directory. A file there keeps its mode, its owner
   and, as far as the writer may, its group; a new one gets `Mode`, 0600 when zero,
-  and missing directories are made 0755.
+  and missing directories are made `DirMode`, 0755 when zero.
 - `Store` writes the file a link names and leaves the link. It walks the path a
   name at a time, as the system resolves it, and writes in the directory reached:
   - Where only root and the writer may change a name (their directory no other
@@ -107,6 +116,11 @@ None is on unless set, and a file named explicitly is read whoever owns it.
 - `EnforceFileOwnership`: on Unix, refuses a file of another user but root
   (`ErrFileOwner`) and one its group or others may write (`ErrFileMode`), for a
   write as for a read, a new file's `Mode` included; it fails on other platforms.
+- `RefusePerm`: on Unix, refuses a file holding any of these permission bits of
+  its group or others (`ErrFileMode`, saying who may do what: `others may read
+  it`), checked on the opened descriptor, for a write as for a read, a new
+  file's `Mode` included: 0o077 for a file of its owner alone, 0o004 for one
+  others may not read. It fails on other platforms.
 - `PreventPathTraversal`: reads the path text only. It refuses a relative path
   climbing through `..`, not a link or an absolute path.
 - `SetSecurityOptions` sets what the next `LoadFile` and `Save` give their file.

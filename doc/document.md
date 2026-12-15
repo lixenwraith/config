@@ -26,7 +26,8 @@ nothing and changes no source.
   table is named once. Register every path first, one `GetTypedWithDefault`
   registers included, or its key goes.
 - `ChangeReset`: a value its type or a validator refuses goes, so the default
-  stands; Err is the reason alone. The validators judge the document's values over
+  stands; Err is the reason alone, matching `ErrTypeMismatch` for a type's
+  refusal and `ErrValidation` for a validator's. The validators judge the document's values over
   the defaults alone, and each `*KeyError` they return resets the paths equal to,
   under or above its Path, until they pass; a refusal that names no held path
   fails Upgrade with that error. So a validator that needs another source's value
@@ -37,6 +38,10 @@ nothing and changes no source.
   is.
 - Changes are ordered dropped, reset, added. The result loads, and upgrading it
   again changes nothing. A document that does not parse is `ErrDecode`.
+- The keys a round drops or resets go in one edit, two parses of the text
+  whatever their number; a round resets what the types refuse, the first in
+  path order, then what the validators name. Past the edit budget below Upgrade
+  fails with `ErrFileFormat`.
 
 `LoadUpgraded(store)` loads the store's document as Upgrade leaves it and returns
 the changes; the store is not written, and one that holds nothing is the not-found

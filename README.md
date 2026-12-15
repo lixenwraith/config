@@ -118,6 +118,23 @@ the reload as any other change. An edit that fails to parse, a value or a state
 that is refused, a timeout and a deletion keep the last valid state and are told
 as events. `Unwatch` ends one subscription, `StopAutoUpdate` all of them.
 
+## Moving from v0.5.0
+
+- A value of another kind reads by what its path takes, no longer in Go's types:
+  `port: takes a whole number from 0 to 65535`, `on: takes true or false`,
+  `server: takes a table`. Match a refusal by its kind, never by its text.
+- `Update` reads and edits again, twice, when its store's document was replaced
+  between the read and the write, so `edit` may run three times; then it fails
+  with `ErrStoreChanged`, which v0.5.0 returned unnamed. It takes the store's
+  lock before its turn in the process, so a store's `Lock` may run while another
+  store's update does.
+- An upgrade drops any number of keys for two parses: a document of thousands of
+  keys no path takes upgrades, where v0.5.0 refused it past the edit budget.
+- toml v0.11.0: a file that opens with a byte order mark loads, and a save that
+  changes a file writes LF line ends throughout, the mark and CRLF ends gone.
+- New: `SecurityOptions.RefusePerm`, `FileStore.DirMode`, `Memory`, and a
+  `Change.Err` that matches `ErrTypeMismatch` or `ErrValidation`.
+
 ## Moving from v0.4.0
 
 - New refusals:
@@ -162,30 +179,6 @@ as events. `Unwatch` ends one subscription, `StopAutoUpdate` all of them.
     failed read or a deletion
   - tells a mode change from 0000
   - writes each line break of a validator's text, U+2028 and the like, as `; `
-
-## Moving from v0.3.3
-
-- `UnknownCLIKeys` is gone: `UnknownKeys(SourceCLI)` lists the keys, `Args` the
-  words.
-- `Reset`, `ResetSource` and `SetLoadOptions` return an error;
-  `BindFlags(fs, names)` takes a name map, and skips a flag that names no path.
-- `Set` writes the runtime source, which outranks the command line. A nil value
-  takes a source's value away.
-- Environment names need a prefix or a custom transform; without either only a
-  path's own variable (`env` tag, `RegisterWithEnv`) is read. A `-` in a path is
-  `_` in the name.
-- `--key value` takes the next word only for a registered path that is no
-  boolean; a bare `--key` is true only on a boolean path.
-- Validators and required paths judge every change after Build, not Build alone;
-  `Quick` returns no Config with a fatal error.
-- An error has one kind: a file's failure is `ErrFileAccess` only when the file
-  could not be read or was refused by a check.
-- New refusals: a bare number on a `time.Duration` path; the three of
-  `RegisterStruct` under Values (an embedded `sync.Mutex` needs `toml:"-"`); a
-  second `Build`; a typed validator without `WithTarget`; an `EnvWhitelist` path
-  that is not registered.
-- A save removes no key, and edits the text the destination holds now.
-- Discovery never probes the working directory unless `UseCurrentDir` is set.
 
 ## Documentation
 

@@ -90,6 +90,10 @@ func receiveWatchEvent(t testing.TB, changes <-chan string) string {
 	}
 }
 
+// wholeInt is what an int path's refusal says it takes, with its range where an
+// int is 32 bits
+var wholeInt = takes(reflect.TypeFor[int]()).Error()
+
 // memStore is a Store in memory, which holds nothing until it is stored to; it
 // counts its loads and stores, and those made outside its lock. storing, when
 // set, runs before a store and may refuse it.

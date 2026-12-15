@@ -26,9 +26,13 @@ What earlier agents learned that neither `AGENTS.md` nor the docs state.
   are quadratic in a hostile document; the edit budget (64 MiB of parsing) is the
   bound, and a call that spends it whole takes 0.6 to 3.5 s. Count edits before
   adding one to those paths.
-- file.go's `align`, `kin`, `alike` and `work` mirror toml v0.10.1's pairing of a
+- file.go's `align`, `kin`, `alike` and `work` mirror toml v0.11.0's pairing of a
   list's tables and what its edits cost; a toml bump re-checks them against its
-  `align`, `kin`, `same`, `order`, `setTable` and `setTables`.
+  `align`, `kin`, `same`, `order`, `setTable` and `setTables`. `remove` charges
+  what its `Delete` costs: two parses for any number of keys.
+- A refusal's words are held once, in sized types
+  (TestARefusalSaysWhatThePathTakes): an `int` path's carry its range where an
+  int is 32 bits, so a test of one builds its text from `wholeInt`.
 - The ownership rules differ for root. Run the tests both ways from a root shell:
   `go test -c -o <dir>/config.test .`, then, in a directory uid 65534 can enter,
   `TMPDIR=<dir>/tmp HOME=<dir>/tmp setpriv --reuid 65534 --regid 65534
