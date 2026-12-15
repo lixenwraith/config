@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"errors"
 	"fmt"
+	"maps"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -130,13 +131,17 @@ func fuzzRules(c *fuzzTarget) error {
 
 // Upgrade never panics, refuses only what does not parse, and leaves a document
 // that loads under StrictKeys and upgrades to itself; one that loaded as it was
-// keeps every value and has none reset
+// keeps every value and has none reset. meta is an open table, a key in either
+// case one and one starting with x none it takes: its text the rules take stays,
+// and it gains the template's k where it held k in no spelling.
 func FuzzUpgrade(f *testing.F) {
 	for _, s := range fuzzDocuments {
 		f.Add([]byte(s))
 	}
+	f.Add([]byte("[meta]\nK = \"v\"\nbad = \"x\"\nxa = \"1\"\nt = [1]\n\"a.b\" = \"2\"\n"))
 	build := func(strict bool) *Config {
-		b := NewBuilder().WithTarget(&fuzzTarget{}).WithTemplate([]byte(fuzzTemplate)).WithTypedValidator(fuzzRules).WithArgs(nil)
+		b := NewBuilder().WithTarget(&fuzzTarget{}).WithTemplate([]byte(fuzzTemplate)).WithTypedValidator(fuzzRules).WithArgs(nil).
+			WithOpenTable("meta", func(k string) (string, bool) { return strings.ToLower(k), !strings.HasPrefix(k, "x") })
 		if strict {
 			b.WithStrictKeys()
 		}
@@ -149,7 +154,8 @@ func FuzzUpgrade(f *testing.F) {
 	cfg, strict, m := build(false), build(true), &memStore{}
 	f.Fuzz(func(t *testing.T, data []byte) {
 		out, changes, err := cfg.Upgrade(data)
-		if _, syntax := toml.NewParser(data).Parse(); syntax != nil {
+		tree, syntax := toml.NewParser(data).Parse()
+		if syntax != nil {
 			if !errors.Is(err, ErrDecode) || out != nil {
 				t.Fatalf("%q does not parse (%v) and upgrades to %q, %v", data, syntax, out, err)
 			}
@@ -161,6 +167,15 @@ func FuzzUpgrade(f *testing.F) {
 		if again, more, err := cfg.Upgrade(out); err != nil || len(more) != 0 || !bytes.Equal(again, out) {
 			t.Fatalf("%q upgrades to %q, and that to %q with %v, %v", data, out, again, more, err)
 		}
+		upgraded, _ := toml.NewParser(out).Parse()
+		meta, _ := upgraded["meta"].(map[string]any)
+		if held, ok := tree["meta"].(map[string]any); ok {
+			for k, v := range held {
+				if text, ok := v.(string); ok && k != "bad" && !strings.HasPrefix(k, "x") && meta[k] != text {
+					t.Fatalf("%q upgrades to %q, losing meta's %q", data, out, k)
+				}
+			}
+		}
 		m.data, m.held = out, true
 		if err := strict.LoadStore(m); err != nil {
 			t.Fatalf("%q upgrades to %q, which does not load: %v", data, out, err)
@@ -170,6 +185,9 @@ func FuzzUpgrade(f *testing.F) {
 		}
 		was, _ := cfg.AsStruct()
 		now, _ := strict.AsStruct()
+		if w := was.(*fuzzTarget); !slices.ContainsFunc(slices.Collect(maps.Keys(w.Meta)), func(k string) bool { return strings.ToLower(k) == "k" }) {
+			w.Meta["k"] = "v"
+		}
 		if !reflect.DeepEqual(was, now) || slices.ContainsFunc(changes, func(c Change) bool { return c.Kind == ChangeReset }) {
 			t.Fatalf("%q loads as %+v and upgrades to %q, which loads as %+v, with %v", data, was, out, now, changes)
 		}

@@ -742,6 +742,115 @@ func TestUpgradeResetsWhatTheValidatorsName(t *testing.T) {
 	}
 }
 
+// keysTemplate ships keys, an open table in keysConfig, and more, a map that is none
+const keysTemplate = "[keys]\n# left\nh = \"left\"\nspace = \"fire\"\nj = \"down\"\n\n[more]\na = \"1\"\n"
+
+// keysConfig is a Config whose keys table is open: a key in either case is one,
+// and one starting with x none it takes. Its validator refuses the value "bad".
+func keysConfig(t *testing.T, with ...func(*Builder) *Builder) *Config {
+	t.Helper()
+	type C struct {
+		Keys map[string]string `toml:"keys"`
+		More map[string]string `toml:"more"`
+	}
+	b := NewBuilder().WithTarget(&C{}).WithTemplate([]byte(keysTemplate)).WithArgs(nil).
+		WithOpenTable("keys", func(k string) (string, bool) { return strings.ToLower(k), !strings.HasPrefix(k, "x") }).
+		WithTypedValidator(func(c *C) error {
+			var refused []error
+			for _, k := range slices.Sorted(maps.Keys(c.Keys)) {
+				if c.Keys[k] == "bad" {
+					refused = append(refused, &KeyError{Path: toml.Key{"keys", k}.String(), Err: errors.New("bad")})
+				}
+			}
+			return errors.Join(refused...)
+		})
+	for _, option := range with {
+		b = option(b)
+	}
+	c, err := b.Build()
+	mustNoError(t, err)
+	return c
+}
+
+// A value of an open table that its type or a validator refuses, the key named
+// as UnknownKeys spells one, goes alone, the rest of the table staying: reset
+// where the fill brings the template's value back, in any spelling, else
+// dropped with its reason, as where the document holds the key otherwise spelled
+func TestAnOpenTableLosesARefusedKeyAlone(t *testing.T) {
+	c := keysConfig(t)
+	doc := "[keys]\nh = \"bad\" # mine\nz = \"left\"\nt = { a = 1 }\n\"/\" = \"bad\"\nSPACE = \"bad\"\nJ = \"down\"\nj = \"bad\"\n"
+	out, changes, err := c.Upgrade([]byte(doc))
+	var said []string
+	for _, change := range changes {
+		said = append(said, fmt.Sprintf("%s %s %v %v", change.Kind, change.Path, change.Err, errors.Is(change.Err, ErrTypeMismatch)))
+	}
+	want := []string{`dropped keys."/" bad false`, "dropped keys.j bad false", "dropped keys.t takes text true", "reset keys.SPACE bad false", "reset keys.h bad false", "added more.a <nil> false"}
+	if err != nil || !slices.Equal(said, want) {
+		t.Fatalf("changes %q, %v, want %q:\n%s", said, err, want, out)
+	}
+	if wantOut := "[keys]\n# left\nh = \"left\"\nspace = \"fire\"\nz = \"left\"\nJ = \"down\"\n\n[more]\na = \"1\"\n"; string(out) != wantOut {
+		t.Errorf("upgraded to\n%s\nwant\n%s", out, wantOut)
+	}
+	if again, changes, err := c.Upgrade(out); err != nil || changes != nil || string(again) != string(out) {
+		t.Errorf("upgraded again, %v, %v:\n%s", changes, err, again)
+	}
+}
+
+// Upgrade fills an open table key by key: each key of the template's table that
+// the document's holds in no spelling comes in, with its comments, joining a
+// table written inline on its line; a map that is no open table stays whole
+func TestAnOpenTableIsFilledKeyByKey(t *testing.T) {
+	c := keysConfig(t)
+	for doc, want := range map[string]string{
+		"[keys]\nH = \"up\" # mine\n\n[more]\nb = \"2\"\n": "[keys]\nspace = \"fire\"\nj = \"down\"\nH = \"up\" # mine\n\n[more]\nb = \"2\"\n",
+		"keys = { z = \"x\" } # mine\nmore = {}\n":         "keys = { z = \"x\", h = \"left\", j = \"down\", space = \"fire\" } # mine\nmore = {}\n",
+	} {
+		out, changes, err := c.Upgrade([]byte(doc))
+		if err != nil || string(out) != want || len(changes) == 0 || changes[0].Kind != ChangeAdded {
+			t.Errorf("%q upgraded to %q, %v, %v; want %q", doc, out, changes, err, want)
+		}
+	}
+}
+
+// A key an open table's function refuses is unknown: a load lists it and leaves
+// it out of the table, StrictKeys refuses it, Upgrade drops it, and a template
+// holding one is refused
+func TestAKeyAnOpenTableDoesNotTakeIsUnknown(t *testing.T) {
+	doc, m := "[keys]\nh = \"up\"\nxq = \"down\"\n", &memStore{}
+	mustNoError(t, m.Store([]byte(doc)))
+	c := keysConfig(t)
+	mustNoError(t, c.LoadStore(m))
+	if keys, _ := c.Get("keys"); fmt.Sprint(keys) != "map[h:up]" || !slices.Equal(c.UnknownKeys(SourceFile), []string{"keys.xq"}) {
+		t.Errorf("loaded keys %v, unknown %q", keys, c.UnknownKeys(SourceFile))
+	}
+	if err := keysConfig(t, (*Builder).WithStrictKeys).LoadStore(m); !errors.Is(err, ErrValidation) || !strings.HasSuffix(err.Error(), `unknown key "keys.xq"`) {
+		t.Errorf("under StrictKeys: %v", err)
+	}
+	if _, changes, err := c.Upgrade([]byte(doc)); err != nil || len(changes) == 0 || changes[0] != (Change{Kind: ChangeDropped, Path: "keys.xq"}) {
+		t.Errorf("upgraded: %v, %v", changes, err)
+	}
+	if err := c.SetTemplate([]byte("[keys]\nxa = \"1\"\n")); !errors.Is(err, ErrPathNotRegistered) {
+		t.Errorf("a template the table does not take: %v", err)
+	}
+}
+
+// WithOpenTable marks a map: another type at the path fails Build, or the
+// registration after it
+func TestOnlyAMapIsAnOpenTable(t *testing.T) {
+	type C struct {
+		N int `toml:"n"`
+	}
+	if _, err := NewBuilder().WithTarget(&C{}).WithOpenTable("n", nil).WithArgs(nil).Build(); !errors.Is(err, ErrNotConfigured) {
+		t.Errorf("Build: %v", err)
+	}
+	c, err := NewBuilder().WithOpenTable("m", nil).WithArgs(nil).Build()
+	mustNoError(t, err)
+	if err := c.Register("m", 1); !errors.Is(err, ErrNotConfigured) {
+		t.Errorf("Register: %v", err)
+	}
+	mustNoError(t, c.Register("m", map[string]any{}))
+}
+
 // LoadUpgraded loads a store's document as Upgrade leaves it and writes
 // nothing, the bytes the store holds counting as loaded; WriteUpgrade stores
 // that text, only when it differs, and loads nothing

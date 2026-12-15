@@ -22,7 +22,6 @@
 - `LoadFile` and `LoadStore` take no context: a read the system blocks cannot be abandoned by the caller, only by the watcher's timeout. A context variant.
 - A value with no TOML form (a nil pointer, an empty address or network) is not written by Persist or Save, and the key the file holds stays: after a restart the old value is back. Delete the key, or refuse the Set.
 - A template's arrays of tables are defaults but are never filled into a document. Fill a missing array whole.
-- A table of free keys (a map path) is one value to an upgrade: a rule refusing one key resets the table whole, and a key the template gained is never filled in. A path declared an open table, upgraded key by key.
 - An upgrade that drops a document's first key takes the file's opening comment with it when no blank line parts them. Keep a comment block that starts the file.
 - `Persist` fails over a file whose own values are refused until `WriteUpgrade` mends it, and nothing tells which paths are still owed. A method that lists them, and a Persist that upgrades first when asked.
 - Persist and Save price toml's edits by a copy of its pairing and costs (`align`, `kin`, `alike`, `work`), which drifts when toml changes. A budget that toml's `Document.Set` takes, or a cost it reports, and config drops the copy.

@@ -33,7 +33,8 @@ An error has one kind, the one that says what failed.
   `ErrInvalidPath` (key syntax, an overlap), `ErrNotConfigured` (a setup that is
   lacking or contradicts itself: AsStruct or a typed validator without a target, a
   second Build, a nil store or flag set, a `names` key or discovery flag the flag
-  set does not define, WithStore beside WithSecurityOptions)
+  set does not define, WithStore beside WithSecurityOptions, an open table whose
+  path registers no map)
 
 ## Origins
 
@@ -45,7 +46,8 @@ does an error of Build's joint judgment.
 ## Paths and keys
 
 - `*KeyError{Path, Err}`: a value refused at a registered path, from a type or
-  from a validator. Its text is `path: reason`.
+  from a validator, or at an open table's key, spelled as `UnknownKeys` spells
+  one. Its text is `path: reason`.
 - `*UnknownKeysError{Source, Keys}`: the load StrictKeys refused, with the keys as
   `UnknownKeys` lists them. It matches `ErrValidation`.
 

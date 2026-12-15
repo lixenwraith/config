@@ -33,8 +33,8 @@ with the Config and its clones.
 - Its error refuses the change and comes back as worded, unprefixed, matching
   `ErrValidation`; `errors.Unwrap` gives the validator's own error.
 - To name what it refuses it returns a `*KeyError{Path, Err}`, or several joined
-  with `errors.Join`. `Upgrade` resets those paths; a refusal that names none
-  fails it.
+  with `errors.Join`. `Upgrade` resets those paths, an open table's key alone
+  where Path names one (`keys."/"`); a refusal that names none fails it.
 - `Upgrade` and `Persist` also run the validators, on a document's values over
   the defaults: without the required paths, without the other sources' values,
   and under no Config lock, so possibly beside a publication's call. A validator

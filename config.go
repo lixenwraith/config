@@ -49,6 +49,7 @@ type state struct {
 	store    Store               // where the file source loads from; a watcher follows a FileStore
 	document []byte              // the file source's text as applied, nil while it holds none
 	template []byte              // the document the defaults came from, which Upgrade fills from and a new file starts as
+	open     map[string]keyNames // the open tables by path, judged and filled key by key (WithOpenTable)
 	sum      [32]byte            // sha256 of what the store held when the file source was last applied
 	unknown  map[Source][]string // by source, what its last load held that no path takes
 	args     []string            // the command line's words that are no flag

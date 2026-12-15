@@ -275,7 +275,7 @@ func decodeInto(data any, dst reflect.Value, depth int) error {
 		for key, value := range m {
 			v := reflect.New(dst.Type().Elem()).Elem()
 			if err := decodeInto(value, v, depth+1); err != nil {
-				return fmt.Errorf("%s: %w", toml.Key{key}, err) // spelled as a file would, control runes escaped
+				return &keyRefusal{key: key, err: err}
 			}
 			next.SetMapIndex(reflect.ValueOf(key).Convert(dst.Type().Key()), v)
 		}
@@ -330,6 +330,16 @@ func decodeInto(data any, dst reflect.Value, depth int) error {
 	}
 	return nil
 }
+
+// keyRefusal is a map's refusal of the value at key, which its text spells as a
+// file would, control runes escaped
+type keyRefusal struct {
+	key string
+	err error
+}
+
+func (e *keyRefusal) Error() string { return toml.Key{e.key}.String() + ": " + e.err.Error() }
+func (e *keyRefusal) Unwrap() error { return e.err }
 
 var (
 	errDuration = errors.New("invalid duration: want a number and a unit, as 30s")
