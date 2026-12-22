@@ -26,7 +26,7 @@ What earlier agents learned that neither `AGENTS.md` nor the docs state.
   are quadratic in a hostile document; the edit budget (64 MiB of parsing) is the
   bound, and a call that spends it whole takes 0.6 to 3.5 s. Count edits before
   adding one to those paths.
-- file.go's `align`, `kin`, `alike` and `work` mirror toml v0.11.0's pairing of a
+- file.go's `align`, `kin`, `alike` and `work` mirror toml v0.13.0's pairing of a
   list's tables and what its edits cost; a toml bump re-checks them against its
   `align`, `kin`, `same`, `order`, `setTable` and `setTables`. `remove` charges
   what its `Delete` costs: two parses for any number of keys.
