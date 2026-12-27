@@ -280,31 +280,3 @@ func TestStopAutoUpdate(t *testing.T) {
 	checkWatchingState(t, cfg, true, "Watcher should be active after restart")
 	cfg.StopAutoUpdate()
 }
-
-func BenchmarkWatchOverhead(b *testing.B) {
-	tmpDir := b.TempDir()
-	configPath := filepath.Join(tmpDir, "bench.toml")
-
-	var configContent string
-	for i := 0; i < 100; i++ {
-		configContent += fmt.Sprintf("value%d = %d\n", i, i)
-	}
-	writeTestFile(b, configPath, []byte(configContent), 0644)
-
-	cfg := New()
-	for i := 0; i < 100; i++ {
-		cfg.Register(fmt.Sprintf("value%d", i), 0)
-	}
-	mustNoError(b, cfg.LoadFile(configPath))
-
-	opts := WatchOptions{
-		PollInterval: testPollInterval,
-	}
-	cfg.AutoUpdateWithOptions(opts)
-	defer cfg.StopAutoUpdate()
-
-	b.ResetTimer()
-	for i := 0; i < b.N; i++ {
-		_, _ = cfg.Get(fmt.Sprintf("value%d", i%100))
-	}
-}
