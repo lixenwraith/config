@@ -185,8 +185,10 @@ func (c *Config) Debug() string {
 	for _, path := range slices.Sorted(maps.Keys(c.items)) {
 		item := c.items[path]
 		fmt.Fprintf(&b, "  %s:\n    Current: %s\n    Default: %s\n", path, debugText(item.currentValue), debugText(item.defaultValue))
-		for _, source := range slices.Sorted(maps.Keys(item.values)) {
-			fmt.Fprintf(&b, "    %s: %s\n", source, debugText(item.values[source]))
+		for _, source := range []Source{SourceCLI, SourceEnv, SourceFile, SourceRuntime} {
+			if value, held := item.held(source); held {
+				fmt.Fprintf(&b, "    %s: %s\n", source, debugText(value))
+			}
 		}
 	}
 	return b.String()

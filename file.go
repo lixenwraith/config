@@ -1556,7 +1556,7 @@ func (c *Config) Persist(s Store) error {
 	base := c.state
 	owed := make(map[string]any, len(c.pending)) // by path, the runtime value as held
 	for path := range c.pending {
-		if value, held := base.items[path].values[SourceRuntime]; held {
+		if value, held := base.items[path].held(SourceRuntime); held {
 			owed[path] = value
 		}
 	}
@@ -1591,7 +1591,7 @@ func (c *Config) Persist(s Store) error {
 	defer c.mutex.Unlock()
 	// A value set again meanwhile is still owed; one taken away is not
 	for path := range c.pending {
-		now, held := c.items[path].values[SourceRuntime]
+		now, held := c.items[path].held(SourceRuntime)
 		if value, written := owed[path]; !held || written && reflect.DeepEqual(now, value) {
 			delete(c.pending, path)
 		}

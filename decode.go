@@ -53,8 +53,7 @@ func sourceValue(item configItem, source Source) (any, bool) {
 	case SourceDefault:
 		return item.defaultValue, true
 	}
-	value, ok := item.values[source]
-	return value, ok
+	return item.held(source)
 }
 
 // setNestedValue sets a dot-notation path in a nested map; registered paths

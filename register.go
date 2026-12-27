@@ -125,9 +125,11 @@ func (n *candidate) register(path string, value any, set func(*configItem)) erro
 	}
 	item := n.items[path]
 	item.defaultValue = value
-	for _, held := range item.values {
-		if _, err := typedValue(item, held, false); err != nil {
-			return refused(path, err)
+	for _, source := range slots {
+		if held, ok := item.held(source); ok {
+			if _, err := typedValue(item, held, false); err != nil {
+				return refused(path, err)
+			}
 		}
 	}
 	item = n.own(path)
@@ -236,9 +238,11 @@ func (n *candidate) merge(staged map[string]configItem) error {
 		if err := n.tableOnly(path, staged[path].defaultValue); err != nil {
 			return err
 		}
-		for _, held := range n.items[path].values {
-			if _, err := typedValue(staged[path], held, false); err != nil {
-				return refused(path, err)
+		for _, source := range slots {
+			if held, ok := n.items[path].held(source); ok {
+				if _, err := typedValue(staged[path], held, false); err != nil {
+					return refused(path, err)
+				}
 			}
 		}
 	}

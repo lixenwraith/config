@@ -18,8 +18,19 @@ type configItem struct {
 	required     bool
 	envName      string // the variable LoadEnv reads, in place of the transform's name
 	defaultValue any
-	values       map[Source]any
-	currentValue any // the first value in precedence order
+	values       *[len(slots)]any // what each of slots holds, nil for none; never written once made
+	currentValue any              // the first value in precedence order
+}
+
+// slots are the sources that hold values of their own, by their place in an item
+var slots = [...]Source{SourceFile, SourceEnv, SourceCLI, SourceRuntime}
+
+// held is the value source holds for the item, and whether it holds one
+func (item configItem) held(source Source) (any, bool) {
+	if i := slices.Index(slots[:], source); i >= 0 && item.values != nil && item.values[i] != nil {
+		return item.values[i], true
+	}
+	return nil, false
 }
 
 // structCache holds AsStruct's last decode while version matches the Config's
@@ -199,19 +210,23 @@ func (c *Config) detached(s state) *Config {
 	return d
 }
 
-// own gives path's item with a values map the candidate may write: the published
-// map is cloned the first time, and the path's effective value becomes due
+// own gives path's item, which the candidate puts back changed, and makes its
+// effective value due
 func (n *candidate) own(path string) configItem {
-	item := n.items[path]
-	if !n.owned[path] {
-		n.owned[path] = true
-		item.values = maps.Clone(item.values)
+	n.owned[path] = true
+	return n.items[path]
+}
+
+// put gives path's item value in source, nil taking it away
+func (n *candidate) put(path string, source Source, value any) {
+	item := n.own(path)
+	values := new([len(slots)]any)
+	if item.values != nil {
+		*values = *item.values
 	}
-	if item.values == nil {
-		item.values = make(map[Source]any)
-	}
+	values[slices.Index(slots[:], source)] = value
+	item.values = values
 	n.items[path] = item
-	return item
 }
 
 // changed lists, in path order, the paths whose effective value the candidate moved
@@ -340,7 +355,7 @@ func (c *Config) GetSource(path string, source Source) (any, bool) {
 		return nil, false
 	}
 
-	val, exists := item.values[source]
+	val, exists := item.held(source)
 	if source == SourceDefault {
 		return cloneOwned(item.defaultValue), true
 	}
@@ -384,8 +399,8 @@ func (n *candidate) set(source Source, path string, value any) error {
 		return wrapError(ErrPathNotRegistered, fmt.Errorf("path %q is not registered", path))
 	}
 	if value == nil && source != SourceDefault {
-		if _, held := item.values[source]; held {
-			delete(n.own(path).values, source)
+		if _, held := item.held(source); held {
+			n.put(path, source, nil)
 		}
 		return nil
 	}
@@ -394,7 +409,7 @@ func (n *candidate) set(source Source, path string, value any) error {
 		return err
 	}
 	if source != SourceDefault {
-		if n.own(path).values[source] = value; source == SourceRuntime {
+		if n.put(path, source, value); source == SourceRuntime {
 			n.owed = append(n.owed, path)
 		}
 		return nil
@@ -432,8 +447,10 @@ func (c *Config) GetSources(path string) map[Source]any {
 	}
 
 	result := make(map[Source]any)
-	for source, value := range item.values {
-		result[source] = cloneOwned(value)
+	for _, source := range slots {
+		if value, held := item.held(source); held {
+			result[source] = cloneOwned(value)
+		}
 	}
 	return result
 }
@@ -442,8 +459,10 @@ func (c *Config) GetSources(path string) map[Source]any {
 func (c *Config) Reset() error {
 	return c.publish(func(next *candidate) error {
 		for path, item := range next.items {
-			if len(item.values) != 0 {
-				clear(next.own(path).values)
+			if item.values != nil {
+				item = next.own(path)
+				item.values = nil
+				next.items[path] = item
 			}
 		}
 		next.unknown, next.args, next.document, next.fileMoved = nil, nil, nil, true
@@ -454,8 +473,8 @@ func (c *Config) Reset() error {
 func (c *Config) ResetSource(source Source) error {
 	return c.publish(func(next *candidate) error {
 		for path, item := range next.items {
-			if _, held := item.values[source]; held {
-				delete(next.own(path).values, source)
+			if _, held := item.held(source); held {
+				next.put(path, source, nil)
 			}
 		}
 		next.setUnknown(source, nil)
@@ -536,7 +555,7 @@ func (s *state) supplier(item configItem) (Source, bool) {
 		if source == SourceDefault {
 			break
 		}
-		if _, held := item.values[source]; held {
+		if _, held := item.held(source); held {
 			return source, true
 		}
 	}
@@ -546,7 +565,8 @@ func (s *state) supplier(item configItem) (Source, bool) {
 // effective is item's value from the source that supplies it, else its default
 func (s *state) effective(item configItem) any {
 	if source, held := s.supplier(item); held {
-		return item.values[source]
+		value, _ := item.held(source)
+		return value
 	}
 	return item.defaultValue
 }

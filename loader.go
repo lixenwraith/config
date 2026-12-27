@@ -316,10 +316,10 @@ func (n *candidate) replaceSource(source Source, values map[string]any) error {
 	}
 	for path, item := range n.items {
 		value, set := accepted[path]
-		if _, held := item.values[source]; set {
-			n.own(path).values[source] = value
+		if _, held := item.held(source); set {
+			n.put(path, source, value)
 		} else if held {
-			delete(n.own(path).values, source)
+			n.put(path, source, nil)
 		}
 	}
 	return nil
