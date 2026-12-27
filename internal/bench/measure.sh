@@ -19,6 +19,9 @@ for kind in none toml config ops; do
 	CGO_ENABLED=0 go build -trimpath -tags "$tags" -ldflags='-s -w' -o "$out/$kind" ./internal/bench/probe
 	CGO_ENABLED=0 go build -trimpath -tags "$tags" -o "$out/$kind.sym" ./internal/bench/probe
 done
+for kind in toml config; do
+	CGO_ENABLED=0 go build -trimpath -tags "probe_$kind,probe_host" -ldflags='-s -w' -o "$out/$kind.host" ./internal/bench/probe
+done
 "$out/ops" file >"$file"
 
 # by_package sums a binary's symbols by package: bytes, then the package
@@ -41,6 +44,9 @@ for step in $want; do
 		none=$(stat -c %s "$out/none") toml=$(stat -c %s "$out/toml") config=$(stat -c %s "$out/config")
 		printf '%-28s %9d\n' "reads the file" "$none" "toml alone" "$toml" "config" "$config"
 		printf '%-28s %9d\n' "toml over reading" $((toml - none)) "config over toml" $((config - toml))
+		echo "-- in a program that links net, flag, regexp and context whatever reads its settings"
+		toml=$(stat -c %s "$out/toml.host") config=$(stat -c %s "$out/config.host")
+		printf '%-28s %9d\n' "toml alone" "$toml" "config" "$config" "config over toml" $((config - toml))
 		;;
 	init)
 		echo "== before main: packages initialized, clock and heap (GODEBUG=inittrace=1)"
