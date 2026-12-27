@@ -92,6 +92,24 @@ func BenchmarkBuild(b *testing.B) {
 	}
 }
 
+// BenchmarkTake is a start with no Builder, as a program that words its own
+// refusals makes one: the paths registered on a new Config, a store's document
+// loaded, the values scanned into a map and the unknown keys listed
+func BenchmarkTake(b *testing.B) {
+	store, defaults := &Memory{}, bench.Defaults()
+	mustNoError(b, store.Store([]byte(bench.File)))
+	b.ReportAllocs()
+	for b.Loop() {
+		cfg, tree := New(), map[string]any{}
+		mustNoError(b, cfg.RegisterStruct("", defaults))
+		mustNoError(b, cfg.LoadStore(store))
+		mustNoError(b, cfg.Scan(&tree))
+		if len(cfg.UnknownKeys(SourceFile)) != 0 || len(tree) == 0 {
+			b.Fatal(tree)
+		}
+	}
+}
+
 // benchTerminal is a Config of a terminal's paths, its file loaded
 func benchTerminal(b *testing.B) (*Config, string) {
 	path := filepath.Join(b.TempDir(), "terminal.toml")
