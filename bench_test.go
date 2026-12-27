@@ -1,6 +1,7 @@
 package config
 
 import (
+	"cmp"
 	"context"
 	"fmt"
 	"os"
@@ -55,8 +56,12 @@ func BenchmarkToml(b *testing.B) {
 			b.ReportAllocs()
 			for b.Loop() {
 				data, err := os.ReadFile(s.path)
-				mustNoError(b, err)
-				mustNoError(b, toml.Unmarshal(data, s.plain))
+				if err == nil {
+					err = toml.Unmarshal(data, s.plain)
+				}
+				if err != nil {
+					b.Fatal(err)
+				}
 			}
 		})
 	}
@@ -101,11 +106,9 @@ func BenchmarkTake(b *testing.B) {
 	b.ReportAllocs()
 	for b.Loop() {
 		cfg, tree := New(), map[string]any{}
-		mustNoError(b, cfg.RegisterStruct("", defaults))
-		mustNoError(b, cfg.LoadStore(store))
-		mustNoError(b, cfg.Scan(&tree))
-		if len(cfg.UnknownKeys(SourceFile)) != 0 || len(tree) == 0 {
-			b.Fatal(tree)
+		err := cmp.Or(cfg.RegisterStruct("", defaults), cfg.LoadStore(store), cfg.Scan(&tree))
+		if err != nil || len(cfg.UnknownKeys(SourceFile)) != 0 || len(tree) == 0 {
+			b.Fatal(err, tree)
 		}
 	}
 }
@@ -139,7 +142,9 @@ func BenchmarkRead(b *testing.B) {
 		b.Run(r.name, func(b *testing.B) {
 			b.ReportAllocs()
 			for b.Loop() {
-				mustNoError(b, r.read())
+				if err := r.read(); err != nil {
+					b.Fatal(err)
+				}
 			}
 		})
 	}
@@ -149,7 +154,9 @@ func BenchmarkSet(b *testing.B) {
 	cfg, _ := benchTerminal(b)
 	b.ReportAllocs()
 	for i := 0; b.Loop(); i++ {
-		mustNoError(b, cfg.Set("window.columns", 80+i%100))
+		if err := cfg.Set("window.columns", 80+i%100); err != nil {
+			b.Fatal(err)
+		}
 	}
 }
 
@@ -164,7 +171,9 @@ func BenchmarkLoadFile(b *testing.B) {
 			b.SetBytes(int64(size.bytes))
 			b.ReportAllocs()
 			for b.Loop() {
-				mustNoError(b, cfg.LoadFile(path))
+				if err := cfg.LoadFile(path); err != nil {
+					b.Fatal(err)
+				}
 			}
 		})
 	}
@@ -198,7 +207,9 @@ func BenchmarkDocument(b *testing.B) {
 		store := &Memory{}
 		b.ReportAllocs()
 		for b.Loop() {
-			mustNoError(b, store.Store(older))
+			if err := store.Store(older); err != nil {
+				b.Fatal(err)
+			}
 			if _, err := cfg.WriteUpgrade(store); err != nil {
 				b.Fatal(err)
 			}
@@ -210,16 +221,18 @@ func BenchmarkDocument(b *testing.B) {
 		mustNoError(b, store.Store([]byte(bench.File)))
 		b.ReportAllocs()
 		for i := 0; b.Loop(); i++ {
-			mustNoError(b, cfg.Set("window.columns", 80+i%100))
-			mustNoError(b, cfg.Persist(store))
+			if err := cmp.Or(cfg.Set("window.columns", 80+i%100), cfg.Persist(store)); err != nil {
+				b.Fatal(err)
+			}
 		}
 	})
 	b.Run("Save", func(b *testing.B) {
 		cfg, path := benchTerminal(b)
 		b.ReportAllocs()
 		for i := 0; b.Loop(); i++ {
-			mustNoError(b, cfg.Set("window.columns", 80+i%100))
-			mustNoError(b, cfg.Save(path))
+			if err := cmp.Or(cfg.Set("window.columns", 80+i%100), cfg.Save(path)); err != nil {
+				b.Fatal(err)
+			}
 		}
 	})
 }
