@@ -1,7 +1,6 @@
 package config
 
 import (
-	"crypto/sha256"
 	"errors"
 	"flag"
 	"fmt"
@@ -156,7 +155,7 @@ func (b *Builder) Build() (*Config, error) {
 			}
 		}
 		if found {
-			if err := next.applyFile(root, data, sha256.Sum256(data), store); err != nil {
+			if err := next.applyFile(root, data, digestOf(data), store); err != nil {
 				return err
 			}
 		}

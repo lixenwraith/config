@@ -1,7 +1,6 @@
 package config
 
 import (
-	"crypto/sha256"
 	"errors"
 	"fmt"
 	"io/fs"
@@ -872,11 +871,11 @@ func TestUpgradeLoadsAndWritesApart(t *testing.T) {
 	if err != nil || len(changes) != 7 || changes[0] != (Change{Kind: ChangeDropped, Path: "stray"}) || cell != int64(12) || volume != 0.5 {
 		t.Errorf("LoadUpgraded: %v, %v; cell %v, volume %v", changes, err, cell, volume)
 	}
-	if string(m.data) != old || m.stores != 1 || string(c.Document()) != string(upgraded) || c.sum != sha256.Sum256([]byte(old)) || c.UnknownKeys(SourceFile) != nil {
+	if string(m.data) != old || m.stores != 1 || string(c.Document()) != string(upgraded) || c.sum != digestOf([]byte(old)) || c.UnknownKeys(SourceFile) != nil {
 		t.Errorf("LoadUpgraded left the store %q and the document %q, unknown %v", m.data, c.Document(), c.UnknownKeys(SourceFile))
 	}
 	mustNoError(t, c.Set("cell", 3.0))
-	if written, err := c.WriteUpgrade(m); err != nil || !reflect.DeepEqual(written, changes) || string(m.data) != string(upgraded) || m.stores != 2 || c.sum != sha256.Sum256([]byte(old)) {
+	if written, err := c.WriteUpgrade(m); err != nil || !reflect.DeepEqual(written, changes) || string(m.data) != string(upgraded) || m.stores != 2 || c.sum != digestOf([]byte(old)) {
 		t.Errorf("WriteUpgrade: %v, %v; the store holds %q after %d stores", written, err, m.data, m.stores)
 	}
 	if written, err := c.WriteUpgrade(m); err != nil || written != nil || m.stores != 2 {
@@ -885,7 +884,7 @@ func TestUpgradeLoadsAndWritesApart(t *testing.T) {
 	mustNoError(t, m.Store([]byte("cell = [")))
 	_, loadErr := c.LoadUpgraded(m)
 	_, writeErr := c.WriteUpgrade(m)
-	if !errors.Is(loadErr, ErrDecode) || !errors.Is(writeErr, ErrDecode) || string(m.data) != "cell = [" || string(c.Document()) != string(upgraded) || c.refused != sha256.Sum256(m.data) {
+	if !errors.Is(loadErr, ErrDecode) || !errors.Is(writeErr, ErrDecode) || string(m.data) != "cell = [" || string(c.Document()) != string(upgraded) || c.refused != digestOf(m.data) {
 		t.Errorf("a document that does not parse: %v, %v; the store holds %q", loadErr, writeErr, m.data)
 	}
 }

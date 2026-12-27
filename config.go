@@ -50,7 +50,7 @@ type state struct {
 	document []byte              // the file source's text as applied, nil while it holds none
 	template []byte              // the document the defaults came from, which Upgrade fills from and a new file starts as
 	open     map[string]keyNames // the open tables by path, judged and filled key by key (WithOpenTable)
-	sum      [32]byte            // sha256 of what the store held when the file source was last applied
+	sum      digest              // of what the store held when the file source was last applied
 	unknown  map[Source][]string // by source, what its last load held that no path takes
 	args     []string            // the command line's words that are no flag
 	envVar   string              // discovery's variable, which no environment load lists as unknown
@@ -67,7 +67,7 @@ type Config struct {
 	mutex          sync.RWMutex // write-locked for a swap, never across a validator or I/O
 	securityOpts   *SecurityOptions
 	fileGeneration uint64          // invalidates staged watcher reloads
-	refused        [32]byte        // sha256 of the document a load last refused, which a watcher reports no second time
+	refused        digest          // of the document a load last refused, which a watcher reports no second time
 	pending        map[string]bool // the paths given a runtime value no Persist has stored; one may hold none by now
 	writing        sync.Mutex      // one Persist or Save at a time, from the values it takes to its store
 	version        atomic.Int64
@@ -133,7 +133,7 @@ func (c *Config) publish(edit func(next *candidate) error) error {
 	}
 	if next.fileMoved {
 		c.fileGeneration++
-		c.refused = [32]byte{}
+		c.refused = digest{}
 		// A load of the watched file by the same path keeps the watcher and its subscriptions
 		if file, ok := fileOf(next.store); c.watcher != nil && (!ok || file.Path != c.watcher.path) {
 			c.watcher.stop()
@@ -300,7 +300,7 @@ func (c *Config) generation() uint64 {
 
 // refuse notes the digest of a document a load refused, unless a load since
 // generation replaced the file source
-func (c *Config) refuse(sum [32]byte, generation uint64) {
+func (c *Config) refuse(sum digest, generation uint64) {
 	c.mutex.Lock()
 	defer c.mutex.Unlock()
 	if c.fileGeneration == generation {

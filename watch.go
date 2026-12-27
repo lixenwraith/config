@@ -214,10 +214,10 @@ func (w *watcher) checkAndReload(c *Config) {
 		return
 	}
 	// Another version came, or a read failed: the bytes refused before are a new edit when they come back
-	if refused != ([32]byte{}) && (readErr != nil || snapshot.digest != refused) {
+	if refused != (digest{}) && (readErr != nil || snapshot.digest != refused) {
 		c.mutex.Lock()
 		if c.refused == refused {
-			c.refused = [32]byte{}
+			c.refused = digest{}
 		}
 		c.mutex.Unlock()
 	}

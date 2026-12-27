@@ -3,9 +3,9 @@ package config
 import (
 	"bytes"
 	"context"
-	"crypto/sha256"
 	"errors"
 	"fmt"
+	"hash/maphash"
 	"io"
 	"io/fs"
 	"maps"
@@ -130,7 +130,21 @@ type FileStore struct {
 type fileSnapshot struct {
 	data   []byte
 	info   os.FileInfo
-	digest [32]byte
+	digest digest
+}
+
+// digest tells one document's bytes from another's within this process: keyed
+// anew at each start, so it is never stored, and no text is written to match
+type digest [2]uint64
+
+var digestKeys struct {
+	once sync.Once
+	a, b maphash.Seed
+}
+
+func digestOf(data []byte) digest {
+	digestKeys.once.Do(func() { digestKeys.a, digestKeys.b = maphash.MakeSeed(), maphash.MakeSeed() })
+	return digest{maphash.Bytes(digestKeys.a, data), maphash.Bytes(digestKeys.b, data)}
 }
 
 // limit is the most bytes a file holds, read or stored
@@ -238,7 +252,7 @@ func (f FileStore) read(ctx context.Context) (*fileSnapshot, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	return &fileSnapshot{data, after, sha256.Sum256(data)}, nil
+	return &fileSnapshot{data, after, digestOf(data)}, nil
 }
 
 // openConfig opens without blocking: a FIFO swapped in after the Stat cannot
@@ -879,7 +893,7 @@ func (c *Config) LoadStore(s Store) error {
 	if err != nil && data == nil {
 		return err
 	}
-	sum := sha256.Sum256(data)
+	sum := digestOf(data)
 	if err == nil {
 		err = c.publish(func(next *candidate) error { return next.applyFile(root, data, sum, s) })
 	}
@@ -935,7 +949,7 @@ func parse(data []byte) (map[string]any, error) {
 // store it came from, sum being the digest of what s held. The keys no
 // registration takes are listed, and refused under StrictKeys; a refusal is
 // worded as LoadStore's.
-func (n *candidate) applyFile(root map[string]any, data []byte, sum [32]byte, s Store) error {
+func (n *candidate) applyFile(root map[string]any, data []byte, sum digest, s Store) error {
 	read := n.fileKeys(root)
 	err := read.refusal(n.options.StrictKeys)
 	if err == nil {
@@ -1489,7 +1503,7 @@ func (c *Config) LoadUpgraded(s Store) ([]Change, error) {
 	if err != nil {
 		return nil, storeError(s, err)
 	}
-	sum := sha256.Sum256(data)
+	sum := digestOf(data)
 	out, changes, err := c.Upgrade(data)
 	var root map[string]any
 	if err == nil {
