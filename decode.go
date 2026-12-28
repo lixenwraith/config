@@ -1,12 +1,12 @@
 package config
 
 import (
+	"encoding"
 	"errors"
 	"fmt"
 	"iter"
 	"math"
 	"net"
-	"net/url"
 	"reflect"
 	"strconv"
 	"strings"
@@ -404,7 +404,7 @@ func decodeValue(src, dst reflect.Value, depth int, strict bool) error {
 	}
 	// Native struct defaults can occur inside slices, arrays and map values.
 	// They already have the destination type, but still need a checked deep copy.
-	if (atomicType(dt) || dst.Kind() == reflect.Struct) && src.Type() == dt {
+	if src.Type() == dt && (dst.Kind() == reflect.Struct || atomicType(dt)) {
 		v, err := copyReflect(src, depth+1)
 		if err != nil {
 			return err
@@ -448,19 +448,21 @@ func decodeValue(src, dst reflect.Value, depth int, strict bool) error {
 			}
 			dst.Set(reflect.ValueOf(*v))
 			return nil
-		case urlType:
+		}
+		if urlNamed(dt, "URL") {
 			if len(s) > MaxURLLength {
 				return fmt.Errorf("URL too long: %d bytes", len(s))
 			}
-			v, err := url.Parse(s)
+			v := reflect.New(dt)
+			err := v.Interface().(encoding.BinaryUnmarshaler).UnmarshalBinary([]byte(s)) // url.Parse
 			if err == nil {
 				// An escape of bytes that are no UTF-8 parses, and no snapshot holds it
-				_, err = copyReflect(reflect.ValueOf(*v), 0)
+				_, err = copyReflect(v.Elem(), 0)
 			}
 			if err != nil {
 				return errURL
 			}
-			dst.Set(reflect.ValueOf(*v))
+			dst.Set(v.Elem())
 			return nil
 		}
 		if strict && dst.Kind() != reflect.Interface {
@@ -815,7 +817,8 @@ func takes(t reflect.Type) error {
 		return errIP
 	case ipNetType:
 		return errCIDR
-	case urlType:
+	}
+	if urlNamed(t, "URL") {
 		return errURL
 	}
 	var what string

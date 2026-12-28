@@ -5,7 +5,6 @@ import (
 	"maps"
 	"math"
 	"net"
-	"net/url"
 	"reflect"
 	"strings"
 	"sync"
@@ -20,15 +19,22 @@ var (
 	durationType = reflect.TypeFor[time.Duration]()
 	ipType       = reflect.TypeFor[net.IP]()
 	ipNetType    = reflect.TypeFor[net.IPNet]()
-	urlType      = reflect.TypeFor[url.URL]()
-	userInfoType = reflect.TypeFor[url.Userinfo]()
 )
 
+// urlNamed reports net/url's struct type of that name, URL or Userinfo. It is
+// told by name and read by its own methods: config imports no net/url, so a
+// program with no URL in its settings links none.
+func urlNamed(t reflect.Type, name string) bool {
+	return t.Kind() == reflect.Struct && t.PkgPath() == "net/url" && t.Name() == name
+}
+
 func atomicType(t reflect.Type) bool {
-	for t.Kind() == reflect.Pointer {
+	kind := t.Kind()
+	for kind == reflect.Pointer {
 		t = t.Elem()
+		kind = t.Kind()
 	}
-	return t == timeType || t == ipType || t == ipNetType || t == urlType
+	return t == timeType || t == ipType || t == ipNetType || kind == reflect.Struct && urlNamed(t, "URL")
 }
 
 // scalarKind reports a kind whose values never change, so one is its own copy
@@ -160,7 +166,7 @@ func wholeType(t reflect.Type) bool {
 	case reflect.Array:
 		return wholeType(t.Elem())
 	case reflect.Struct:
-		return t == timeType || t == userInfoType || shapeOf(t).whole
+		return t == timeType || urlNamed(t, "Userinfo") || shapeOf(t).whole
 	}
 	return true
 }
@@ -544,14 +550,17 @@ func copyInto(dst, v reflect.Value, depth int) error {
 	case reflect.Array:
 		return copyList(dst, v, depth)
 	case reflect.Struct:
-		// These standard-library values contain immutable private state.
-		if t == timeType || t == userInfoType {
+		var s *shape
+		if t != timeType {
+			s = shapeOf(t)
+		}
+		// A time and net/url's Userinfo hold private state that never changes
+		if s == nil || s.private && urlNamed(t, "Userinfo") {
 			if copies {
 				dst.Set(v)
 			}
 			return nil
 		}
-		s := shapeOf(t)
 		if s.private {
 			return fmt.Errorf("unsupported private state in %s", t)
 		}

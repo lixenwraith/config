@@ -12,7 +12,6 @@ import (
 	"math"
 	"math/rand/v2"
 	"net"
-	"net/url"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -2391,9 +2390,11 @@ func fileValue(v reflect.Value, depth int) (any, error) {
 			return nil, nil // String's "<nil>" is no CIDR a load takes
 		}
 		return network.String(), nil
-	case urlType:
-		u := v.Interface().(url.URL)
-		return u.String(), nil
+	}
+	if urlNamed(v.Type(), "URL") {
+		u := reflect.New(v.Type()) // its String is the pointer's
+		u.Elem().Set(v)
+		return u.Interface().(fmt.Stringer).String(), nil
 	}
 	switch v.Kind() {
 	case reflect.Struct:
