@@ -83,8 +83,9 @@ port = 8080
   number. A uint64 above MaxInt64 is held but cannot be saved.
 - Strings take decimal numbers, booleans, durations, RFC 3339 times, IP addresses,
   CIDR networks and URLs. For a list path, environment and command-line text
-  splits at commas; a string from a file, `Set` or `ScanMap` is one element. There
-  are no decode hooks and no `encoding.TextUnmarshaler` calls.
+  splits at commas, a string from `Set` or `ScanMap` is one element, and a file's
+  string is refused: a file writes a list. There are no decode hooks and no
+  `encoding.TextUnmarshaler` calls.
 - A conversion error names the path, never the value; a text an error does echo
   is quoted, its control runes escaped. Untyped nil defaults leave the type open;
   typed nil pointers keep theirs.
@@ -117,6 +118,39 @@ The watcher polls the file, waits for a quiet debounce interval, then publishes
 the reload as any other change. An edit that fails to parse, a value or a state
 that is refused, a timeout and a deletion keep the last valid state and are told
 as events. `Unwatch` ends one subscription, `StopAutoUpdate` all of them.
+
+## Cost
+
+For a program of forty paths and a 1 KB file, on linux/amd64
+([performance](doc/performance.md) has every row, how it was taken and what is
+left of each):
+
+```
+                           time      bytes   allocations
+Build with the file       61 us     24,617       257      toml alone, read and decode: 24 us, 105
+Build with no source      18 us     10,152       129
+Get of a number           29 ns          0         0      GetTyped: 42 ns, 0
+Scan into the struct     6.0 us      1,480        14      AsStruct: 3.6 us, 12
+Set                      2.2 us      5,352         7
+a Config at rest                    14,513
+```
+
+A stripped binary grows by 553 KB over one that decodes the file by toml alone,
+by 336 KB where the program links `net`, `flag`, `regexp` and `context` anyway.
+Nothing of config's own runs before `main`.
+
+## Moving from v0.8.1
+
+- An upgrade of a document that already holds every key the template sets cuts
+  and fills nothing: a template toml cannot cut no longer fails such an upgrade,
+  and an open table's key function is not called there for the template's keys.
+- `Save` reads a document's comments alone to refuse one that can hide text,
+  where it formatted the whole document and refused whatever the formatter did.
+- A registration that overlaps others names the first of them in path order,
+  where v0.8.1 named any.
+- A document is told changed by a 128-bit fingerprint keyed per process, no
+  longer by its SHA-256.
+- toml v0.14.0.
 
 ## Moving from v0.5.0
 
@@ -187,7 +221,8 @@ as events. `Unwatch` ends one subscription, `StopAutoUpdate` all of them.
   [environment](doc/env.md), [command line](doc/cli.md)
 - [Validation](doc/validator.md), [errors](doc/error.md),
   [live reconfiguration](doc/reconfiguration.md)
-- [Architecture](doc/architecture.md), [to do](doc/todo.md)
+- [Architecture](doc/architecture.md), [performance](doc/performance.md),
+  [to do](doc/todo.md)
 
 `go doc -all .` is the reference. Run `go test ./...` and `go vet ./...`; CI adds
 the race detector, the 386 suite, a Windows cross-compile, a js/wasm build, a

@@ -23,7 +23,7 @@
 - A template's arrays of tables are defaults but are never filled into a document. Fill a missing array whole.
 - An upgrade that drops a document's first key takes the file's opening comment with it when no blank line parts them. Keep a comment block that starts the file.
 - `Persist` fails over a file whose own values are refused until `WriteUpgrade` mends it, and nothing tells which paths are still owed. A method that lists them, and a Persist that upgrades first when asked.
-- Persist and Save price toml's edits by a copy of its pairing and costs (`align`, `kin`, `alike`, `work`), which drifts when toml changes. A budget that toml's `Document.Set` takes, or a cost it reports, and config drops the copy.
+- Persist and Save price toml's edits by a copy of its pairing and costs (`align`, `kin`, `alike`, `work`), which drifts when toml changes: its charge for a find is three times what toml v0.14.0 spends. A budget that toml's `Document.Set` takes, or a cost it reports, and config drops the copy.
 - Persist and Save lose the keys no path takes of a list's table both moved and edited: toml writes it anew, and no held table is paired with it. Pairing each table still unpaired with a held one sharing half its values keeps them, but also hands a removed table's keys, without their comments, to a new table sharing half its values.
 - Nothing tests that Persist and Save on one Config are serialized. A test with a store that blocks its first Store.
 - `GetTyped`'s conversion error names no path, and a candidate that does not decode into the target type names no place. Wrap both in a `KeyError`.
@@ -37,3 +37,7 @@
 - `SetPrecedence()` with no source gives `[runtime default]`, while `WithSources()`, an empty `LoadOptions` and `NewWithOptions` give the default precedence. One rule for an empty list.
 - A program on `WithFileDiscovery` cannot name the file it runs on to `Persist`, `Save` or `WriteUpgrade`, nor to `LoadFile` the one a precedence left out at Build, which is not kept: nothing returns discovery's pick. A `Store()` accessor, the pick kept.
 - On Windows a variable's name is matched as spelled: one set in another case than `EnvName`'s is read, and listed unknown too when its prefix is spelled as given; two names that differ in case alone are one variable, read by both paths past the duplicate check. Match names case-insensitively there.
+- Build decodes a file's values twice, once to judge each by its path's type and once to fill the target: 6 to 8 of the 60 µs a Build of forty paths takes. Hand the judged values to the fill.
+- A program that imports config links and initializes `flag` (`WithFlags`, `BindFlags` and `GenerateFlags` name its `FlagSet`) and `regexp` (the `Pattern` validator), and links `net` (addresses, networks and their validators), used or not: most of what config adds to a binary over toml. A subpackage for each at the next break.
+- A watcher reads and fingerprints its whole file at every poll while nothing changes. A stat that gates the read, the system's change notifications or an interval that backs off would make a poll at rest cost next to nothing; each no longer sees something ([performance](performance.md)).
+- A store asks the system for the effective user at each check of a write, several times a `Store`. Ask once a call.

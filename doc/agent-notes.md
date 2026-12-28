@@ -26,10 +26,13 @@ What earlier agents learned that neither `AGENTS.md` nor the docs state.
   are quadratic in a hostile document; the edit budget (64 MiB of parsing) is the
   bound, and a call that spends it whole takes 0.6 to 3.5 s. Count edits before
   adding one to those paths.
-- file.go's `align`, `kin`, `alike` and `work` mirror toml v0.13.0's pairing of a
+- file.go's `align`, `kin`, `alike` and `work` mirror toml v0.14.0's pairing of a
   list's tables and what its edits cost; a toml bump re-checks them against its
   `align`, `kin`, `same`, `order`, `setTable` and `setTables`. `remove` charges
-  what its `Delete` costs: two parses for any number of keys.
+  what its `Delete` costs: two parses for any number of keys. `covered` and
+  `keyPaths` mirror its Fill (`holds`, `fillInside`): an upgrade skips the fill
+  only where Fill would add nothing. `work` charges a find a sixteenth of a
+  parse, which v0.14.0 does in a fiftieth: high, never low.
 - A refusal's words are held once, in sized types
   (TestARefusalSaysWhatThePathTakes): an `int` path's carry its range where an
   int is 32 bits, so a test of one builds its text from `wholeInt`.
@@ -61,3 +64,34 @@ What earlier agents learned that neither `AGENTS.md` nor the docs state.
   hang. `-fuzzminimizetime=50x` keeps a short run exploring. FuzzUpgrade is the
   target for a change to the unknown-key walk, Upgrade or the judgment Persist
   shares with it; FuzzLoadCLI for the argument grammar.
+- Benchmarks are `bench_test.go` over the shapes of `internal/bench`; what a
+  benchmark cannot count is `internal/bench/measure.sh`. A timed loop checks its
+  errors inline: a helper that calls `t.Helper` walks the stack, 130 ns a call,
+  which was most of a read's row. `b.ReportMetric` goes after the loop. Compare
+  two trees in rotated rounds on one pinned core, and run a second copy of the
+  older tree as control: two builds of one source read 1 to 3% apart.
+- What a program does not use it must not link. Code only an option needs is
+  reached from Build through a func value the option sets (`discover`,
+  `readFlags`, `bindFlags`, the template's): a direct call links it into every
+  program. One reachable `strings.Replacer.Replace` links 20 KB. `net/url` is not
+  imported: `urlNamed` tells its types by name, and a URL is parsed and written
+  through `encoding.BinaryUnmarshaler` and `fmt.Stringer`, which the linker keeps
+  for a program that has the type. Check with `go tool nm` on the probes.
+- An item's `currentValue` is set by whatever writes the item (`put`, `set`,
+  `register`, `merge`, a struct's staging, `Reset`, `alone`), and `rank` sets all
+  after a change of precedence: a new writer that skips it publishes a stale
+  value. A state's `tables` and `marks` are copied on a candidate's first write.
+- A load's own tree is held uncopied (`admitValue` with copies false), so no
+  reader may hand a held container out and nothing may write one; a held text
+  keeps the block of up to 1 KB toml cut it from.
+- A slice stored through a pointer receiver has its backing on the heap (a
+  struct's staging passes its position by value for that); copying a whole item
+  out of the map costs a typed read 4 ns, so `GetTyped` reads one field.
+- A change to how values are read, admitted or written is checked against the
+  last release as an oracle, outside the tree: both versions of config and toml
+  copied under two import paths into one module, one adapter instantiated per
+  side, and seeded scenarios (schemas, sources, operations, documents) whose
+  every result and error text must agree; mutations of the new copy prove it
+  sees. It found what the tests did not: a struct copied as one block carrying
+  its `toml:"-"` fields. Run as root it must keep generated file names inside
+  its own directory: a climbing name once wrote under `/etc`.
