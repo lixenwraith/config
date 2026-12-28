@@ -3,7 +3,6 @@ package config
 import (
 	"fmt"
 	"math"
-	"net"
 	"reflect"
 	"slices"
 	"strings"
@@ -29,45 +28,6 @@ func Positive[T ~int64 | ~float64](n T) error {
 func NonNegative[T ~int64 | ~float64](n T) error {
 	if n < 0 || math.IsNaN(float64(n)) || math.IsInf(float64(n), 0) {
 		return wrapError(ErrValidation, fmt.Errorf("must be non-negative, got %v", n))
-	}
-	return nil
-}
-
-// IPAddress validates IP address format
-func IPAddress(s string) error {
-	if s == "" || s == IPv4Any || s == IPv6Any {
-		return nil // Allow common defaults
-	}
-	if net.ParseIP(s) == nil {
-		return wrapError(ErrValidation, fmt.Errorf("invalid IP address: %q", s))
-	}
-	return nil
-}
-
-// IPv4Address validates IPv4 address format
-func IPv4Address(s string) error {
-	if s == "" || s == IPv4Any {
-		return nil // Allow common defaults
-	}
-	ip := net.ParseIP(s)
-	if ip == nil || ip.To4() == nil {
-		return wrapError(ErrValidation, fmt.Errorf("invalid IPv4 address: %q", s))
-	}
-	return nil
-}
-
-// IPv6Address validates IPv6 address format
-func IPv6Address(s string) error {
-	if s == "" || s == IPv6Any {
-		return nil // Allow common defaults
-	}
-	ip := net.ParseIP(s)
-	if ip == nil {
-		return wrapError(ErrValidation, fmt.Errorf("invalid IPv6 address: %q", s))
-	}
-	// Valid net.ParseIP with nil ip.To4 indicates IPv6
-	if ip.To4() != nil {
-		return wrapError(ErrValidation, fmt.Errorf("invalid IPv6 address (is an IPv4 address): %q", s))
 	}
 	return nil
 }

@@ -641,7 +641,6 @@ func TestErrorsQuoteWhatTheyEcho(t *testing.T) {
 		c.BindFlags(flagSet{fs}, map[string]string{"\x1b[2J": "labels", "\x1b[3J": "labels"}),
 		env.BindFlags(flagSet{fs}, map[string]string{"\x1b[2J": "port"}),
 		c.Set("\x1b[2J", 1),
-		IPAddress("\x1b[2J"),
 		OneOf("a", "b")("\x1b[2J"),
 	} {
 		if err == nil || strings.ContainsRune(err.Error(), 0x1b) {

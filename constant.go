@@ -39,12 +39,6 @@ const (
 	DefaultMaxFileSize = 10 << 20 // bytes of a file read or saved, unless SecurityOptions set others
 )
 
-// Unspecified addresses the IP validators accept
-const (
-	IPv4Any = "0.0.0.0"
-	IPv6Any = "::"
-)
-
 // File discovery defaults: the extensions tried, and the system directories
 // searched on the Unix-likes, each for a directory of the file's name
 var (
