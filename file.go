@@ -2306,8 +2306,8 @@ func (c *Config) save(path string, source Source) error {
 	return amend(file, func(old []byte) ([]byte, error) {
 		data, err := base.edited(old, start, saved)
 		if err == nil {
-			// Format refuses a comment holding a rune that can hide text
-			if _, err = toml.Format(data); err != nil {
+			// A comment holding a rune that can hide text has no escape to be written as
+			if err = toml.CheckComments(data); err != nil {
 				err = wrapError(ErrFileFormat, err)
 			}
 		}
