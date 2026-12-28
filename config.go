@@ -68,6 +68,7 @@ type state struct {
 	store    Store               // where the file source loads from; a watcher follows a FileStore
 	document []byte              // the file source's text as applied, nil while it holds none
 	template []byte              // the document the defaults came from, which Upgrade fills from and a new file starts as
+	fills    []byte              // the keys template sets, as keyPaths lists them: what an Upgrade's fill could add
 	open     map[string]keyNames // the open tables by path, judged and filled key by key (WithOpenTable)
 	tables   map[string]bool     // every table a path lies in; never written once published
 	marks    map[string]mark     // by path, what few paths have; never written once published

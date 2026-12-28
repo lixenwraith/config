@@ -1300,8 +1300,8 @@ func (n *candidate) setTemplate(root map[string]any, doc []byte) error {
 	if err != nil {
 		return placed("template", err)
 	}
-	if n.template = nil; len(doc) > 0 {
-		n.template = doc
+	if n.template, n.fills = nil, nil; len(doc) > 0 {
+		n.template, n.fills = doc, bytes.Clone(keyPaths(nil, make([]byte, 0, 64), root)) // no more than it holds, at rest
 	}
 	return nil
 }
@@ -1462,13 +1462,16 @@ func (c *Config) upgraded(base state, data []byte) (*toml.Document, []Change, er
 		}
 	}
 	var keys []toml.Key // what the fill added
-	if len(base.template) > 0 {
+	// A template whose every key the document holds can add none: its cut and the
+	// fill are skipped whole, where the budget has what the two could cost
+	most := 2*int64(len(base.template)) + int64(len(doc.Bytes()))
+	if len(base.template) > 0 && (int64(left) < most || !covered(base.fills, doc.Tree())) {
 		src, err := base.fillSource(read, &left)
 		if err == nil {
 			err = left.spend(int64(len(doc.Bytes())))
 		}
 		// Where the document holds every key of the source, a fill reads both whole to add none
-		if err == nil && !covered(src.Tree(), doc.Tree()) {
+		if err == nil && !covered(keyPaths(nil, make([]byte, 0, 64), src.Tree()), doc.Tree()) {
 			if keys, err = doc.Fill(src); err != nil {
 				err = wrapError(ErrFileFormat, err)
 			}
@@ -1625,17 +1628,37 @@ func (s *state) fillSource(held keysRead, left *budget) (*toml.Document, error) 
 	return src, remove(src, cut, left)
 }
 
-// covered reports that held has a value at every key of src, or over it, down
-// the tables both hold: toml's Fill then finds no key or table to add
-func covered(src, held map[string]any) bool {
-	for k, v := range src {
-		mine, ok := held[k]
-		if !ok {
-			return false
+// keyPaths appends the keys table sets, a table of its own by those under it:
+// each a path from at, its keys parted by 0xff and ended by 0xfe, which no key
+// holds. The order is the maps'.
+func keyPaths(out, at []byte, table map[string]any) []byte {
+	for k, v := range table {
+		path := append(at, k...)
+		if sub, ok := v.(map[string]any); ok && len(sub) > 0 {
+			out = keyPaths(out, append(path, 0xff), sub)
+		} else {
+			out = append(append(out, path...), 0xfe)
 		}
-		if sub, isTable := v.(map[string]any); isTable {
-			if table, both := mine.(map[string]any); both && !covered(sub, table) {
+	}
+	return out
+}
+
+// covered reports that held has a value at every key of paths, keyPaths' list,
+// or over it, down the tables it holds: toml's Fill then finds no key or table
+// to add
+func covered(paths []byte, held map[string]any) bool {
+	for len(paths) > 0 {
+		var path []byte
+		path, paths, _ = bytes.Cut(paths, []byte{0xfe})
+		for table, more := held, true; more; {
+			var k []byte
+			k, path, more = bytes.Cut(path, []byte{0xff})
+			v, ok := table[string(k)]
+			if !ok {
 				return false
+			}
+			if table, ok = v.(map[string]any); !ok {
+				break
 			}
 		}
 	}
