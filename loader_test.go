@@ -1,7 +1,6 @@
 package config
 
 import (
-	"crypto/sha256"
 	"errors"
 	"fmt"
 	"io/fs"
@@ -201,8 +200,8 @@ func TestLoadStoreMakesADocumentTheFileSource(t *testing.T) {
 	}{
 		{"", ErrConfigNotFound, "nothing stored"},
 		{"value = ", ErrDecode, "failed to parse TOML: "},
-		{`value = "x"`, ErrTypeMismatch, "value: takes a whole number"},
-		{"[value]\nk = 1", ErrTypeMismatch, "value: takes a whole number"},
+		{`value = "x"`, ErrTypeMismatch, "value, line 1: takes a whole number"},
+		{"[value]\nk = 1", ErrTypeMismatch, "value, line 1: takes a whole number"},
 	} {
 		if tc.stored != "" {
 			mustNoError(t, m.Store([]byte(tc.stored)))
@@ -597,9 +596,9 @@ func TestTemplateValuesBecomeTheDefaults(t *testing.T) {
 		doc, text string
 		kind      error
 	}{
-		{"nope = 1\n[play]\nsfx_volme = 1\n", `template: unknown keys "nope", "play.sfx_volme"`, ErrPathNotRegistered},
-		{"[audio]\nbuffer_ms = \"fifty\"\n", "template: audio.buffer_ms: " + wholeInt, ErrTypeMismatch},
-		{"play = 1\n", "template: play: takes a table", ErrTypeMismatch},
+		{"nope = 1\n[play]\nsfx_volme = 1\n", `template: unknown keys "nope" (line 1), "play.sfx_volme" (line 3)`, ErrPathNotRegistered},
+		{"[audio]\nbuffer_ms = \"fifty\"\n", "template: audio.buffer_ms, line 2: " + wholeInt, ErrTypeMismatch},
+		{"play = 1\n", "template: play, line 1: takes a table", ErrTypeMismatch},
 		{"cell = [", "template: failed to parse TOML: unexpected value token EOF at line 1", ErrDecode},
 		{"[play]\nsfx_volume = 3\n", "play.sfx_volume: is not 0 to 1", ErrValidation},
 	} {
@@ -823,7 +822,7 @@ func TestAKeyAnOpenTableDoesNotTakeIsUnknown(t *testing.T) {
 	if keys, _ := c.Get("keys"); fmt.Sprint(keys) != "map[h:up]" || !slices.Equal(c.UnknownKeys(SourceFile), []string{"keys.xq"}) {
 		t.Errorf("loaded keys %v, unknown %q", keys, c.UnknownKeys(SourceFile))
 	}
-	if err := keysConfig(t, (*Builder).WithStrictKeys).LoadStore(m); !errors.Is(err, ErrValidation) || !strings.HasSuffix(err.Error(), `unknown key "keys.xq"`) {
+	if err := keysConfig(t, (*Builder).WithStrictKeys).LoadStore(m); !errors.Is(err, ErrValidation) || !strings.HasSuffix(err.Error(), `unknown key "keys.xq", line 3`) {
 		t.Errorf("under StrictKeys: %v", err)
 	}
 	if _, changes, err := c.Upgrade([]byte(doc)); err != nil || len(changes) == 0 || changes[0] != (Change{Kind: ChangeDropped, Path: "keys.xq"}) {
@@ -872,11 +871,11 @@ func TestUpgradeLoadsAndWritesApart(t *testing.T) {
 	if err != nil || len(changes) != 7 || changes[0] != (Change{Kind: ChangeDropped, Path: "stray"}) || cell != int64(12) || volume != 0.5 {
 		t.Errorf("LoadUpgraded: %v, %v; cell %v, volume %v", changes, err, cell, volume)
 	}
-	if string(m.data) != old || m.stores != 1 || string(c.Document()) != string(upgraded) || c.sum != sha256.Sum256([]byte(old)) || c.UnknownKeys(SourceFile) != nil {
+	if string(m.data) != old || m.stores != 1 || string(c.Document()) != string(upgraded) || c.sum != digestOf([]byte(old)) || c.UnknownKeys(SourceFile) != nil {
 		t.Errorf("LoadUpgraded left the store %q and the document %q, unknown %v", m.data, c.Document(), c.UnknownKeys(SourceFile))
 	}
 	mustNoError(t, c.Set("cell", 3.0))
-	if written, err := c.WriteUpgrade(m); err != nil || !reflect.DeepEqual(written, changes) || string(m.data) != string(upgraded) || m.stores != 2 || c.sum != sha256.Sum256([]byte(old)) {
+	if written, err := c.WriteUpgrade(m); err != nil || !reflect.DeepEqual(written, changes) || string(m.data) != string(upgraded) || m.stores != 2 || c.sum != digestOf([]byte(old)) {
 		t.Errorf("WriteUpgrade: %v, %v; the store holds %q after %d stores", written, err, m.data, m.stores)
 	}
 	if written, err := c.WriteUpgrade(m); err != nil || written != nil || m.stores != 2 {
@@ -885,8 +884,484 @@ func TestUpgradeLoadsAndWritesApart(t *testing.T) {
 	mustNoError(t, m.Store([]byte("cell = [")))
 	_, loadErr := c.LoadUpgraded(m)
 	_, writeErr := c.WriteUpgrade(m)
-	if !errors.Is(loadErr, ErrDecode) || !errors.Is(writeErr, ErrDecode) || string(m.data) != "cell = [" || string(c.Document()) != string(upgraded) || c.refused != sha256.Sum256(m.data) {
+	if !errors.Is(loadErr, ErrDecode) || !errors.Is(writeErr, ErrDecode) || string(m.data) != "cell = [" || string(c.Document()) != string(upgraded) || c.refused != digestOf(m.data) {
 		t.Errorf("a document that does not parse: %v, %v; the store holds %q", loadErr, writeErr, m.data)
+	}
+}
+
+// upgradeSettings stands for a program's settings in the tests of the upgrade
+// options: listen was bind, limits.rate was rate, limits.labels was the table
+// tags and hosts was old.addr
+type upgradeSettings struct {
+	Listen string `toml:"listen"`
+	Limits struct {
+		Rate   int               `toml:"rate"`
+		Labels map[string]string `toml:"labels"`
+	} `toml:"limits"`
+	Hosts []struct {
+		Name string `toml:"name"`
+	} `toml:"hosts"`
+}
+
+var upgradeRenames = map[string]string{"bind": "listen", "rate": "limits.rate", "tags": "limits.labels", "old.addr": "hosts"}
+
+// upgradeConfig is a Config of upgradeSettings under opts
+func upgradeConfig(t testing.TB, opts UpgradeOptions) *Config {
+	t.Helper()
+	c, err := NewBuilder().WithTarget(&upgradeSettings{}).WithArgs(nil).WithUpgradeOptions(opts).Build()
+	mustNoError(t, err)
+	return c
+}
+
+// said lists changes, each as its kind, its path, the key it was renamed from
+// and its reason
+func said(changes []Change) (text string) {
+	for _, change := range changes {
+		text += string(change.Kind) + " " + change.Path
+		if change.From != "" {
+			text += " from " + change.From
+		}
+		if change.Err != nil {
+			text += " (" + change.Err.Error() + ")"
+		}
+		text += "; "
+	}
+	return text
+}
+
+// Under KeepUnknown a key no registration takes stays where it is, its comments
+// too, and is told kept, a table once and in UnknownKeys' order; a load lists
+// it. A refused value is reset all the same, and a key that goes with it is not
+// told kept. The options stay with a clone, and the zero ones drop again.
+func TestUpgradeKeepsAKeyNoPathTakes(t *testing.T) {
+	c := upgradeConfig(t, UpgradeOptions{KeepUnknown: true})
+	old := "# mine\nlisten = 5 # refused\n# a typo\nlistn = \":80\" # kept\n\n# old\n[journal]\nk = 1\n\n[[hosts]]\nname = \"a\"\nnmae = \"b\" # in a list's table\n"
+	want := strings.Replace(old, "# mine\nlisten = 5 # refused\n", "", 1)
+	const kept = "kept hosts[0].nmae; kept journal; kept listn; "
+	out, changes, err := c.Upgrade([]byte(old))
+	if err != nil || string(out) != want || said(changes) != kept+"reset listen (takes text); " {
+		t.Fatalf("upgraded, %v: %s\n%s\nwant\n%s", err, said(changes), out, want)
+	}
+	if again, changes, err := c.Clone().Upgrade(out); err != nil || string(again) != want || said(changes) != kept {
+		t.Errorf("a clone upgrades the result, %v: %s\n%s", err, said(changes), again)
+	}
+	m := holding(old)
+	if changes, err := c.LoadUpgraded(m); err != nil || !strings.HasPrefix(said(changes), kept) ||
+		!slices.Equal(c.UnknownKeys(SourceFile), []string{"hosts[0].nmae", "journal", "listn"}) || string(c.Document()) != want {
+		t.Errorf("LoadUpgraded: %s, %v; unknown keys %q", said(changes), err, c.UnknownKeys(SourceFile))
+	}
+	if changes, err := c.WriteUpgrade(m); err != nil || !strings.HasPrefix(said(changes), kept) || string(m.data) != want {
+		t.Errorf("WriteUpgrade: %s, %v; the store holds\n%s", said(changes), err, m.data)
+	}
+	// The list goes whole for the name it refuses, and its tables' keys with it
+	if out, changes, err := c.Upgrade([]byte("[[hosts]]\nname = 5\nnmae = \"b\"\n\n[journal]\n")); err != nil || string(out) != "[journal]\n" ||
+		said(changes) != "kept journal; reset hosts (index 0: name: takes text); " {
+		t.Errorf("a key under a value reset whole, %v: %s\n%s", err, said(changes), out)
+	}
+	mustNoError(t, c.SetUpgradeOptions(UpgradeOptions{}))
+	if out, changes, err := c.Upgrade([]byte("listn = 1\n")); err != nil || len(out) != 0 || said(changes) != "dropped listn; " {
+		t.Errorf("under the zero options, %v: %s\n%s", err, said(changes), out)
+	}
+}
+
+// KeepUnknown beside StrictKeys contradicts itself: whichever is set second is
+// refused, in Build too, and what was set stays
+func TestKeepUnknownBesideStrictKeysIsRefused(t *testing.T) {
+	keep := UpgradeOptions{KeepUnknown: true}
+	c := upgradeConfig(t, keep)
+	if err := c.SetLoadOptions(LoadOptions{StrictKeys: true}); !errors.Is(err, ErrNotConfigured) || c.options.StrictKeys {
+		t.Errorf("StrictKeys after KeepUnknown: %v", err)
+	}
+	strict := NewWithOptions(LoadOptions{StrictKeys: true})
+	if err := strict.SetUpgradeOptions(keep); !errors.Is(err, ErrNotConfigured) || strict.upgrades != nil {
+		t.Errorf("KeepUnknown after StrictKeys: %v", err)
+	}
+	mustNoError(t, strict.SetUpgradeOptions(UpgradeOptions{Renames: map[string]string{}}))
+	if _, err := NewBuilder().WithArgs(nil).WithUpgradeOptions(keep).WithStrictKeys().Build(); !errors.Is(err, ErrNotConfigured) ||
+		err.Error() != "StrictKeys with KeepUnknown: a key no path takes is refused or kept, not both" {
+		t.Errorf("Build with both: %v", err)
+	}
+}
+
+// A key the document still holds is renamed where it stands to the path that
+// took its place, its value's spelling and its comments kept, before the drop,
+// the judgment and the fill: the value is judged as the path's. A document that
+// sets the path too keeps it, the key then one no registration takes, as it is
+// where toml cannot make the rename. The changes come renamed first, by path.
+func TestUpgradeRenamesAKeyToThePathThatTookItsPlace(t *testing.T) {
+	drops, keeps := upgradeConfig(t, UpgradeOptions{Renames: upgradeRenames}), upgradeConfig(t, UpgradeOptions{Renames: upgradeRenames, KeepUnknown: true})
+	const inlined = `edit refused: cannot extend inline table "limits" at line 4` // toml's own sentence
+	for name, tc := range map[string]struct {
+		doc, want, changes string
+		kept               string // the result and the changes under KeepUnknown, where they differ
+		keptChanges        string
+	}{
+		"a key, and one into a table": {
+			doc:     "# where\nbind = \"0.0.0.0:80\" # all\n# how fast\nrate = 0x10 # slow\n",
+			want:    "# where\nlisten = \"0.0.0.0:80\" # all\n\n[limits]\n# how fast\nrate = 0x10 # slow\n",
+			changes: "renamed limits.rate from rate; renamed listen from bind; ",
+		},
+		"a table": {
+			doc:     "# old labels\n[tags]\na = \"1\" # one\n\n[limits]\nrate = 1\n",
+			want:    "# old labels\n[limits.labels]\na = \"1\" # one\n\n[limits]\nrate = 1\n",
+			changes: "renamed limits.labels from tags; ",
+		},
+		"a key out of its table, which stays": {
+			doc:         "[old]\n# it\naddr = [{ name = \"x\" }] # here\nother = 1\n",
+			want:        "# it\nhosts = [{ name = \"x\" }] # here\n",
+			changes:     "renamed hosts from old.addr; dropped old; ",
+			kept:        "# it\nhosts = [{ name = \"x\" }] # here\n\n[old]\nother = 1\n",
+			keptChanges: "renamed hosts from old.addr; kept old; ",
+		},
+		"a list's tables": {
+			doc:     "[[old.addr]]\nname = \"q\" # c\n",
+			want:    "[[hosts]]\nname = \"q\" # c\n",
+			changes: "renamed hosts from old.addr; ",
+		},
+		"the path is set too": {
+			doc:         "bind = \"a\"\nlisten = \"b\"\n",
+			want:        "listen = \"b\"\n",
+			changes:     "dropped bind; ",
+			kept:        "bind = \"a\"\nlisten = \"b\"\n",
+			keptChanges: "kept bind; ",
+		},
+		"the path is set to what its type refuses": { // kept, the key takes the path's place once that is reset
+			doc:         "listen = 5\nbind = \"a\" # mine\n",
+			want:        "",
+			changes:     "dropped bind; reset listen (takes text); ",
+			kept:        "listen = \"a\" # mine\n",
+			keptChanges: "renamed listen from bind; reset listen (takes text); ",
+		},
+		"a value the path refuses": {
+			doc:     "rate = \"fast\" # no\n",
+			want:    "[limits]\n",
+			changes: "renamed limits.rate from rate; reset limits.rate (" + wholeInt + "); ",
+		},
+		"a value where the path's table belongs": {
+			doc:     "limits = 5\nrate = 3\n",
+			want:    "[limits]\nrate = 3\n",
+			changes: "renamed limits.rate from rate; reset limits (takes a table); ",
+		},
+		"a table toml cannot write inline": { // not renamed, and told why
+			doc:         "limits = { rate = 1 }\n\n[tags]\na = \"1\"\n",
+			want:        "limits = { rate = 1 }\n",
+			changes:     "dropped tags (" + inlined + "); ",
+			kept:        "limits = { rate = 1 }\n\n[tags]\na = \"1\"\n",
+			keptChanges: "kept tags (" + inlined + "); ",
+		},
+		"neither is set": {doc: "[limits]\nrate = 1\n", want: "[limits]\nrate = 1\n"},
+	} {
+		for _, keep := range []bool{false, true} {
+			c, want, wantChanges := drops, tc.want, tc.changes
+			if keep {
+				if c = keeps; tc.kept != "" {
+					want, wantChanges = tc.kept, tc.keptChanges
+				}
+			}
+			out, changes, err := c.Upgrade([]byte(tc.doc))
+			if err != nil || string(out) != want || said(changes) != wantChanges {
+				t.Errorf("%s, kept %v, %v: %s\n%s\nwant %s\n%s", name, keep, err, said(changes), out, wantChanges, want)
+				continue
+			}
+			again, changes, err := c.Upgrade(out)
+			if err != nil || string(again) != want || slices.ContainsFunc(changes, func(c Change) bool { return c.Kind != ChangeKept }) {
+				t.Errorf("%s, kept %v: upgraded again, %v: %s\n%s", name, keep, err, said(changes), again)
+			}
+		}
+	}
+	// The reason matches ErrFileFormat, and is the table's where the key went with one
+	under := upgradeConfig(t, UpgradeOptions{Renames: map[string]string{"old.labels": "limits.labels"}})
+	out, changes, err := under.Upgrade([]byte("limits = { rate = 1 }\n\n[old.labels]\na = \"1\"\n"))
+	if err != nil || string(out) != "limits = { rate = 1 }\n" || len(changes) != 1 || changes[0].Kind != ChangeDropped || changes[0].Path != "old" ||
+		!errors.Is(changes[0].Err, ErrFileFormat) || !strings.HasPrefix(fmt.Sprint(changes[0].Err), "edit refused: cannot extend inline table") {
+		t.Errorf("a key toml would not rename, dropped with its table, %v: %s\n%s", err, said(changes), out)
+	}
+	// A rename is charged what toml parses for it: a table of 20000 keys is a parse apiece
+	var big strings.Builder
+	big.WriteString("[tags]\n")
+	for i := range 20000 {
+		fmt.Fprintf(&big, "k%d = \"v\"\n", i)
+	}
+	start := time.Now()
+	if _, _, err := drops.Upgrade([]byte(big.String())); !errors.Is(err, ErrFileFormat) || !strings.HasSuffix(fmt.Sprint(err), "the document needs more edits than its size allows") || time.Since(start) > time.Second {
+		t.Errorf("a rename past the budget: %v in %v", err, time.Since(start))
+	}
+}
+
+// A rename is checked where the options are set, in Build too: its path is
+// registered, its key a path that is not, lies under none, holds none and is
+// renamed to no other. One refused sets nothing: the options stay as they were.
+func TestARenameIsCheckedWhenItIsSet(t *testing.T) {
+	c := upgradeConfig(t, UpgradeOptions{Renames: map[string]string{"bind": "listen"}})
+	for name, tc := range map[string]struct {
+		renames map[string]string
+		kind    error
+		text    string
+	}{
+		"a key that is no path":          {map[string]string{"a..b": "listen"}, ErrInvalidPath, `rename "a..b" to "listen": invalid path segment ""`},
+		"a path not registered":          {map[string]string{"bind": "lisen"}, ErrPathNotRegistered, `rename "bind" to "lisen": path "lisen" is not registered`},
+		"a key that is a path":           {map[string]string{"hosts": "listen"}, ErrInvalidPath, `rename "hosts" to "listen": path "hosts" is registered`},
+		"a key to itself":                {map[string]string{"listen": "listen"}, ErrInvalidPath, `rename "listen" to "listen": path "listen" is registered`},
+		"a key under a path":             {map[string]string{"limits.labels.x": "listen"}, ErrInvalidPath, `rename "limits.labels.x" to "listen": overlapping registration "limits.labels.x" and "limits.labels"`},
+		"a key that holds a path":        {map[string]string{"limits": "hosts"}, ErrInvalidPath, `rename "limits" to "hosts": overlapping registration "limits" and "limits.labels"`},
+		"two keys to one path":           {map[string]string{"bind": "listen", "addr": "listen"}, ErrInvalidPath, `rename "bind" to "listen": "addr" is renamed to it too`},
+		"the first refused in key order": {map[string]string{"z": "nope", "a": "nope"}, ErrPathNotRegistered, `rename "a" to "nope": path "nope" is not registered`},
+	} {
+		for range 8 { // the same refusal every run
+			before := c.upgrades
+			if err := c.SetUpgradeOptions(UpgradeOptions{KeepUnknown: true, Renames: tc.renames}); !errors.Is(err, tc.kind) || fmt.Sprint(err) != tc.text || c.upgrades != before {
+				t.Fatalf("%s: %v, want %q under %v", name, err, tc.text, tc.kind)
+			}
+		}
+		if _, err := NewBuilder().WithTarget(&upgradeSettings{}).WithArgs(nil).WithUpgradeOptions(UpgradeOptions{Renames: tc.renames}).Build(); !errors.Is(err, tc.kind) || fmt.Sprint(err) != tc.text {
+			t.Errorf("%s, at Build: %v", name, err)
+		}
+	}
+	renames := map[string]string{"rate": "limits.rate"}
+	mustNoError(t, c.SetUpgradeOptions(UpgradeOptions{Renames: renames}))
+	renames["bind"] = "nope" // the caller's map is its own again
+	if out, changes, err := c.Upgrade([]byte("bind = \"a\"\nrate = 2\n")); err != nil || string(out) != "[limits]\nrate = 2\n" || said(changes) != "renamed limits.rate from rate; dropped bind; " {
+		t.Errorf("a later set replaces the options whole, %v: %s\n%s", err, said(changes), out)
+	}
+}
+
+// upgradeDocument is a generated document of upgradeSettings: its settings, the
+// old keys and keys no path takes, each statement under comments of its own
+type upgradeDocument struct {
+	text    string
+	unknown map[string][]string // by each key no path takes, as UnknownKeys names it, the lines that are its own
+	marks   map[string][]string // by each old key, the marks of the comments that are its own
+	inline  bool                // limits is written inline, where toml adds no table
+	refused bool                // a table of hosts holds a name its type refuses
+}
+
+func generateUpgradeDocument(r *rand.Rand) upgradeDocument {
+	d := upgradeDocument{unknown: make(map[string][]string), marks: make(map[string][]string)}
+	var text strings.Builder
+	n, hosts := 0, 0
+	mark := func() string { n++; return fmt.Sprint("m", n) }
+	pick := func(texts ...string) string { return texts[r.IntN(len(texts))] }
+	// write puts statement, by coin under a comment of its own and with one on its line
+	write := func(statement string) (lines, marks []string) {
+		if r.IntN(3) == 0 {
+			text.WriteString("\n")
+		}
+		if r.IntN(2) == 0 {
+			marks = append(marks, mark())
+			lines = append(lines, "# "+marks[0]+"\n")
+		}
+		if r.IntN(2) == 0 {
+			marks = append(marks, mark())
+			statement += " # " + marks[len(marks)-1]
+		}
+		lines = append(lines, statement+"\n")
+		text.WriteString(strings.Join(lines, ""))
+		return lines, marks
+	}
+	stray := func(in, under string) {
+		name := in + "zz" + mark()
+		lines, _ := write(strings.TrimPrefix(name, in) + " = " + pick("1", `"x"`, "[1, 2]"))
+		if under == "" {
+			under = name
+		}
+		d.unknown[under] = append(d.unknown[under], lines...)
+	}
+	old := func(from, statement string) {
+		_, marks := write(statement)
+		d.marks[from] = append(d.marks[from], marks...)
+	}
+	if r.IntN(2) == 0 {
+		write("listen = " + pick(`":80"`, `"\u0061"`, "5"))
+	}
+	if r.IntN(2) == 0 {
+		old("bind", "bind = "+pick(`"0.0.0.0:80"`, `"\u0062"`, "7"))
+	}
+	if r.IntN(2) == 0 {
+		old("rate", "rate = "+pick("5", "0x10", `"fast"`))
+	}
+	for range r.IntN(3) {
+		stray("", "")
+	}
+	var tables []func()
+	switch r.IntN(6) {
+	case 0:
+	case 1:
+		write("limits = 5")
+	case 2:
+		d.inline = true
+		write("limits = { " + pick("", "rate = 1", "rate = true", `labels = { a = "1" }`) + " }")
+	default:
+		tables = append(tables, func() {
+			write("[limits]")
+			if r.IntN(2) == 0 {
+				write("rate = " + pick("1", "9", `"x"`))
+			}
+			for range r.IntN(2) {
+				stray("limits.", "")
+			}
+		})
+		if r.IntN(3) == 0 {
+			tables = append(tables, func() {
+				write("[limits.labels]")
+				write("a = " + pick(`"1"`, "2"))
+			})
+		}
+	}
+	if r.IntN(2) == 0 {
+		tables = append(tables, func() {
+			old("tags", "[tags]")
+			for i := range r.IntN(3) {
+				old("tags", fmt.Sprintf("k%d = %s", i, pick(`"v"`, `"\u0077"`, "3")))
+			}
+		})
+	}
+	if r.IntN(2) == 0 {
+		tables = append(tables, func() {
+			d.unknown["old"], _ = write("[old]")
+			if r.IntN(3) > 0 {
+				old("old.addr", "addr = "+pick(`[{ name = "x" }]`, `[{ name = "y" }, { name = "z" }]`, `[{ name = 5 }]`, `"w"`))
+			}
+			for range r.IntN(2) {
+				stray("old.", "old")
+			}
+		})
+	}
+	for range r.IntN(3) {
+		tables = append(tables, func() {
+			write("[[hosts]]")
+			name := pick(`"a"`, `"b"`, "5")
+			d.refused = d.refused || name == "5"
+			write("name = " + name)
+			if r.IntN(2) == 0 {
+				stray(fmt.Sprintf("hosts[%d].", hosts), "")
+			}
+			hosts++
+		})
+	}
+	for range r.IntN(2) {
+		tables = append(tables, func() {
+			name := "tt" + mark()
+			d.unknown[name], _ = write("[" + name + "]")
+			stray(name+".", name)
+		})
+	}
+	r.Shuffle(len(tables), func(i, j int) { tables[i], tables[j] = tables[j], tables[i] })
+	for _, table := range tables {
+		table()
+	}
+	d.text = text.String()
+	return d
+}
+
+// Under KeepUnknown, over generated documents with and without renames: every
+// key no path takes is told kept, but one that goes with a list reset whole;
+// each key told kept is one the result holds, its own lines as they were; and
+// upgrading the result tells the same keys kept, and nothing else
+func TestUpgradeKeepsEveryLineOfAKeyItKeeps(t *testing.T) {
+	plain, renaming := upgradeConfig(t, UpgradeOptions{KeepUnknown: true}), upgradeConfig(t, UpgradeOptions{KeepUnknown: true, Renames: upgradeRenames})
+	for seed := range uint64(600) {
+		r := rand.New(rand.NewPCG(seed, 11))
+		d, c := generateUpgradeDocument(r), plain
+		if seed%2 == 1 {
+			c = renaming
+		}
+		out, changes, err := c.Upgrade([]byte(d.text))
+		if err != nil {
+			t.Fatalf("seed %d: %v\n%s", seed, err, d.text)
+		}
+		var kept []string
+		for _, change := range changes {
+			if change.Kind == ChangeKept {
+				kept = append(kept, change.Path)
+			}
+		}
+		for name, lines := range d.unknown {
+			if gone := d.refused && strings.HasPrefix(name, "hosts["); slices.Contains(kept, name) == gone {
+				t.Fatalf("seed %d: %q is not among the kept %q, or went with hosts and is\n%s", seed, name, kept, d.text)
+			} else if gone {
+				continue
+			}
+			for _, line := range lines {
+				if !strings.Contains("\n"+string(out), "\n"+line) {
+					t.Fatalf("seed %d: %q was kept without its line %q\n%s\nupgraded to\n%s", seed, name, line, d.text, out)
+				}
+			}
+		}
+		loaded := upgradeConfig(t, UpgradeOptions{})
+		if err := loaded.LoadStore(holding(string(out))); err != nil || !slices.Equal(loaded.UnknownKeys(SourceFile), kept) {
+			t.Fatalf("seed %d: kept %q, and the result holds %q, %v\n%s\nupgraded to\n%s", seed, kept, loaded.UnknownKeys(SourceFile), err, d.text, out)
+		}
+		again, changes, err := c.Upgrade(out)
+		if err != nil || string(again) != string(out) || len(changes) != len(kept) {
+			t.Fatalf("seed %d: the result upgrades with %s, %v\n%s\nto\n%s", seed, said(changes), err, out, again)
+		}
+		for i, change := range changes { // only one toml would not rename is kept with a reason
+			if change.Kind != ChangeKept || change.Path != kept[i] || change.Err != nil && !(c == renaming && change.Path == "tags" && d.inline) {
+				t.Fatalf("seed %d: the result upgrades with %s, having kept %q", seed, said(changes), kept)
+			}
+		}
+	}
+}
+
+// A rename, over generated documents: a key the document sets, and whose path
+// it does not, is renamed unless it is a table bound for a table written
+// inline; the path then holds the key's value, with every comment that was the
+// key's own, unless its type refuses it; and upgrading the result changes nothing
+func TestARenameCarriesTheValueAndItsComments(t *testing.T) {
+	drops, keeps := upgradeConfig(t, UpgradeOptions{Renames: upgradeRenames}), upgradeConfig(t, UpgradeOptions{Renames: upgradeRenames, KeepUnknown: true})
+	renames := 0
+	for seed := range uint64(600) {
+		r := rand.New(rand.NewPCG(seed, 12))
+		d, c := generateUpgradeDocument(r), drops
+		if seed%2 == 1 {
+			c = keeps
+		}
+		before, _ := toml.NewParser([]byte(d.text)).Parse()
+		out, changes, err := c.Upgrade([]byte(d.text))
+		if err != nil {
+			t.Fatalf("seed %d: %v\n%s", seed, err, d.text)
+		}
+		after, _ := toml.NewParser(out).Parse()
+		for from, to := range upgradeRenames {
+			was, set := heldAt(before, from)
+			_, taken := heldAt(before, to)
+			resets := 0 // of the path: its own value first, where it held one, then the key's
+			for _, change := range changes {
+				if change.Kind == ChangeReset && change.Path == to {
+					resets++
+				}
+			}
+			// A key kept beside its path takes the path's place once that is reset
+			want := set && !(from == "tags" && d.inline) && (!taken || c == keeps && resets > 0)
+			if renamed := slices.Contains(changes, Change{Kind: ChangeRenamed, Path: to, From: from}); renamed != want {
+				t.Fatalf("seed %d: %s renamed to %s: %v, want %v\n%s\nupgraded with %s to\n%s", seed, from, to, renamed, want, d.text, said(changes), out)
+			}
+			now, held := heldAt(after, to)
+			if !want {
+				continue
+			}
+			if renames++; taken && resets == 2 || !taken && resets == 1 {
+				if held {
+					t.Fatalf("seed %d: %s was reset and is still set\n%s\nupgraded to\n%s", seed, to, d.text, out)
+				}
+				continue
+			}
+			if !held || !reflect.DeepEqual(now, was) {
+				t.Fatalf("seed %d: %s held %v and %s holds %v\n%s\nupgraded with %s to\n%s", seed, from, was, to, now, d.text, said(changes), out)
+			}
+			for _, mark := range d.marks[from] {
+				if !strings.Contains(string(out), "# "+mark+"\n") {
+					t.Fatalf("seed %d: %s went to %s without its comment %s\n%s\nupgraded to\n%s", seed, from, to, mark, d.text, out)
+				}
+			}
+		}
+		again, changes, err := c.Upgrade(out)
+		if err != nil || string(again) != string(out) || slices.ContainsFunc(changes, func(c Change) bool { return c.Kind != ChangeKept }) {
+			t.Fatalf("seed %d: the result upgrades with %s, %v\n%s\nto\n%s", seed, said(changes), err, out, again)
+		}
+	}
+	if renames < 300 {
+		t.Errorf("%d renames were made over the documents: the generator writes too few old keys", renames)
 	}
 }
 
@@ -956,8 +1431,8 @@ func TestFailedPersistStoresNothingAndKeepsAllPending(t *testing.T) {
 		kind error
 		text string
 	}{
-		{"[play]\nfastest = 20 # another program's\n", ErrValidation, "play.slowest: " + errBeats.Error() + "\nplay.fastest: " + errBeats.Error()},
-		{"[audio]\nbuffer_ms = \"fifty\"\n", ErrTypeMismatch, "audio.buffer_ms: " + wholeInt},
+		{"[play]\nfastest = 20 # another program's\n", ErrValidation, "play.slowest: " + errBeats.Error() + "\nplay.fastest, line 2: " + errBeats.Error()},
+		{"[audio]\nbuffer_ms = \"fifty\"\n", ErrTypeMismatch, "audio.buffer_ms, line 2: " + wholeInt},
 		{"play = 1\n", ErrFileFormat, "key play.slowest is inside the value of play"},
 		{"cell = [", ErrDecode, "failed to parse TOML: unexpected value token EOF at line 1"},
 		{"[play]\nfastest = 35\n", full, "the disk is full"},
@@ -1383,6 +1858,291 @@ func TestUpgradeKeepsWhatItShould(t *testing.T) {
 		}
 		if loaded, _ := strict.AsStruct(); !reflect.DeepEqual(loaded, &want) {
 			t.Errorf("seed %d: loaded %+v, want %+v from\n%s\nupgraded\n%s", seed, loaded, want, doc, out)
+		}
+	}
+}
+
+// Persist and Save leave a marked path's one value as the file wrote it while
+// it reads the same, at a key of a table of lists too, and write a value they
+// must write as a list; Upgrade resets no such value; and a template's is its
+// path's default, as the list
+func TestDocumentsKeepOneValueAsWritten(t *testing.T) {
+	doc := "# mine\ncopy = \"alt+c\" # one\nports = 80\n\n[keys]\ncopy = \"alt+c\"\nquit = [\"q\", \"ctrl+q\"]\n"
+	c, m := markConfig(t), holding(doc)
+	mustNoError(t, c.LoadStore(m))
+	mustNoError(t, c.SetAll(SourceRuntime, map[string]any{"copy": []string{"alt+c"}, "ports": 80, "keys": map[string][]string{"copy": {"alt+c"}}}))
+	if err := c.Persist(m); err != nil || m.stores != 0 {
+		t.Fatalf("values that read the same were stored, %v:\n%s", err, m.data)
+	}
+	mustNoError(t, c.SetAll(SourceRuntime, map[string]any{"ports": []int{80, 81}, "keys": map[string]any{"copy": "alt+c", "quit": "q", "zoom": "z"}}))
+	mustNoError(t, c.Persist(m))
+	if want := strings.NewReplacer("ports = 80", "ports = [80, 81]", `quit = ["q", "ctrl+q"]`, "quit = [\"q\"]\nzoom = [\"z\"]").Replace(doc); string(m.data) != want {
+		t.Errorf("persisted\n%s\nwant\n%s", m.data, want)
+	}
+	path := filepath.Join(t.TempDir(), "c.toml")
+	writeTestFile(t, path, []byte(doc), 0600)
+	mustNoError(t, c.Set("ports", 80))
+	mustNoError(t, c.Save(path))
+	want := "# mine\ncopy = \"alt+c\" # one\nports = 80\nmeta = { m = \"M\" }\nnames = { a = \"A\", b = \"B\" }\ntags = []\n\n" +
+		"[keys]\ncopy = \"alt+c\"\nquit = [\"q\"]\npaste = [\"ctrl+v\", \"shift+ins\"]\nzoom = [\"z\"]\n"
+	if got, _ := os.ReadFile(path); string(got) != want {
+		t.Errorf("saved\n%s\nwant\n%s", got, want)
+	}
+	old := "copy = \"x\"\nports = 7\ntags = \"y\"\n[keys]\na = \"b\"\n"
+	out, changes, err := c.Upgrade([]byte(old))
+	if err != nil || string(out) != strings.Replace(old, "tags = \"y\"\n", "", 1) || len(changes) != 1 || fmt.Sprint(changes[0]) != "{reset tags takes a list }" {
+		t.Errorf("upgraded, %v, %v:\n%s", changes, err, out)
+	}
+	shipped := markConfig(t, func(b *Builder) *Builder {
+		return b.WithTemplate([]byte("copy = \"alt+c\"\nports = 7\n[keys]\ncopy = \"x\"\n"))
+	})
+	checkEqual(t, shipped.GetRegisteredPathsWithDefaults("")["copy"], any([]string{"alt+c"}))
+	checkEqual(t, shipped.GetRegisteredPathsWithDefaults("")["ports"], any([]int{7}))
+	checkEqual(t, shipped.GetRegisteredPathsWithDefaults("")["keys"], any(map[string][]string{"copy": {"x"}}))
+}
+
+// Persist writes a table marked overlay as the document's own keys with the
+// runtime's laid over them, never the default's, so a start from the store
+// reads the same table; Save writes the effective table; Upgrade judges the
+// table as any, whole, and key by key where it is an open table too
+func TestPersistLaysAnOverlayOverTheDocumentsOwnKeys(t *testing.T) {
+	c, m := markConfig(t), holding("[names]\nb = \"mine\" # kept\nc = \"C\"\n\n[meta]\nold = \"1\"\n")
+	mustNoError(t, c.LoadStore(m))
+	set := map[string]any{"names": map[string]string{"c": "set", "d": "D"}, "meta": map[string]string{"x": "X"}}
+	mustNoError(t, c.SetAll(SourceRuntime, set))
+	mustNoError(t, c.Persist(m))
+	if want := "[names]\nb = \"mine\" # kept\nc = \"set\"\nd = \"D\"\n\n[meta]\nx = \"X\"\n"; string(m.data) != want {
+		t.Errorf("persisted\n%s\nwant\n%s", m.data, want)
+	}
+	next := markConfig(t)
+	mustNoError(t, next.LoadStore(m))
+	was, _ := GetTyped[map[string]string](c, "names")
+	now, _ := GetTyped[map[string]string](next, "names")
+	if want := map[string]string{"a": "A", "b": "mine", "c": "set", "d": "D"}; !maps.Equal(was, want) || !maps.Equal(now, want) {
+		t.Errorf("names read %v, and %v from the store", was, now)
+	}
+	fresh := &memStore{}
+	mustNoError(t, c.SetAll(SourceRuntime, set))
+	mustNoError(t, c.Persist(fresh))
+	if want := "[meta]\nx = \"X\"\n\n[names]\nc = \"set\"\nd = \"D\"\n"; string(fresh.data) != want {
+		t.Errorf("a new store holds %q, want %q", fresh.data, want)
+	}
+	path := filepath.Join(t.TempDir(), "c.toml")
+	mustNoError(t, c.Save(path))
+	if got, _ := os.ReadFile(path); !strings.Contains(string(got), "[names]\na = \"A\"\nb = \"mine\"\nc = \"set\"\nd = \"D\"\n") {
+		t.Errorf("saved\n%s", got)
+	}
+	// A key whose value has no TOML form is not written, and takes none away
+	two, counts := 2, holding("[counts]\nk = 1\n")
+	mustNoError(t, c.Register("counts", map[string]*int{}))
+	mustNoError(t, c.SetOverlay("counts"))
+	mustNoError(t, c.Set("counts", map[string]*int{"k": nil, "j": &two}))
+	if err := c.Persist(counts); err != nil || string(counts.data) != "[counts]\nk = 1\nj = 2\n" {
+		t.Errorf("a key with no value persisted as %q, %v", counts.data, err)
+	}
+	old := "[names]\nb = 5\nc = \"C\"\n"
+	open := markConfig(t, func(b *Builder) *Builder { return b.WithOpenTable("names", nil) })
+	for name, tc := range map[string]struct {
+		c    *Config
+		want string
+	}{
+		"a table":     {c, "[{reset names b: takes text }], <nil>: "},
+		"an open one": {open, "[{dropped names.b takes text }], <nil>: [names]\nc = \"C\"\n"},
+	} {
+		out, changes, err := tc.c.Upgrade([]byte(old))
+		if got := fmt.Sprintf("%v, %v: %s", changes, err, out); got != tc.want {
+			t.Errorf("%s upgrades to %q, want %q", name, got, tc.want)
+		}
+	}
+}
+
+// markKinds are the types a markShape's paths take: text and a whole number,
+// lists of them, tables of them and a table of lists
+var markKinds = []struct {
+	zero        any
+	list, table bool // it takes a list, at each key where it is a table too
+	whole       bool // its elements are whole numbers, else text
+	read        func(c *Config, path string) (any, error)
+}{
+	{"", false, false, false, func(c *Config, path string) (any, error) { return GetTyped[string](c, path) }},
+	{0, false, false, true, func(c *Config, path string) (any, error) { return GetTyped[int](c, path) }},
+	{[]string{}, true, false, false, func(c *Config, path string) (any, error) { return GetTyped[[]string](c, path) }},
+	{[]int{}, true, false, true, func(c *Config, path string) (any, error) { return GetTyped[[]int](c, path) }},
+	{map[string]string{}, false, true, false, func(c *Config, path string) (any, error) { return GetTyped[map[string]string](c, path) }},
+	{map[string]int{}, false, true, true, func(c *Config, path string) (any, error) { return GetTyped[map[string]int](c, path) }},
+	{map[string][]string{}, true, true, false, func(c *Config, path string) (any, error) { return GetTyped[map[string][]string](c, path) }},
+}
+
+// markShape is a random small schema for the properties of the marks: two to
+// six paths, some in one table, each marked as its type allows and a coin says
+type markShape struct {
+	r     *rand.Rand
+	paths []markPath
+}
+
+type markPath struct {
+	name            string
+	kind            int
+	single, overlay bool
+	standard        any // its default, as value gives one
+}
+
+func newMarkShape(r *rand.Rand) *markShape {
+	s := &markShape{r: r}
+	for i := range 2 + r.IntN(5) {
+		p := markPath{name: fmt.Sprintf("p%d", i), kind: r.IntN(len(markKinds))}
+		if r.IntN(3) == 0 {
+			p.name = "g." + p.name
+		}
+		p.single, p.overlay = markKinds[p.kind].list && r.IntN(3) > 0, markKinds[p.kind].table && r.IntN(3) > 0
+		p.standard = s.value(p)
+		s.paths = append(s.paths, p)
+	}
+	return s
+}
+
+// value is a random value for p as a file holds one, a source is given one and
+// a default is set: one value for a list where p is marked single and a coin says
+func (s *markShape) value(p markPath) any {
+	kind, r := markKinds[p.kind], s.r
+	element := func() any {
+		if kind.whole {
+			return int64(r.IntN(10))
+		}
+		return fmt.Sprintf("v%d", r.IntN(10))
+	}
+	one := func() any {
+		if !kind.list || p.single && r.IntN(2) == 0 {
+			return element()
+		}
+		list := make([]any, r.IntN(4))
+		for i := range list {
+			list[i] = element()
+		}
+		return list
+	}
+	if !kind.table {
+		return one()
+	}
+	table := map[string]any{}
+	for range r.IntN(4) {
+		table[string(rune('a'+r.IntN(5)))] = one()
+	}
+	return table
+}
+
+// document is a random document of the shape: each path set or left out
+func (s *markShape) document(t testing.TB) string {
+	values := map[string]any{}
+	for _, p := range s.paths {
+		if s.r.IntN(3) > 0 {
+			values[p.name] = s.value(p)
+		}
+	}
+	doc, err := marshalSaved(values)
+	mustNoError(t, err)
+	return string(doc)
+}
+
+// config is a new Config of the shape: its paths, their marks and defaults
+func (s *markShape) config(t testing.TB) *Config {
+	c := New()
+	for _, p := range s.paths {
+		mustNoError(t, c.Register(p.name, markKinds[p.kind].zero))
+		if p.single {
+			mustNoError(t, c.SetSingle(p.name))
+		}
+		if p.overlay {
+			mustNoError(t, c.SetOverlay(p.name))
+		}
+		mustNoError(t, c.SetSource(SourceDefault, p.name, p.standard))
+	}
+	return c
+}
+
+// differ lists each path that a and b read otherwise, in its type
+func (s *markShape) differ(a, b *Config) (text string) {
+	for _, p := range s.paths {
+		was, err := markKinds[p.kind].read(a, p.name)
+		now, failed := markKinds[p.kind].read(b, p.name)
+		if err != nil || failed != nil || !reflect.DeepEqual(was, now) {
+			text += fmt.Sprintf("%s (single %v, overlay %v) read %#v, %v and reads %#v, %v\n", p.name, p.single, p.overlay, was, err, now, failed)
+		}
+	}
+	return text
+}
+
+// What Persist stored, a start reads back: over random schemas, documents and
+// runtime values, a new Config of the same registration that loads the store
+// reads every path as the one that persisted does
+func TestAStartReadsWhatPersistStored(t *testing.T) {
+	for seed := range uint64(300) {
+		shape := newMarkShape(rand.New(rand.NewPCG(seed, 11)))
+		c, next, m := shape.config(t), shape.config(t), &Memory{}
+		doc := shape.document(t)
+		if mustNoError(t, m.Store([]byte(doc))); doc != "" {
+			mustNoError(t, c.LoadStore(m))
+		}
+		set := map[string]any{}
+		for _, p := range shape.paths {
+			if shape.r.IntN(2) == 0 {
+				set[p.name] = shape.value(p)
+			}
+		}
+		mustNoError(t, c.SetAll(SourceRuntime, set))
+		if err := c.Persist(m); err != nil {
+			t.Fatalf("seed %d: Persist of %v over\n%s%v", seed, set, doc, err)
+		}
+		stored, err := m.Load()
+		if err == nil {
+			err = next.LoadStore(m)
+		} else if errors.Is(err, ErrConfigNotFound) {
+			err = nil
+		}
+		if differ := shape.differ(c, next); err != nil || differ != "" {
+			t.Fatalf("seed %d: %v\n%sover\n%s\nset %v\nstored\n%s", seed, err, differ, doc, set, stored)
+		}
+	}
+}
+
+// What Save wrote loads back the same: over random schemas, values in every
+// source and precedences, into a file that holds a random document or none, a
+// new Config of the same registration that loads the file reads every path as
+// the one that saved does
+func TestASavedDocumentLoadsBackTheSame(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "c.toml")
+	sources := []Source{SourceDefault, SourceFile, SourceEnv, SourceCLI, SourceRuntime}
+	for seed := range uint64(300) {
+		shape := newMarkShape(rand.New(rand.NewPCG(seed, 13)))
+		c, next, r := shape.config(t), shape.config(t), shape.r
+		doc, held := shape.document(t), ""
+		if doc != "" {
+			mustNoError(t, c.LoadStore(holding(doc)))
+		}
+		set := ""
+		for _, source := range slots[1:] {
+			for _, p := range shape.paths {
+				if r.IntN(3) == 0 {
+					value := shape.value(p)
+					set += fmt.Sprintf("%s %s = %#v\n", source, p.name, value)
+					mustNoError(t, c.SetSource(source, p.name, value))
+				}
+			}
+		}
+		r.Shuffle(len(sources), func(i, j int) { sources[i], sources[j] = sources[j], sources[i] })
+		mustNoError(t, c.SetPrecedence(sources[:r.IntN(len(sources)+1)]...))
+		mustNoError(t, os.RemoveAll(path))
+		if r.IntN(3) > 0 {
+			held = shape.document(t)
+			writeTestFile(t, path, []byte(held), 0600)
+		}
+		if err := c.Save(path); err != nil {
+			t.Fatalf("seed %d: Save over\n%s%v", seed, held, err)
+		}
+		saved, _ := os.ReadFile(path)
+		err := next.LoadFile(path)
+		if differ := shape.differ(c, next); err != nil || differ != "" {
+			t.Fatalf("seed %d, under %v: %v\n%sloaded\n%s\n%sover\n%s\nsaved\n%s", seed, c.GetPrecedence(), err, differ, doc, set, held, saved)
 		}
 	}
 }

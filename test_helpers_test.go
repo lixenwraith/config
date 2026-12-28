@@ -200,3 +200,31 @@ func documentConfig(t testing.TB, with ...func(*Builder) *Builder) *Config {
 	mustNoError(t, err)
 	return c
 }
+
+// markSettings stands for a terminal's settings in the tests of the marks: a
+// list and a table of lists that take one value, tables laid over their
+// default, and a list and a table that are neither
+type markSettings struct {
+	Copy  []string            `toml:"copy" single:"true"`
+	Ports []int               `toml:"ports" single:"true"`
+	Keys  map[string][]string `toml:"keys" single:"true" overlay:"true"`
+	Names map[string]string   `toml:"names" overlay:"true"`
+	Tags  []string            `toml:"tags"`
+	Meta  map[string]string   `toml:"meta"`
+}
+
+// markConfig is a Config of markSettings whose tables hold defaults
+func markConfig(t testing.TB, with ...func(*Builder) *Builder) *Config {
+	t.Helper()
+	b := NewBuilder().WithArgs(nil).WithTarget(&markSettings{
+		Keys:  map[string][]string{"copy": {"ctrl+c"}, "paste": {"ctrl+v", "shift+ins"}},
+		Names: map[string]string{"a": "A", "b": "B"},
+		Meta:  map[string]string{"m": "M"},
+	})
+	for _, option := range with {
+		b = option(b)
+	}
+	c, err := b.Build()
+	mustNoError(t, err)
+	return c
+}

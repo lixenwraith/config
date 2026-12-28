@@ -5,6 +5,7 @@ import (
 	"flag"
 	"fmt"
 	"math"
+	"math/rand/v2"
 	"net"
 	"net/netip"
 	"net/url"
@@ -13,11 +14,14 @@ import (
 	"reflect"
 	"runtime"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/lixenwraith/toml"
 )
 
 func TestCheckedConversionsAndRollback(t *testing.T) {
@@ -473,13 +477,13 @@ func TestAFileValueKeepsItsTOMLType(t *testing.T) {
 	mustNoError(t, err)
 	m := &memStore{}
 	for doc, want := range map[string]string{
-		`port = "8080"`: "port: takes a whole number",
-		`port = 80.0`:   "port: takes a whole number",
-		`on = "true"`:   "on: takes true or false",
-		`name = 3`:      "name: takes text",
-		`name = true`:   "name: takes text",
-		`tags = "a,b"`:  "tags: takes a list",
-		`tags = [1]`:    "tags: index 0: takes text",
+		`port = "8080"`: "port, line 1: takes a whole number",
+		`port = 80.0`:   "port, line 1: takes a whole number",
+		`on = "true"`:   "on, line 1: takes true or false",
+		`name = 3`:      "name, line 1: takes text",
+		`name = true`:   "name, line 1: takes text",
+		`tags = "a,b"`:  "tags, line 1: takes a list",
+		`tags = [1]`:    "tags[0], line 1: takes text",
 	} {
 		mustNoError(t, m.Store([]byte(doc+"\n")))
 		if err := c.LoadStore(m); !errors.Is(err, ErrTypeMismatch) || err.Error() != want {
@@ -493,7 +497,7 @@ func TestAFileValueKeepsItsTOMLType(t *testing.T) {
 	if v, _ := c.AsStruct(); v.(*C).Port != 8081 || v.(*C).Ratio != 0.5 || v.(*C).Wait != time.Second {
 		t.Errorf("read %+v", v)
 	}
-	if err := c.SetTemplate([]byte("name = 3\n")); !errors.Is(err, ErrTypeMismatch) || err.Error() != "template: name: takes text" {
+	if err := c.SetTemplate([]byte("name = 3\n")); !errors.Is(err, ErrTypeMismatch) || err.Error() != "template: name, line 1: takes text" {
 		t.Errorf("a template's number as text: %v", err)
 	}
 }
@@ -585,19 +589,19 @@ func TestARefusalSaysWhatThePathTakes(t *testing.T) {
 	c := New()
 	mustNoError(t, c.RegisterStruct("", C{}))
 	for doc, want := range map[string]string{
-		"on = 3":          "on: takes true or false",
-		`count = "x"`:     "count: takes a whole number",
-		"count = 1.5":     "count: takes a whole number",
-		"port = 70000":    "port: takes a whole number from 0 to 65535",
-		"tiny = [1]":      "tiny: takes a whole number from -128 to 127",
-		"size = -1":       "size: takes a whole number, 0 or more",
-		"ratio = true":    "ratio: takes a number",
-		"name = [1]":      "name: takes text",
-		"tags = 3":        "tags: takes a list",
-		"meta = 3":        "meta: takes a table",
-		"sub = 3":         "sub: takes a table",
-		"[sub]\nk = true": "sub.k: takes a whole number",
-		"at = 5":          "at: invalid time: want RFC 3339",
+		"on = 3":          "on, line 1: takes true or false",
+		`count = "x"`:     "count, line 1: takes a whole number",
+		"count = 1.5":     "count, line 1: takes a whole number",
+		"port = 70000":    "port, line 1: takes a whole number from 0 to 65535",
+		"tiny = [1]":      "tiny, line 1: takes a whole number from -128 to 127",
+		"size = -1":       "size, line 1: takes a whole number, 0 or more",
+		"ratio = true":    "ratio, line 1: takes a number",
+		"name = [1]":      "name, line 1: takes text",
+		"tags = 3":        "tags, line 1: takes a list",
+		"meta = 3":        "meta, line 1: takes a table",
+		"sub = 3":         "sub, line 1: takes a table",
+		"[sub]\nk = true": "sub.k, line 2: takes a whole number",
+		"at = 5":          "at, line 1: invalid time: want RFC 3339",
 	} {
 		if err := c.LoadStore(holding(doc)); !errors.Is(err, ErrTypeMismatch) || err.Error() != want {
 			t.Errorf("%q: %v, want %s", doc, err, want)
@@ -872,7 +876,7 @@ func TestStrictKeysRefuseAnUnknownFileKey(t *testing.T) {
 	refused := func(what string, err error) {
 		t.Helper()
 		unknown, ok := errors.AsType[*UnknownKeysError](err)
-		if want := `config file "` + path + `": unknown keys "hosts[0].nmae", "prot"`; !ok || unknown.Source != SourceFile ||
+		if want := `config file "` + path + `": unknown keys "hosts[0].nmae" (line 5), "prot" (line 1)`; !ok || unknown.Source != SourceFile || !slices.Equal(unknown.Lines, []int{5, 1}) ||
 			!slices.Equal(unknown.Keys, []string{"hosts[0].nmae", "prot"}) || !errors.Is(err, ErrValidation) || fmt.Sprint(err) != want {
 			t.Errorf("%s: %v, want %s under ErrValidation", what, err, want)
 		}
@@ -891,7 +895,7 @@ func TestStrictKeysRefuseAnUnknownFileKey(t *testing.T) {
 	events := polled(c, w, ch)
 	refused("LoadFile", c.LoadFile(path))
 	if port, _ := c.Get("port"); port != int64(1) || c.UnknownKeys(SourceFile) != nil || len(events) != 1 ||
-		events[0] != EventReloadError+`:config file "`+path+`": unknown keys "hosts[0].nmae", "prot"` {
+		events[0] != EventReloadError+`:config file "`+path+`": unknown keys "hosts[0].nmae" (line 5), "prot" (line 1)` {
 		t.Errorf("port = %v, unknown keys %q, the watcher sent %q", port, c.UnknownKeys(SourceFile), events)
 	}
 }
@@ -980,7 +984,7 @@ func TestFileErrorsCarryOneKind(t *testing.T) {
 		{dir, ErrFileAccess, ": must be a regular file"},
 		{file("named.json", "port = 1"), ErrFileFormat, ": unsupported file format"},
 		{file("syntax.toml", "port = "), ErrDecode, ": failed to parse TOML: "},
-		{file("type.toml", `port = "x"`), ErrTypeMismatch, ": port: takes a whole number"},
+		{file("type.toml", `port = "x"`), ErrTypeMismatch, ": port, line 1: takes a whole number"},
 	} {
 		c := New()
 		mustNoError(t, c.RegisterStruct("", C{}))
@@ -1325,6 +1329,485 @@ func TestRefusalNamesTheSameKeyEveryLoad(t *testing.T) {
 				t.Fatalf("%q: %v, want a KeyError at %s", text, err, want)
 			}
 		}
+	}
+}
+
+// A value a document's load refuses is a KeyError whose Key is what the
+// document wrote, an element of the path's value by its keys and indexes as
+// UnknownKeys spells them, and whose Line is the line that is written on; Path
+// stays the registered path and Err the reason alone. A Set names the element
+// and no line; the environment and the command line read as they did.
+func TestARefusalNamesItsElementAndItsLine(t *testing.T) {
+	type Rule struct {
+		Every int      `toml:"every"`
+		Tags  []string `toml:"tags"`
+	}
+	type C struct {
+		Port  int `toml:"port"`
+		Strip struct {
+			Left []Rule `toml:"left"`
+		} `toml:"strip"`
+		Limits map[string]map[string]int `toml:"limits"`
+		Grid   [][]int                   `toml:"grid"`
+		Ports  []int                     `toml:"ports"`
+		Copy   []string                  `toml:"copy" single:"true"`
+		Keys   map[string][]string       `toml:"keys" single:"true"`
+	}
+	path := filepath.Join(t.TempDir(), "c.toml")
+	writeTestFile(t, path, []byte("port = 1\n"), 0600)
+	c, err := NewBuilder().WithTarget(&C{}).WithFile(path).WithEnvPrefix("QQ_").WithArgs(nil).Build()
+	mustNoError(t, err)
+	w := manualWatcher(t, c, path)
+	events := w.subscribe(1)
+	refusal := func(what string, err error, path, key string, line int, reason string) {
+		t.Helper()
+		refused, ok := errors.AsType[*KeyError](err)
+		if !ok || !errors.Is(err, ErrTypeMismatch) || *refused != (KeyError{Path: path, Key: key, Line: line, Err: refused.Err, in: refused.in}) || refused.Err.Error() != reason {
+			t.Errorf("%s: %v (%+v), want %s at %s, line %d: %s", what, err, refused, path, key, line, reason)
+		}
+	}
+	for doc, want := range map[string]struct {
+		path, key string
+		line      int
+		reason    string
+	}{
+		"# head\n\nport = \"x\"\n": {"port", "port", 3, wholeInt},
+		"[[strip.left]]\nevery = 1\n\n[[strip.left]]\ntags = [\"a\"]\nevery = \"often\"\n": {"strip.left", "strip.left[1].every", 6, wholeInt},
+		"strip = { left = [{ every = 1 },\n  { tags = [\"a\",\n    2] }] }\n":              {"strip.left", "strip.left[1].tags[1]", 3, "takes text"},
+		"[limits.\"q.r\"]\nn = 1\n\"m n\" = true\n":                                        {"limits", `limits."q.r"."m n"`, 3, wholeInt},
+		"grid = [[1, 2],\n  [3, \"x\"]]\n":                                                 {"grid", "grid[1][1]", 2, wholeInt},
+		"strip = 5\n":                                                                      {"strip", "strip", 1, "takes a table"},
+		"\ncopy = 5\n":                                                                     {"copy", "copy", 2, "takes text"}, // one value, where the document wrote no list
+		"copy = [\"a\", 5]\n":                                                              {"copy", "copy[1]", 1, "takes text"},
+		"[keys]\na = \"x\"\nb = 5\n":                                                       {"keys", "keys.b", 3, "takes text"},
+		"[keys]\nb = [\"x\",\n  5]\n":                                                      {"keys", "keys.b[1]", 3, "takes text"},
+	} {
+		text := fmt.Sprintf("%s, line %d: %s", want.key, want.line, want.reason)
+		err := c.LoadStore(holding(doc))
+		if refusal(doc, err, want.path, want.key, want.line, want.reason); fmt.Sprint(err) != text {
+			t.Errorf("%q: a store's load reads %v, want %s", doc, err, text)
+		}
+		writeTestFile(t, path, []byte(doc), 0600)
+		text = `config file "` + path + `": ` + text
+		err = c.LoadFile(path)
+		if refusal(doc, err, want.path, want.key, want.line, want.reason); fmt.Sprint(err) != text {
+			t.Errorf("%q: a file's load reads %v, want %s", doc, err, text)
+		}
+		writeTestFile(t, path, []byte(doc+"# again\n"), 0600)
+		if got := polled(c, w, events); !slices.Equal(got, []string{EventReloadError + ":" + text}) {
+			t.Errorf("%q: the watcher sent %q, want %s", doc, got, text)
+		}
+	}
+	err = c.Set("strip.left", []any{map[string]any{"every": 1}, map[string]any{"every": "often"}})
+	if refusal("Set", err, "strip.left", "strip.left[1].every", 0, wholeInt); fmt.Sprint(err) != "strip.left[1].every: "+wholeInt {
+		t.Errorf("Set: %v", err)
+	}
+	if err := c.Set("copy", time.Time{}); fmt.Sprint(err) != "copy: takes text" {
+		t.Errorf("Set of one value at a single path: %v", err)
+	}
+	t.Setenv("ZZ_PORTS", "1,x")
+	for name, err := range map[string]error{"ZZ_PORTS": c.LoadEnv("ZZ_"), "--ports": c.LoadCLI([]string{"--ports=1,x"})} {
+		if refusal(name, err, "ports", "ports", 0, "index 1: "+wholeInt); fmt.Sprint(err) != name+": index 1: "+wholeInt {
+			t.Errorf("%s: %v", name, err)
+		}
+	}
+	// A value no file can hold is named by its element too, with no line: no document wrote it
+	type count struct {
+		N uint64 `toml:"n"`
+	}
+	mustNoError(t, c.Register("big", []count{}))
+	mustNoError(t, c.Set("big", []count{{1}, {1 << 63}}))
+	err = c.SaveSource(path, SourceRuntime)
+	if refused, ok := errors.AsType[*KeyError](err); !ok || !errors.Is(err, ErrFileFormat) || refused.Path != "big" || refused.Key != "big[1].n" || refused.Line != 0 ||
+		fmt.Sprint(err) != `config file "`+path+`": big[1].n: exceeds the TOML integer range` {
+		t.Errorf("a save of a value no file can hold: %v", err)
+	}
+	for text, built := range map[string]*KeyError{
+		"a: no":         {Path: "a", Err: errors.New("no")},
+		"a":             {Path: "a"},
+		"a[1], line 2":  {Path: "a", Key: "a[1]", Line: 2},
+		"a.b: no":       {Path: "a", Key: "a.b", Err: errors.New("no")},
+		"a, line 9: no": {Path: "a", Line: 9, Err: errors.New("no")},
+	} {
+		if built.Error() != text {
+			t.Errorf("%+v reads %q, want %q", built, built, text)
+		}
+	}
+	for text, unknown := range map[string]*UnknownKeysError{
+		`unknown key "a"`:                              {Source: SourceFile, Keys: []string{"a"}},
+		`unknown key "a", line 7`:                      {Source: SourceFile, Keys: []string{"a"}, Lines: []int{7}},
+		`unknown keys "a", "b" (line 7), "c"`:          {Source: SourceFile, Keys: []string{"a", "b", "c"}, Lines: []int{0, 7, 0}},
+		`unknown keys "a" (line 2), "b.c[0]" (line 1)`: {Source: SourceFile, Keys: []string{"a", "b.c[0]"}, Lines: []int{2, 1}},
+		"--a, --b: unknown keys":                       {Source: SourceCLI, Keys: []string{"a", "b"}},
+	} {
+		if unknown.Error() != text {
+			t.Errorf("%+v reads %q, want %q", unknown, unknown, text)
+		}
+	}
+}
+
+// A KeyError the validators return, alone or joined, comes back from a load of
+// a document in a copy that tells its Key, the Path, and the line the document
+// writes it on where the file supplies the path: it still matches theirs,
+// which is left as it was. One they wrap in words of their own stays theirs.
+func TestAValidatorsKeyErrorGetsTheLineOfItsPath(t *testing.T) {
+	type C struct {
+		Port  int    `toml:"port"`
+		Floor int    `toml:"floor"`
+		Name  string `toml:"name"`
+		Play  struct {
+			Slowest int `toml:"slowest"`
+			Fastest int `toml:"fastest"`
+		} `toml:"play"`
+	}
+	low, slow, fast := &KeyError{Path: "port", Err: errors.New("is below the floor")}, &KeyError{Path: "play.slowest", Err: errBeats}, &KeyError{Path: "play.fastest", Err: errBeats}
+	ghost := &KeyError{Path: "ghost", Err: errors.New("is no path")}
+	rules := func(c *C) error {
+		var refused []error
+		if c.Port < c.Floor {
+			refused = append(refused, low)
+		}
+		if c.Play.Slowest > c.Play.Fastest {
+			refused = append(refused, slow, fast)
+		}
+		switch c.Name {
+		case "wrapped":
+			return fmt.Errorf("the name: %w", &KeyError{Path: "name", Err: errors.New("is taken")})
+		case "ghost":
+			return ghost
+		}
+		return errors.Join(refused...)
+	}
+	path := filepath.Join(t.TempDir(), "c.toml")
+	build := func(doc string, args ...string) (*Config, error) {
+		writeTestFile(t, path, []byte(doc), 0600)
+		return NewBuilder().WithTarget(&C{Port: 8080, Floor: 1024, Play: struct {
+			Slowest int `toml:"slowest"`
+			Fastest int `toml:"fastest"`
+		}{7, 27}}).WithFile(path).WithEnvPrefix("QQ_").WithArgs(args).WithTypedValidator(rules).Build()
+	}
+	c, err := build("")
+	mustNoError(t, err)
+	w := manualWatcher(t, c, path)
+	events := w.subscribe(1)
+	_, built := build("# c\nport = 80\n")
+	_, masked := build("# c\nport = 80\n", "--port=90")
+	for name, tc := range map[string]struct {
+		err   error
+		text  string
+		named []*KeyError // each, as the validators hold it
+		lines []int
+	}{
+		"a load":                         {c.LoadStore(holding("# c\nport = 80\n")), "port, line 2: is below the floor", []*KeyError{low}, []int{2}},
+		"Build":                          {built, "port, line 2: is below the floor", []*KeyError{low}, []int{2}},
+		"a path another source supplies": {masked, "port: is below the floor", []*KeyError{low}, []int{0}},
+		"several joined, one the document does not write": {c.LoadStore(holding("port = 9\n\n[play]\nslowest = 50\n")),
+			"port, line 1: is below the floor\nplay.slowest, line 4: " + errBeats.Error() + "\nplay.fastest: " + errBeats.Error(), []*KeyError{low, slow, fast}, []int{1, 4, 0}},
+		"wrapped in their words": {c.LoadStore(holding("name = \"wrapped\"\n")), "the name: name: is taken", nil, nil},
+	} {
+		if !errors.Is(tc.err, ErrValidation) || fmt.Sprint(tc.err) != tc.text {
+			t.Errorf("%s: %v, want %q under ErrValidation", name, tc.err, tc.text)
+		}
+		told := keyErrors(tc.err, nil)
+		for i, theirs := range tc.named {
+			if !errors.Is(tc.err, theirs) || theirs.Key != "" || theirs.Line != 0 || len(told) != len(tc.named) ||
+				told[i] == theirs || told[i].Path != theirs.Path || told[i].Key != theirs.Path || told[i].Line != tc.lines[i] || told[i].Err != theirs.Err {
+				t.Errorf("%s: %v tells %+v of the validators' %+v, want line %d", name, tc.err, told, theirs, tc.lines[i])
+			}
+		}
+		if tc.named == nil && (len(told) != 1 || told[0].Key != "" || told[0].Line != 0) {
+			t.Errorf("%s: %+v", name, told)
+		}
+	}
+	writeTestFile(t, path, []byte("\n\nport = 70\n"), 0600)
+	if got := polled(c, w, events); !slices.Equal(got, []string{EventReloadError + ":port, line 3: is below the floor"}) {
+		t.Errorf("the watcher sent %q", got)
+	}
+	// LoadUpgraded tells the lines of what the store holds, not of the text it applies
+	mustNoError(t, c.LoadCLI([]string{"--floor=5000"}))
+	if _, err := c.LoadUpgraded(holding("stray = 1\n# kept\nport = 2000\n")); !errors.Is(err, low) || fmt.Sprint(err) != "port, line 3: is below the floor" {
+		t.Errorf("LoadUpgraded: %v", err)
+	}
+	// What an Upgrade cannot reset is returned with its Key, and no line: the document writes none of it
+	_, _, err = c.Upgrade([]byte("name = \"ghost\"\n"))
+	if told := keyErrors(err, nil); !errors.Is(err, ghost) || len(told) != 1 || *told[0] != (KeyError{Path: "ghost", Key: "ghost", Err: ghost.Err, in: ghost}) || ghost.Key != "" {
+		t.Errorf("Upgrade: %v, %+v", err, told)
+	}
+}
+
+type lineHost struct {
+	Name   string            `toml:"name"`
+	Ports  []int             `toml:"ports"`
+	Labels map[string]string `toml:"labels"`
+}
+
+// lineSettings stands for a program's settings in the test of a refusal's
+// place: values in tables, lists, lists of lists and a list's tables
+type lineSettings struct {
+	Name string         `toml:"name"`
+	Port int            `toml:"port"`
+	Tags []string       `toml:"tags"`
+	Grid [][]int        `toml:"grid"`
+	Meta map[string]int `toml:"meta"`
+	Sub  struct {
+		Level int `toml:"level"`
+		Deep  struct {
+			N int `toml:"n"`
+		} `toml:"deep"`
+	} `toml:"sub"`
+	Hosts []lineHost `toml:"hosts"`
+}
+
+// lineDocument writes a document of lineSettings in a layout r draws: tables
+// under headers, as dotted keys or inline, lists on one line or several. Its
+// value number refuse, by the order written, is one its type refuses, and with
+// stray set a key no path takes is written at each place that can hold one.
+type lineDocument struct {
+	r      *rand.Rand
+	text   strings.Builder
+	values int    // those written so far
+	refuse int    // the one to refuse, -1 for none
+	stray  bool   // keys no path takes are written too
+	key    string // what was refused, as UnknownKeys spells it
+	token  string // and its text
+	strays []string
+}
+
+// value is the text of the next value, at key, of a number or of text
+func (d *lineDocument) value(key string, number bool) string {
+	text, bad := fmt.Sprintf(`"v%d"`, d.values), fmt.Sprint(13570+d.values)
+	if number {
+		text, bad = fmt.Sprint(d.r.IntN(90)), fmt.Sprintf(`"bad%d"`, d.values)
+	}
+	if d.values++; d.values-1 == d.refuse {
+		d.key, d.token, text = key, bad, bad
+	}
+	return text
+}
+
+// unknown is a key no path takes, written in the table at, or none
+func (d *lineDocument) unknown(at string) (statements []string) {
+	if d.stray && d.r.IntN(3) == 0 {
+		name := fmt.Sprint("zz", len(d.strays))
+		d.strays = append(d.strays, at+name)
+		statements = append(statements, name+" = 1")
+	}
+	return statements
+}
+
+// list is a list of n values at key, on one line or with an element a line
+func (d *lineDocument) list(key string, n int, element func(key string) string) string {
+	parts := make([]string, n)
+	for i := range parts {
+		parts[i] = element(fmt.Sprintf("%s[%d]", key, i))
+	}
+	if n > 0 && d.r.IntN(2) == 0 {
+		return "[\n  " + strings.Join(parts, ",\n  ") + ",\n]"
+	}
+	return "[" + strings.Join(parts, ", ") + "]"
+}
+
+// table writes the statements of the table at key: under a header, else among
+// the root's own statements, as dotted keys or inline
+func (d *lineDocument) table(key string, statements []string, headed bool) {
+	switch {
+	case headed:
+		d.text.WriteString("\n[" + key + "]\n" + strings.Join(statements, "\n") + "\n")
+	case d.r.IntN(2) == 0 || strings.Contains(strings.Join(statements, ""), "\n"):
+		for _, statement := range statements {
+			d.text.WriteString(key + "." + statement + "\n")
+		}
+	default:
+		d.text.WriteString(key + " = { " + strings.Join(statements, ", ") + " }\n")
+	}
+}
+
+func (d *lineDocument) write() string {
+	r := d.r
+	keys := []string{"a", "b-1", "k 1", "q.r", `e"s\`}
+	number := func(key string) string { return d.value(key, true) }
+	entries := func(at string, number bool) (statements []string) {
+		r.Shuffle(len(keys), func(i, j int) { keys[i], keys[j] = keys[j], keys[i] })
+		for _, k := range keys[:r.IntN(4)] {
+			statements = append(statements, toml.Key{k}.String()+" = "+d.value(at+"."+toml.Key{k}.String(), number))
+		}
+		return statements
+	}
+	if r.IntN(2) == 0 {
+		d.text.WriteString("# the name\nname = " + d.value("name", false) + " # here\n")
+	}
+	if r.IntN(2) == 0 {
+		d.text.WriteString("port = " + number("port") + "\n\n")
+	}
+	if r.IntN(2) == 0 {
+		d.text.WriteString("tags = " + d.list("tags", r.IntN(4), func(key string) string { return d.value(key, false) }) + "\n")
+	}
+	if r.IntN(2) == 0 {
+		d.text.WriteString("grid = " + d.list("grid", r.IntN(3), func(key string) string { return d.list(key, 1+r.IntN(2), number) }) + "\n")
+	}
+	for _, statement := range d.unknown("") {
+		d.text.WriteString(statement + "\n")
+	}
+	var tables []func(headed bool)
+	if r.IntN(2) == 0 {
+		tables = append(tables, func(headed bool) { d.table("meta", entries("meta", true), headed) })
+	}
+	if r.IntN(2) == 0 {
+		tables = append(tables, func(headed bool) {
+			sub := append(d.unknown("sub."), "level = "+number("sub.level"))
+			switch r.IntN(3) {
+			case 0:
+				sub = append(sub, "deep = { n = "+number("sub.deep.n")+" }")
+			case 1:
+				sub = append(sub, "deep.n = "+number("sub.deep.n"))
+			}
+			d.table("sub", sub, headed)
+		})
+	}
+	hosts, inline := r.IntN(3), r.IntN(3) == 0
+	host := func(i int) (statements []string) {
+		at := fmt.Sprintf("hosts[%d]", i)
+		statements = d.unknown(at + ".")
+		if r.IntN(3) > 0 {
+			statements = append(statements, "name = "+d.value(at+".name", false))
+		}
+		if r.IntN(2) == 0 {
+			if inline {
+				statements = append(statements, "ports = ["+number(at+".ports[0]")+", "+number(at+".ports[1]")+"]")
+			} else {
+				statements = append(statements, "ports = "+d.list(at+".ports", r.IntN(3), number))
+			}
+		}
+		if r.IntN(2) == 0 {
+			statements = append(statements, "labels = { "+strings.Join(entries(at+".labels", false), ", ")+" }")
+		}
+		return statements
+	}
+	if inline && hosts > 0 {
+		var each []string
+		for i := range hosts {
+			each = append(each, "{ "+strings.Join(host(i), ", ")+" }")
+		}
+		d.text.WriteString("hosts = [" + strings.Join(each, ",\n  ") + "]\n")
+	}
+	for i := 0; i < len(tables); i++ { // some before the first header, as dotted keys or inline
+		if r.IntN(2) == 0 {
+			tables[i](false)
+			tables = slices.Delete(tables, i, i+1)
+			i--
+		}
+	}
+	// The list's tables come in order, the others between them
+	for i := 0; i < hosts && !inline || len(tables) > 0; {
+		if i < hosts && !inline && (len(tables) == 0 || r.IntN(2) == 0) {
+			d.text.WriteString("\n[[hosts]]\n" + strings.Join(host(i), "\n") + "\n")
+			i++
+			continue
+		}
+		tables[0](true)
+		tables = tables[1:]
+	}
+	return d.text.String()
+}
+
+// Over generated documents: the one value a load refuses is named by a Key
+// that reads back, as UnknownKeys spells keys, to that value in the document,
+// on the line that holds it; and each key StrictKeys refuses to the key no path
+// takes, on its line
+func TestARefusalsKeyAndLineLeadToWhatTheDocumentWrote(t *testing.T) {
+	build := func(strict bool) *Config {
+		b := NewBuilder().WithTarget(&lineSettings{}).WithArgs(nil)
+		if strict {
+			b.WithStrictKeys()
+		}
+		c, err := b.Build()
+		mustNoError(t, err)
+		return c
+	}
+	c, strict := build(false), build(true)
+	// held is what tree holds at key, and the last of key's keys as the document spells it
+	held := func(tree map[string]any, key string) (value any, last string) {
+		steps, ok := keySteps(key)
+		if !ok {
+			t.Fatalf("%q is no key as UnknownKeys spells one", key)
+		}
+		value = tree
+		for _, step := range steps {
+			switch at := value.(type) {
+			case map[string]any:
+				value, last = at[step.(string)], toml.Key{step.(string)}.String()
+			case []any:
+				value = at[step.(int)]
+			case []map[string]any:
+				value = at[step.(int)]
+			default:
+				t.Fatalf("%q leads through %v, which holds nothing", key, value)
+			}
+		}
+		return value, last
+	}
+	refusals, strays := 0, 0
+	for seed := range uint64(1500) {
+		count := lineDocument{r: rand.New(rand.NewPCG(seed, 13)), refuse: -1}
+		count.write()
+		d := lineDocument{r: rand.New(rand.NewPCG(seed, 13)), refuse: -1, stray: seed%3 == 0}
+		if !d.stray && count.values > 0 {
+			d.refuse = int(seed/3) % count.values
+		}
+		doc := d.write()
+		tree, err := toml.NewParser([]byte(doc)).Parse()
+		if err != nil {
+			t.Fatalf("seed %d: the generator wrote what does not parse: %v\n%s", seed, err, doc)
+		}
+		lines := strings.Split(doc, "\n")
+		if d.stray {
+			err := strict.LoadStore(holding(doc))
+			unknown, _ := errors.AsType[*UnknownKeysError](err)
+			if len(d.strays) == 0 {
+				if err != nil {
+					t.Fatalf("seed %d: %v\n%s", seed, err, doc)
+				}
+				continue
+			}
+			slices.Sort(d.strays)
+			if unknown == nil || !slices.Equal(slices.Sorted(slices.Values(unknown.Keys)), d.strays) || len(unknown.Lines) != len(unknown.Keys) {
+				t.Fatalf("seed %d: %v, want the keys %q\n%s", seed, err, d.strays, doc)
+			}
+			for i, key := range unknown.Keys {
+				value, last := held(tree, key)
+				if line := unknown.Lines[i]; value != int64(1) || line < 1 || !strings.Contains(lines[line-1], last+" = 1") {
+					t.Fatalf("seed %d: %q, line %d, which reads %v\n%s", seed, key, line, value, doc)
+				}
+				strays++
+			}
+			continue
+		}
+		err = c.LoadStore(holding(doc))
+		if d.refuse < 0 {
+			if err != nil {
+				t.Fatalf("seed %d: %v\n%s", seed, err, doc)
+			}
+			continue
+		}
+		refused, ok := errors.AsType[*KeyError](err)
+		if !ok || refused.Key != d.key || !strings.HasPrefix(refused.Key, refused.Path) || refused.Line < 1 || refused.Line > len(lines) {
+			t.Fatalf("seed %d: %v (%+v), want %s refused\n%s", seed, err, refused, d.key, doc)
+		}
+		value, last := held(tree, refused.Key)
+		line, written := lines[refused.Line-1], fmt.Sprint(value)
+		if text, ok := value.(string); ok {
+			written = strconv.Quote(text)
+		}
+		if written != d.token {
+			t.Fatalf("seed %d: %s leads to %#v, not to %s\n%s", seed, refused.Key, value, d.token, doc)
+		}
+		if !strings.Contains(line, d.token) || !strings.HasSuffix(refused.Key, "]") && !strings.Contains(line, last) {
+			t.Fatalf("seed %d: %s is on line %d, %q, which does not hold %s\n%s", seed, refused.Key, refused.Line, line, d.token, doc)
+		}
+		refusals++
+	}
+	if refusals < 700 || strays < 300 {
+		t.Errorf("%d refusals and %d keys no path takes were checked: the generator writes too few", refusals, strays)
 	}
 }
 

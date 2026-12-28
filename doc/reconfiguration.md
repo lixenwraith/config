@@ -11,7 +11,8 @@ and a file once loaded is followed whatever the precedence.
 
 - Options (`WatchOptions`, the `...WithOptions` variants): the poll interval
   (1 s, at least 100 ms), the debounce (500 ms), the subscriber limit (100), the
-  reload timeout (5 s) and the mode check (on). While a watcher runs, a further
+  reload timeout (5 s), the mode check (on) and how a poll tells a change
+  (`Check`: `CheckStat`, or `CheckContent`). While a watcher runs, a further
   call subscribes to it and its options are ignored: stop and start to change
   them.
 - `Unwatch(ch)` ends and closes one subscription; `StopAutoUpdate` stops the
@@ -25,11 +26,32 @@ and a file once loaded is followed whatever the precedence.
 
 ## What a poll does
 
-One worker reads and fingerprints the file each poll, so an edit that keeps size
-and timestamp, and a replacement by rename, are seen. A new observation must stay
-unchanged for the debounce interval. The reload is then a publication like any
-other: types, required paths and validators judge it, and a refusal keeps the
-prior state.
+One worker polls the file. By `CheckStat`, the default, a poll of a file at rest
+is one stat: the file is read and fingerprinted only when its stat moved (another
+file at the path, its size, mode, owner or modification time, and on Unix the
+time its inode last changed, which no writer can put back), and until the
+watcher has itself seen that stat stand for two seconds, since an edit inside
+the file system's timestamp grain of the last would move nothing. By
+`CheckContent` every poll reads and fingerprints it. What was read is judged by
+its bytes either way, so a touch tells nothing, and a replacement by rename, a
+deletion and a mode change are told alike. A new observation must stay unchanged
+for the debounce interval. The reload is then a publication like any other:
+types, required paths and validators judge it, and a refusal keeps the prior
+state.
+
+- `CheckStat` sees an edit that keeps the size and the times only at the file's
+  next change: a writer that puts the modification time back on a host that
+  tells no change time (Windows), or a file system's clock set back, which can
+  date a later edit as an earlier one. `CheckContent` sees it at the next poll.
+- A file at rest is not judged again: a read that would now fail, or that
+  `EnforceFileOwnership` would now refuse because the program changed its user,
+  is told when the file next changes.
+- After a watcher starts, and after each change, the polls of the next two
+  seconds read the file. Only a stat the watcher has itself seen stand that long
+  is trusted, by its own clock, so a file's date and a file system's clock that
+  differs from the program's change nothing. On a network file system a change
+  shows when the stat the system caches expires. On Windows a poll at rest also
+  opens the file, to tell that it is the same one.
 
 - The bytes a load last applied are not judged again, nor bytes it refused until
   another version, a failed read or a deletion comes between: a watcher started

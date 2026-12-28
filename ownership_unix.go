@@ -8,6 +8,7 @@ import (
 	"os"
 	"strings"
 	"syscall"
+	"time"
 )
 
 const openNonBlock = syscall.O_NONBLOCK
@@ -18,10 +19,10 @@ const systemDirs = true
 // A store's walk reads each link on its way itself, to judge who may have chosen it
 const walkLinks = true
 
-func checkFileOwner(info os.FileInfo) error {
+func checkFileOwner(info os.FileInfo, who *writer) error {
 	uid, _, ok := owner(info)
 	// Root's file is as trusted as the user's own: root can rewrite either
-	if !ok || uid != 0 && uid != uint32(os.Geteuid()) {
+	if !ok || uid != 0 && int(uid) != who.euid() {
 		return ErrFileOwner
 	}
 	return checkFileMode(info.Mode())
@@ -65,6 +66,16 @@ func owner(info os.FileInfo) (uid, gid uint32, ok bool) {
 		return 0, 0, false
 	}
 	return stat.Uid, stat.Gid, true
+}
+
+// changedAt is when the system last changed the file's inode: no writer sets
+// that time, so one that puts the modification time back still moves it
+func changedAt(info os.FileInfo) time.Time {
+	stat, ok := info.Sys().(*syscall.Stat_t)
+	if !ok {
+		return time.Time{}
+	}
+	return time.Unix(changeTime(stat))
 }
 
 // keepOwner gives f the owner and group of held, the file it replaces. Another

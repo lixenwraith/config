@@ -15,11 +15,36 @@ import (
 )
 
 type configItem struct {
-	required     bool
-	envName      string // the variable LoadEnv reads, in place of the transform's name
+	path         string // as registered: what a load keys its value by
 	defaultValue any
-	values       map[Source]any
-	currentValue any // the first value in precedence order
+	values       *[len(slots)]any // what each of slots holds, nil for none; never written once made
+	currentValue any              // the first value in precedence order
+}
+
+// mark is what few paths have, so no item holds it
+type mark struct {
+	required bool   // a source must set the path
+	single   bool   // one value is the list of that one, where the path's type takes a list
+	overlay  bool   // each source's table lies over the default's, key by key
+	env      string // the variable LoadEnv reads, in place of the transform's name
+}
+
+// single and overlaid report path's marks of that name; most Configs have none
+func single(marks map[string]mark, path string) bool   { return len(marks) > 0 && marks[path].single }
+func overlaid(marks map[string]mark, path string) bool { return len(marks) > 0 && marks[path].overlay }
+
+// slots are the sources that hold values of their own, by their place in an item
+var slots = [...]Source{SourceFile, SourceEnv, SourceCLI, SourceRuntime}
+
+// held is the value source holds for the item, and whether it holds one
+func (item configItem) held(source Source) (any, bool) {
+	if item.values == nil {
+		return nil, false
+	}
+	if i := slices.Index(slots[:], source); i >= 0 && item.values[i] != nil {
+		return item.values[i], true
+	}
+	return nil, false
 }
 
 // structCache holds AsStruct's last decode while version matches the Config's
@@ -41,20 +66,26 @@ type SecurityOptions struct {
 	MaxFileSize          int64       // bytes; zero for DefaultMaxFileSize
 }
 
-// state is what a publication replaces whole. Once published, its items map and
-// each item's values map are never written again: a candidate clones what it changes.
+// state is what a publication replaces whole. Once published, its maps and each
+// item's values are never written again: a candidate clones what it changes.
 type state struct {
 	items    map[string]configItem
 	options  LoadOptions
 	store    Store               // where the file source loads from; a watcher follows a FileStore
 	document []byte              // the file source's text as applied, nil while it holds none
 	template []byte              // the document the defaults came from, which Upgrade fills from and a new file starts as
+	fills    string              // the keys template sets, as keyPaths lists them: what an Upgrade's fill could add
+	upgrades *upgrading          // what an Upgrade keeps and renames, nil for neither (SetUpgradeOptions)
 	open     map[string]keyNames // the open tables by path, judged and filled key by key (WithOpenTable)
-	sum      [32]byte            // sha256 of what the store held when the file source was last applied
+	tables   map[string]bool     // every table a path lies in; never written once published
+	marks    map[string]mark     // by path, what few paths have; never written once published
+	sum      digest              // of what the store held when the file source was last applied
 	unknown  map[Source][]string // by source, what its last load held that no path takes
 	args     []string            // the command line's words that are no flag
 	envVar   string              // discovery's variable, which no environment load lists as unknown
 	built    bool                // Build ran: every publication checks the required paths
+	singles  bool                // a path is, or was, marked single
+	held     uint8               // a bit per slot: clear, no item holds a value of that source, so no pass looks for one
 }
 
 // Config manages application configuration, read as a dynamic key-value store,
@@ -67,10 +98,11 @@ type Config struct {
 	mutex          sync.RWMutex // write-locked for a swap, never across a validator or I/O
 	securityOpts   *SecurityOptions
 	fileGeneration uint64          // invalidates staged watcher reloads
-	refused        [32]byte        // sha256 of the document a load last refused, which a watcher reports no second time
+	refused        digest          // of the document a load last refused, which a watcher reports no second time
 	pending        map[string]bool // the paths given a runtime value no Persist has stored; one may hold none by now
 	writing        sync.Mutex      // one Persist or Save at a time, from the values it takes to its store
 	version        atomic.Int64
+	marked         atomic.Bool // the state's singles, for a typed read to ask under no lock
 	structCache    *structCache
 	watcher        *watcher
 	validators     []ValidatorFunc // Build installs both, and nothing writes them after
@@ -97,11 +129,13 @@ func NewWithOptions(opts LoadOptions) *Config {
 type candidate struct {
 	state
 	before    map[string]configItem // the published items it started from
-	owned     map[string]bool       // paths whose values map is its own, their effective value due
-	all       bool                  // the precedence moved: every effective value is due
+	ownTables bool                  // tables is a map of its own
+	ownMarks  bool                  // and so is marks
 	fileMoved bool                  // the file source was replaced: a staged reload is stale
 	owed      []string              // the paths given a runtime value, which a Persist owes its store
 	guard     func() error          // run under mutex before the swap; an error ends the publication
+	// withLines gives the validators' refusal the lines of the document a load applied, which sets it
+	withLines func(*candidate, error) error
 }
 
 // errDropped ends a publication that has nothing to publish; it is no failure
@@ -115,13 +149,16 @@ func (c *Config) publish(edit func(next *candidate) error) error {
 	c.pub.Lock()
 	defer c.pub.Unlock()
 	c.mutex.RLock()
-	next := &candidate{state: c.state, before: c.items, owned: make(map[string]bool)}
+	next := &candidate{state: c.state, before: c.items}
 	c.mutex.RUnlock()
 	next.items = maps.Clone(next.items)
 	if err := edit(next); err != nil {
 		return err
 	}
 	if err := c.check(next); err != nil {
+		if next.withLines != nil {
+			err = next.withLines(next, err)
+		}
 		return err
 	}
 	c.mutex.Lock()
@@ -133,7 +170,7 @@ func (c *Config) publish(edit func(next *candidate) error) error {
 	}
 	if next.fileMoved {
 		c.fileGeneration++
-		c.refused = [32]byte{}
+		c.refused = digest{}
 		// A load of the watched file by the same path keeps the watcher and its subscriptions
 		if file, ok := fileOf(next.store); c.watcher != nil && (!ok || file.Path != c.watcher.path) {
 			c.watcher.stop()
@@ -147,22 +184,19 @@ func (c *Config) publish(edit func(next *candidate) error) error {
 		c.pending[path] = true
 	}
 	c.state = next.state
+	if next.singles && !c.marked.Load() {
+		c.marked.Store(true)
+	}
 	c.version.Add(1)
 	return nil
 }
 
-// check is what every publication passes, in order: the effective values, the
-// required paths once Build has run, the typed validators on a struct decoded for
-// them, each validator on a Config of the candidate alone. A validator's refusal
-// reads as the validator worded it.
+// check is what every publication passes, in order: the required paths once
+// Build has run, the typed validators on a struct decoded for them, each
+// validator on a Config of the candidate alone. A validator's refusal reads as
+// the validator worded it.
 func (c *Config) check(next *candidate) error {
-	for path, item := range next.items {
-		if next.all || next.owned[path] {
-			item.currentValue = next.effective(item)
-			next.items[path] = item
-		}
-	}
-	if next.built {
+	if next.built && len(next.marks) > 0 {
 		if err := next.missing(); err != nil {
 			return err
 		}
@@ -170,7 +204,7 @@ func (c *Config) check(next *candidate) error {
 	if len(c.typed) > 0 {
 		// Not AsStruct's snapshot: a validator may write through the pointer
 		target := reflect.New(c.structCache.targetType)
-		if err := decodeConfig(navigateToPath(next.nested(""), c.structCache.prefix), target.Interface()); err != nil {
+		if err := next.decodeAt(c.structCache.prefix, target.Interface()); err != nil {
 			return err
 		}
 		for _, validator := range c.typed {
@@ -193,32 +227,47 @@ func (c *Config) check(next *candidate) error {
 // validators: what a validator is given, and where Clone starts
 func (c *Config) detached(s state) *Config {
 	d := &Config{state: s}
+	if s.singles {
+		d.marked.Store(true)
+	}
 	if c.structCache != nil {
 		d.structCache = &structCache{targetType: c.structCache.targetType, prefix: c.structCache.prefix}
 	}
 	return d
 }
 
-// own gives path's item with a values map the candidate may write: the published
-// map is cloned the first time, and the path's effective value becomes due
-func (n *candidate) own(path string) configItem {
-	item := n.items[path]
-	if !n.owned[path] {
-		n.owned[path] = true
-		item.values = maps.Clone(item.values)
+// put gives path's item value in source, nil taking it away, and the effective
+// value that leaves it: every writer of an item sets that, so no pass does
+func (n *candidate) put(path string, source Source, value any) {
+	item, slot := n.items[path], slices.Index(slots[:], source)
+	values := new([len(slots)]any)
+	if item.values != nil {
+		*values = *item.values
 	}
-	if item.values == nil {
-		item.values = make(map[Source]any)
+	values[slot] = value
+	item.values = values
+	item.currentValue = n.effective(item)
+	if n.items[path] = item; value != nil {
+		n.held |= 1 << slot
 	}
-	n.items[path] = item
-	return item
+}
+
+// rank gives every item its effective value again, once the precedence moved
+func (n *candidate) rank() {
+	order, ranked := n.ranked()
+	for path, item := range n.items {
+		if item.currentValue = item.first(order[:ranked]); overlaid(n.marks, path) {
+			item.currentValue = item.laid(order[:ranked])
+		}
+		n.items[path] = item
+	}
 }
 
 // changed lists, in path order, the paths whose effective value the candidate moved
 func (n *candidate) changed() []string {
 	var paths []string
 	for path, item := range n.items {
-		if (n.all || n.owned[path]) && !reflect.DeepEqual(n.before[path].currentValue, item.currentValue) {
+		if !reflect.DeepEqual(n.before[path].currentValue, item.currentValue) {
 			paths = append(paths, path)
 		}
 	}
@@ -235,7 +284,11 @@ func (c *Config) SetLoadOptions(opts LoadOptions) error {
 		return err
 	}
 	return c.publish(func(next *candidate) error {
-		next.options, next.all = opts, true
+		if opts.StrictKeys && next.upgrades != nil && next.upgrades.kept != nil {
+			return errKeptStrict()
+		}
+		next.options = opts
+		next.rank()
 		return nil
 	})
 }
@@ -254,7 +307,8 @@ func (c *Config) SetPrecedence(sources ...Source) error {
 			return errDropped
 		}
 		done = next
-		next.options.Sources, next.all = sources, true
+		next.options.Sources = sources
+		next.rank()
 		return nil
 	})
 	if err != nil {
@@ -300,7 +354,7 @@ func (c *Config) generation() uint64 {
 
 // refuse notes the digest of a document a load refused, unless a load since
 // generation replaced the file source
-func (c *Config) refuse(sum [32]byte, generation uint64) {
+func (c *Config) refuse(sum digest, generation uint64) {
 	c.mutex.Lock()
 	defer c.mutex.Unlock()
 	if c.fileGeneration == generation {
@@ -340,7 +394,7 @@ func (c *Config) GetSource(path string, source Source) (any, bool) {
 		return nil, false
 	}
 
-	val, exists := item.values[source]
+	val, exists := item.held(source)
 	if source == SourceDefault {
 		return cloneOwned(item.defaultValue), true
 	}
@@ -350,13 +404,16 @@ func (c *Config) GetSource(path string, source Source) (any, bool) {
 // Set gives path a runtime value, which outranks every load by default and which
 // no load replaces; nil takes it away. A string is one value, never split.
 func (c *Config) Set(path string, value any) error {
-	return c.SetAll(SourceRuntime, map[string]any{path: value})
+	return c.publish(func(next *candidate) error { return next.set(SourceRuntime, path, value) })
 }
 
 // SetSource gives path a value in source, nil taking it away. A text source's
 // string for a list path splits at commas, as its load's would.
 func (c *Config) SetSource(source Source, path string, value any) error {
-	return c.SetAll(source, map[string]any{path: value})
+	if !validSource(source) {
+		return wrapError(ErrTypeMismatch, fmt.Errorf("invalid source %q", source))
+	}
+	return c.publish(func(next *candidate) error { return next.set(source, path, value) })
 }
 
 // SetAll joins values, by path, to what source holds, in one publication: all
@@ -367,13 +424,15 @@ func (c *Config) SetAll(source Source, values map[string]any) error {
 		return wrapError(ErrTypeMismatch, fmt.Errorf("invalid source %q", source))
 	}
 	return c.publish(func(next *candidate) error {
-		// In path order, so the first refusal is the same every run
-		for _, path := range slices.Sorted(maps.Keys(values)) {
-			if err := next.set(source, path, values[path]); err != nil {
-				return err
+		// Of several refusals the first in path order stands, the same every run
+		var first string
+		var refusal error
+		for path, value := range values {
+			if err := next.set(source, path, value); err != nil && (refusal == nil || path < first) {
+				first, refusal = path, err
 			}
 		}
-		return nil
+		return refusal
 	})
 }
 
@@ -384,26 +443,34 @@ func (n *candidate) set(source Source, path string, value any) error {
 		return wrapError(ErrPathNotRegistered, fmt.Errorf("path %q is not registered", path))
 	}
 	if value == nil && source != SourceDefault {
-		if _, held := item.values[source]; held {
-			delete(n.own(path).values, source)
+		if _, held := item.held(source); held {
+			n.put(path, source, nil)
 		}
 		return nil
 	}
-	value, err := admitValue(path, item, source, value)
-	if err != nil {
-		return err
-	}
 	if source != SourceDefault {
-		if n.own(path).values[source] = value; source == SourceRuntime {
+		value, err := n.admitValue(path, item, source, value, true)
+		if err != nil {
+			return err
+		}
+		if n.put(path, source, value); source == SourceRuntime {
 			n.owed = append(n.owed, path)
 		}
 		return nil
 	}
-	if value, err = typedValue(item, value, false); err != nil {
+	// Judged as a source's value is, then kept as the path's type, which a nil
+	// default leaves open
+	typed, err := n.typedValue(item, value, false)
+	if err == nil && item.defaultValue == nil {
+		typed, err = copyValue(value)
+	} else if err == nil {
+		_, err = detach(value, 0, false)
+	}
+	if err != nil {
 		return refused(path, err)
 	}
-	item = n.own(path)
-	item.defaultValue = value
+	item.defaultValue = typed
+	item.currentValue = n.effective(item)
 	n.items[path] = item
 	return nil
 }
@@ -432,8 +499,10 @@ func (c *Config) GetSources(path string) map[Source]any {
 	}
 
 	result := make(map[Source]any)
-	for source, value := range item.values {
-		result[source] = cloneOwned(value)
+	for _, source := range slots {
+		if value, held := item.held(source); held {
+			result[source] = cloneOwned(value)
+		}
 	}
 	return result
 }
@@ -442,11 +511,12 @@ func (c *Config) GetSources(path string) map[Source]any {
 func (c *Config) Reset() error {
 	return c.publish(func(next *candidate) error {
 		for path, item := range next.items {
-			if len(item.values) != 0 {
-				clear(next.own(path).values)
+			if item.values != nil {
+				item.values, item.currentValue = nil, item.defaultValue
+				next.items[path] = item
 			}
 		}
-		next.unknown, next.args, next.document, next.fileMoved = nil, nil, nil, true
+		next.held, next.unknown, next.args, next.document, next.fileMoved = 0, nil, nil, nil, true
 		return nil
 	})
 }
@@ -454,9 +524,12 @@ func (c *Config) Reset() error {
 func (c *Config) ResetSource(source Source) error {
 	return c.publish(func(next *candidate) error {
 		for path, item := range next.items {
-			if _, held := item.values[source]; held {
-				delete(next.own(path).values, source)
+			if _, held := item.held(source); held {
+				next.put(path, source, nil)
 			}
+		}
+		if slot := slices.Index(slots[:], source); slot >= 0 {
+			next.held &^= 1 << slot
 		}
 		next.setUnknown(source, nil)
 		switch source {
@@ -482,7 +555,7 @@ func (c *Config) AsStruct() (any, error) {
 	version := c.version.Load()
 	if !cache.populated || cache.version != version {
 		next := reflect.New(cache.targetType)
-		if err := decodeConfig(navigateToPath(c.nested(""), cache.prefix), next.Interface()); err != nil {
+		if err := c.decodeAt(cache.prefix, next.Interface()); err != nil {
 			return nil, err
 		}
 		cache.snapshot = next.Interface()
@@ -529,24 +602,89 @@ func (n *candidate) setUnknown(source Source, keys []string) {
 	}
 }
 
-// supplier is the first source in precedence order that holds a value for item,
-// SourceDefault and false when none does
-func (s *state) supplier(item configItem) (Source, bool) {
+// ranked is the slots in precedence order, those after the default left out:
+// a source listed there never applies
+func (s *state) ranked() (order [len(slots)]int, n int) {
 	for _, source := range s.options.Sources {
 		if source == SourceDefault {
 			break
 		}
-		if _, held := item.values[source]; held {
-			return source, true
+		if slot := slices.Index(slots[:], source); slot >= 0 && !slices.Contains(order[:n], slot) {
+			order[n] = slot
+			n++
+		}
+	}
+	return order, n
+}
+
+// supplier is the first source in precedence order that holds a value for item,
+// SourceDefault and false when none does
+func (s *state) supplier(item configItem) (Source, bool) {
+	if item.values != nil {
+		order, n := s.ranked()
+		for _, slot := range order[:n] {
+			if item.values[slot] != nil {
+				return slots[slot], true
+			}
 		}
 	}
 	return SourceDefault, false
 }
 
-// effective is item's value from the source that supplies it, else its default
+// effective is item's value from the source that supplies it, else its default;
+// a table marked overlay is its sources' laid over that
 func (s *state) effective(item configItem) any {
-	if source, held := s.supplier(item); held {
-		return item.values[source]
+	order, n := s.ranked()
+	if overlaid(s.marks, item.path) {
+		return item.laid(order[:n])
+	}
+	return item.first(order[:n])
+}
+
+// first is item's value in the first of order's slots that holds one, else its default
+func (item configItem) first(order []int) any {
+	if item.values != nil {
+		for _, slot := range order {
+			if value := item.values[slot]; value != nil {
+				return value
+			}
+		}
 	}
 	return item.defaultValue
+}
+
+// laid is the effective value of a table marked overlay: the default's keys with
+// those of each source that holds a table over them, the last of order first, a
+// key's value whole and as its source holds it; the default where none holds one
+func (item configItem) laid(order []int) any {
+	if item.values == nil {
+		return item.defaultValue
+	}
+	var out map[string]any
+	for i := len(order) - 1; i >= 0; i-- {
+		if value := item.values[order[i]]; value != nil {
+			if out == nil {
+				out = make(map[string]any)
+				lay(out, item.defaultValue)
+			}
+			lay(out, value)
+		}
+	}
+	if out == nil {
+		return item.defaultValue
+	}
+	return out
+}
+
+// lay sets each key of table, a map with string keys, in out
+func lay(out map[string]any, table any) {
+	v, _, _ := reach(reflect.ValueOf(table), 0)
+	if !v.IsValid() || !tableType(v.Type()) {
+		return
+	}
+	for key, value := range entries(v) {
+		if out[key] = nil; value.IsValid() {
+			out[key] = value.Interface()
+		}
+	}
 }

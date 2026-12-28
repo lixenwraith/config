@@ -24,12 +24,14 @@ An error has one kind, the one that says what failed.
   document past the edit budget
 - `ErrDecode`: TOML that does not parse, and a read's conversion: a `Scan`,
   `ScanMap`, `AsStruct` or `GetTyped` destination that cannot take the stored value
-- `ErrTypeMismatch`: a value refused at a path on its way in; `ErrValueSize`
-  matches too for a string over MaxValueSize (1 MiB)
+- `ErrTypeMismatch`: a value refused at a path on its way in, and a mark for a
+  path whose type does not take it; `ErrValueSize` matches too for a string over
+  MaxValueSize (1 MiB)
 - `ErrValidation`: a validator's refusal, a required path no source sets, a key
   StrictKeys refuses
-- The call's own mistakes: `ErrPathNotRegistered` (Set, Unregister, a whitelist, a
-  flag's mapping, a template's key), `ErrPathNotFound` (a typed read),
+- The call's own mistakes: `ErrPathNotRegistered` (Set, SetSingle, SetOverlay,
+  Unregister, a whitelist, a flag's mapping, a template's key, a rename's path),
+  `ErrPathNotFound` (a typed read),
   `ErrInvalidPath` (key syntax, an overlap), `ErrNotConfigured` (a setup that is
   lacking or contradicts itself: AsStruct or a typed validator without a target, a
   second Build, a nil store or flag set, a `names` key or discovery flag the flag
@@ -45,11 +47,25 @@ does an error of Build's joint judgment.
 
 ## Paths and keys
 
-- `*KeyError{Path, Err}`: a value refused at a registered path, from a type or
-  from a validator, or at an open table's key, spelled as `UnknownKeys` spells
-  one. Its text is `path: reason`.
-- `*UnknownKeysError{Source, Keys}`: the load StrictKeys refused, with the keys as
-  `UnknownKeys` lists them. It matches `ErrValidation`.
+- `*KeyError{Path, Key, Line, Err}`: a value refused at a registered path, from
+  a type or from a validator, or at an open table's key.
+  - `Path` is the registered path: what `errors.As` callers, Upgrade's resets
+    and validators go by.
+  - `Key` is what is refused, spelled as `UnknownKeys` spells a key: the path,
+    or an element of its value (`strip.left[1].every`).
+  - `Line` is the line of the document that wrote `Key`, from 1; 0 where the
+    source is no document (the environment, the command line, a `Set`) or the
+    document does not write it.
+  - `Err` is the reason alone. The text is `key: reason`, and `key, line N:
+    reason` where a line is known; one built with no `Key` reads by its `Path`.
+  - A validator's `KeyError`, returned alone or joined, comes back from a
+    document's load (a file's or a store's, LoadUpgraded, a watcher's reload,
+    Persist's judgment) as a copy with `Key` its `Path` and the line the
+    document writes it on, where the file supplies that path; `errors.Is`
+    still matches the validator's own value, which is never written.
+- `*UnknownKeysError{Source, Keys, Lines}`: the load StrictKeys refused, with
+  the keys as `UnknownKeys` lists them and, for a document, the line of each
+  (0 for none; nil for the command line). It matches `ErrValidation`.
 
 ## Text
 
@@ -64,9 +80,12 @@ or a required path's refusal, and a validator's text is its own.
 ```
 config file "app.toml" not found
 config file "app.toml": failed to parse TOML: unexpected value token Newline at line 2
-config file "app.toml": server.port: takes a whole number from 0 to 65535
-config file "app.toml": server: takes a table
-config file "app.toml": unknown key "prot"
+config file "app.toml": server.port, line 3: takes a whole number from 0 to 65535
+config file "app.toml": server, line 1: takes a table
+config file "app.toml": hosts[1].name, line 9: takes text
+config file "app.toml": unknown key "prot", line 7
+config file "app.toml": unknown keys "hosts[0].nmae" (line 3), "prot" (line 7)
+template: play.sfx_volume, line 12: takes a number
 config file "app.toml": write /etc/app: permission denied
 APP_SERVER_PORT: takes a whole number from 0 to 65535
 --server.port: takes a whole number from 0 to 65535
@@ -81,6 +100,10 @@ server.port: must be 1024 or above
   the range of a sized type, or `, 0 or more`), `takes a number`, `takes text`,
   `takes a list`, `takes a table`. Refused text reads `invalid duration: want a
   number and a unit, as 30s`, `invalid time: want RFC 3339`, `invalid URL`,
-  `invalid IP address`. A list names the element: `links: index 1: invalid URL`.
+  `invalid IP address`. A document's refusal, a `Set`'s and a save's name the
+  element in the key (`links[1]: invalid URL`, `limits."q.r".n: takes a whole
+  number`); the environment and the command line name it in the reason
+  (`APP_LINKS: index 1: invalid URL`), as a read's conversion does. One value
+  written at a path marked `single` is refused at the path, never at `[0]`.
 - A read's conversion names no path in `GetTyped`, and the fields in `Scan`.
 - Build joins the environment's and the command line's errors, a line each.

@@ -23,7 +23,7 @@
 - A template's arrays of tables are defaults but are never filled into a document. Fill a missing array whole.
 - An upgrade that drops a document's first key takes the file's opening comment with it when no blank line parts them. Keep a comment block that starts the file.
 - `Persist` fails over a file whose own values are refused until `WriteUpgrade` mends it, and nothing tells which paths are still owed. A method that lists them, and a Persist that upgrades first when asked.
-- Persist and Save price toml's edits by a copy of its pairing and costs (`align`, `kin`, `alike`, `work`), which drifts when toml changes. A budget that toml's `Document.Set` takes, or a cost it reports, and config drops the copy.
+- Persist and Save price toml's edits by a copy of its pairing and costs (`align`, `kin`, `alike`, `work`), which drifts when toml changes: its charge for a find is three times what toml v0.14.0 spends. A budget that toml's `Document.Set` takes, or a cost it reports, and config drops the copy.
 - Persist and Save lose the keys no path takes of a list's table both moved and edited: toml writes it anew, and no held table is paired with it. Pairing each table still unpaired with a held one sharing half its values keeps them, but also hands a removed table's keys, without their comments, to a new table sharing half its values.
 - Nothing tests that Persist and Save on one Config are serialized. A test with a store that blocks its first Store.
 - `GetTyped`'s conversion error names no path, and a candidate that does not decode into the target type names no place. Wrap both in a `KeyError`.
@@ -37,3 +37,13 @@
 - `SetPrecedence()` with no source gives `[runtime default]`, while `WithSources()`, an empty `LoadOptions` and `NewWithOptions` give the default precedence. One rule for an empty list.
 - A program on `WithFileDiscovery` cannot name the file it runs on to `Persist`, `Save` or `WriteUpgrade`, nor to `LoadFile` the one a precedence left out at Build, which is not kept: nothing returns discovery's pick. A `Store()` accessor, the pick kept.
 - On Windows a variable's name is matched as spelled: one set in another case than `EnvName`'s is read, and listed unknown too when its prefix is spelled as given; two names that differ in case alone are one variable, read by both paths past the duplicate check. Match names case-insensitively there.
+- Build decodes a file's values twice, once to judge each by its path's type and once to fill the target: 6 to 8 of the 60 µs a Build of forty paths takes. Hand the judged values to the fill.
+- A program that imports config links and initializes `flag` (`WithFlags`, `BindFlags` and `GenerateFlags` name its `FlagSet`) and `regexp` (the `Pattern` validator), and links `net` (addresses, networks and their validators), used or not: most of what config adds to a binary over toml. A subpackage for each at the next break.
+- An open table's key function is not asked when a table marked overlay is laid over: two spellings it takes as one key are two keys of the effective table. Lay over by the names the function gives.
+- Nothing takes a mark off but a registration of another type, and nothing lists a path's marks. An unmark and a reader, when a program needs them.
+- `GetTyped` of a scalar type at a path marked single gives the one value a source holds, where a `Scan` into a field of that type is refused as a list is. One rule, without a branch before the scalar read.
+- A watcher that polls by stat still wakes at every interval. The system's change notifications under the poll would leave a file at rest no wake-up; they are not sent on network and some overlay file systems, so the poll stays beneath them.
+- After a chown fails, `keepOwner` asks the system for the user again to tell whose file it is. Ask the temporary file for its owner.
+- A refusal's line links toml's Document into every program that loads a file, 37 KB, though it parses one only when an error is built. A `Line` in toml that lexes the bytes without a Document.
+- LoadUpgraded tells no line for a key a rename moved: the store's document writes it under its old name. The renames of the options, read backwards, would find it.
+- A `[table]` bound for a table written inline is not renamed (toml adds no header there): the key is dropped or kept, with the reason. toml moving the table's keys into the inline one would close it.

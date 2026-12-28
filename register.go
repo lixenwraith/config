@@ -17,18 +17,56 @@ func (c *Config) Register(path string, defaultValue any) error {
 // RegisterWithEnv registers a path the environment source reads from envVar, in
 // place of the name the transform gives it
 func (c *Config) RegisterWithEnv(path string, defaultValue any, envVar string) error {
-	return c.register(path, defaultValue, func(item *configItem) { item.envName = envVar })
+	return c.register(path, defaultValue, func(m *mark) { m.env = envVar })
 }
 
 // RegisterRequired registers a path that Validate, Build and every change after
 // Build require a source to set. Register it before Build: after it the
 // registration is itself such a change, and no source holds the path yet.
 func (c *Config) RegisterRequired(path string, defaultValue any) error {
-	return c.register(path, defaultValue, func(item *configItem) { item.required = true })
+	return c.register(path, defaultValue, func(m *mark) { m.required = true })
 }
 
-// register admits path's default, then lets set mark the item, in one publication
-func (c *Config) register(path string, defaultValue any, set func(*configItem)) error {
+// SetSingle marks paths, each of a type that takes a list (a slice, an array, or
+// a map of them), as taking one value for the list of that one, in a file as in
+// a Set: a source keeps the value as written and a typed read gives the list.
+// The field tag `single:"true"` marks a struct's path so. All are marked or none.
+func (c *Config) SetSingle(paths ...string) error {
+	return c.setMark(paths, takesList, "takes no list", func(m *mark) { m.single = true })
+}
+
+// SetOverlay marks paths, each a map with string keys, as tables whose effective
+// value is the default's keys with each source's laid over them, the lowest in
+// precedence first, a key's value whole: no source takes a key away. The field
+// tag `overlay:"true"` marks a struct's path so. All are marked or none.
+func (c *Config) SetOverlay(paths ...string) error {
+	return c.setMark(paths, tableType, "takes no table", func(m *mark) { m.overlay = true })
+}
+
+// setMark marks each of paths in one publication, refusing one that is not
+// registered and one whose type fits refuses, in why's words
+func (c *Config) setMark(paths []string, fits func(reflect.Type) bool, why string, set func(*mark)) error {
+	return c.publish(func(next *candidate) error {
+		for _, path := range paths {
+			item, registered := next.items[path]
+			if !registered {
+				return wrapError(ErrPathNotRegistered, fmt.Errorf("path %q is not registered", path))
+			}
+			if t := reflect.TypeOf(item.defaultValue); t == nil || !fits(t) {
+				return wrapError(ErrTypeMismatch, fmt.Errorf("path %q %s", path, why))
+			}
+			m := next.marks[path]
+			set(&m)
+			next.mark(path, m)
+			item.currentValue = next.effective(item)
+			next.items[path] = item
+		}
+		return nil
+	})
+}
+
+// register admits path's default, then lets set mark the path, in one publication
+func (c *Config) register(path string, defaultValue any, set func(*mark)) error {
 	owned, err := admitDefault(path, defaultValue)
 	if err != nil {
 		return err
@@ -52,12 +90,11 @@ func validatePath(path string) error {
 	if path == "" {
 		return wrapError(ErrInvalidPath, fmt.Errorf("path cannot be empty"))
 	}
-	parts := strings.Split(path, ".")
-	if len(parts) > maxValueDepth {
+	if strings.Count(path, ".") >= maxValueDepth {
 		return wrapError(ErrInvalidPath, fmt.Errorf("path nesting exceeds %d", maxValueDepth))
 	}
-	for _, part := range parts {
-		if !isValidKeySegment(part) {
+	for part, rest, more := "", path, true; more; {
+		if part, rest, more = strings.Cut(rest, "."); !isValidKeySegment(part) {
 			return wrapError(ErrInvalidPath, fmt.Errorf("invalid path segment %q", part))
 		}
 	}
@@ -67,111 +104,195 @@ func validatePath(path string) error {
 // isValidKeySegment accepts a TOML bare key (A-Za-z0-9_-) that is not a
 // decimal number, which toml refuses as a key
 func isValidKeySegment(s string) bool {
-	if len(s) == 0 {
-		return false
-	}
-	if strings.ContainsRune(s, '.') {
-		return false
-	}
-
-	numeric := strings.TrimLeft(s, "-") != ""
-	for _, r := range strings.TrimLeft(s, "-") {
-		if r < '0' || r > '9' {
-			numeric = false
-		}
-	}
-	if numeric {
-		return false
-	}
-	for _, r := range s {
-		isLetter := (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z')
-		isDigit := r >= '0' && r <= '9'
-		isUnderscore := r == '_'
-		isDash := r == '-'
-
-		if !(isLetter || isDigit || isUnderscore || isDash) {
+	dashes, digits := 0, 0
+	for i := 0; i < len(s); i++ {
+		switch c := s[i]; {
+		case c >= '0' && c <= '9':
+			digits++
+		case c == '-' && dashes == i:
+			dashes++
+		case c >= 'a' && c <= 'z', c >= 'A' && c <= 'Z', c == '_', c == '-':
+		default:
 			return false
 		}
 	}
-	return true
+	return len(s) > 0 && (digits == 0 || dashes+digits < len(s))
 }
 
-// overlaps refuses a path that lies under, or holds, another registered one
-func (n *candidate) overlaps(path string) error {
-	for existing := range n.items {
-		if existing != path && (strings.HasPrefix(existing, path+".") || strings.HasPrefix(path, existing+".")) {
-			return wrapError(ErrInvalidPath, fmt.Errorf("overlapping registration %q and %q", path, existing))
+// holder is the registered path that holds path, one of the tables it lies in,
+// "" for none
+func (n *candidate) holder(path string) string {
+	for i := 0; i < len(path) && len(n.items) > 0; i++ {
+		if path[i] == '.' {
+			if _, registered := n.items[path[:i]]; registered {
+				return path[:i]
+			}
 		}
 	}
-	return nil
+	return ""
 }
 
-// tableOnly refuses value as the default of path, an open table, unless a map
-func (n *candidate) tableOnly(path string, value any) error {
+// overlap refuses path where a registered one holds it, holder, or lies under
+// it: of several under it, it names the first in path order
+func (n *candidate) overlap(path, holder string) error {
+	if holder == "" && n.tables[path] {
+		for existing := range n.items {
+			if below(existing, path) && (holder == "" || existing < holder) {
+				holder = existing
+			}
+		}
+	}
+	if holder == "" {
+		return nil
+	}
+	return wrapError(ErrInvalidPath, fmt.Errorf("overlapping registration %q and %q", path, holder))
+}
+
+// below reports that path lies under table
+func below(path, table string) bool {
+	return len(path) > len(table) && path[len(table)] == '.' && path[:len(table)] == table
+}
+
+// enter adds the tables path lies in to the candidate's set, made its own first
+func (n *candidate) enter(path string) {
+	// A table in the set has the tables it lies in there too
+	for i := strings.LastIndexByte(path, '.'); i >= 0 && !n.tables[path[:i]]; i = strings.LastIndexByte(path[:i], '.') {
+		if !n.ownTables {
+			if n.tables, n.ownTables = maps.Clone(n.tables), true; n.tables == nil {
+				n.tables = make(map[string]bool)
+			}
+		}
+		n.tables[path[:i]] = true
+	}
+}
+
+// mark gives path the mark m, none for the zero one, in a map of the candidate's own
+func (n *candidate) mark(path string, m mark) {
+	if n.marks[path] == m {
+		return
+	}
+	if !n.ownMarks {
+		if n.marks, n.ownMarks = maps.Clone(n.marks), true; n.marks == nil {
+			n.marks = make(map[string]mark)
+		}
+	}
+	if n.marks[path] = m; m == (mark{}) {
+		delete(n.marks, path)
+	}
+	n.singles = n.singles || m.single
+}
+
+// admits refuses value as path's default: a path that overlaps another, an open
+// table's default that is no map, a value path holds that does not convert to it
+func (n *candidate) admits(path string, value any) error {
+	if err := n.overlap(path, n.holder(path)); err != nil {
+		return err
+	}
 	if _, open := n.open[path]; open && reflect.ValueOf(value).Kind() != reflect.Map {
 		return wrapError(ErrNotConfigured, fmt.Errorf("open table %q: its default is no map", path))
+	}
+	if values := n.items[path].values; values != nil {
+		for _, held := range values {
+			if held != nil {
+				if _, err := n.typedValue(configItem{path: path, defaultValue: value}, held, false); err != nil {
+					return refused(path, err)
+				}
+			}
+		}
 	}
 	return nil
 }
 
 // register gives path the default value, which the values it holds must convert
-// to, then lets set mark the item
-func (n *candidate) register(path string, value any, set func(*configItem)) error {
-	if err := n.overlaps(path); err != nil {
-		return err
-	}
-	if err := n.tableOnly(path, value); err != nil {
+// to, then lets set mark the path
+func (n *candidate) register(path string, value any, set func(*mark)) error {
+	if err := n.admits(path, value); err != nil {
 		return err
 	}
 	item := n.items[path]
-	item.defaultValue = value
-	for _, held := range item.values {
-		if _, err := typedValue(item, held, false); err != nil {
-			return refused(path, err)
+	item.path, item.defaultValue = path, value
+	if set != nil || len(n.marks) > 0 {
+		m := n.marks[path]
+		// A mark the new default's type does not take goes with the old one
+		t := reflect.TypeOf(value)
+		m.single, m.overlay = m.single && t != nil && takesList(t), m.overlay && t != nil && tableType(t)
+		if set != nil {
+			set(&m)
 		}
+		n.mark(path, m)
 	}
-	item = n.own(path)
-	item.defaultValue = value
-	if set != nil {
-		set(&item)
-	}
+	item.currentValue = n.effective(item)
 	n.items[path] = item
+	n.enter(path)
 	return nil
 }
 
 // admitValue is value as source holds it for path: a text source's list split,
-// a file's kept to its own TOML type, checked against the default's type and
-// detached from the caller. A refusal is a KeyError at path.
-func admitValue(path string, item configItem, source Source, value any) (any, error) {
+// a file's kept to its own TOML type, checked against the default's type and,
+// when copies, detached from the caller; else it is judged alone and kept as it
+// is, what a load's own values are. A refusal is a KeyError at path.
+func (s *state) admitValue(path string, item configItem, source Source, value any, copies bool) (any, error) {
 	if source == SourceEnv || source == SourceCLI {
 		value = textList(item.defaultValue, value)
 	}
-	_, err := typedValue(item, value, source == SourceFile)
-	if err == nil {
-		value, err = copyValue(value)
+	_, same, err := s.converted(item, value, source == SourceFile)
+	if err == nil && !same {
+		var owned any
+		if owned, err = detach(value, 0, copies); copies {
+			value = owned
+		}
 	}
-	if err != nil {
-		return nil, refused(path, err)
+	switch {
+	case err == nil:
+		return value, nil
+	case source == SourceEnv || source == SourceCLI:
+		// Text has no key to name: its error names the variable or the flag, the element in its reason
+		return nil, wrapError(ErrTypeMismatch, &KeyError{Path: path, Key: path, Err: err})
 	}
-	return value, nil
+	return nil, refused(path, err)
 }
 
 // typedValue converts value to the type of item's default, which an untyped nil
 // default leaves open, a strict one a TOML document's by its own type alone; its
 // error is the bare reason
-func typedValue(item configItem, value any, strict bool) (any, error) {
-	if item.defaultValue == nil {
+func (s *state) typedValue(item configItem, value any, strict bool) (any, error) {
+	target, same, err := s.converted(item, value, strict)
+	if err != nil {
+		return nil, err
+	}
+	if same || item.defaultValue == nil {
 		return value, nil
 	}
-	target := reflect.New(reflect.TypeOf(item.defaultValue)).Elem()
-	if err := decodeInto(value, target, 0, strict); err != nil {
-		return nil, err
+	return target.Interface(), nil
+}
+
+// converted is typedValue before its result is boxed. same reports a scalar of
+// the default's own type, which is the conversion and the copy of itself, judged.
+// A path marked single takes one value as the list of that one.
+func (s *state) converted(item configItem, value any, strict bool) (target reflect.Value, same bool, err error) {
+	if item.defaultValue == nil {
+		return target, false, nil
+	}
+	t := reflect.TypeOf(item.defaultValue)
+	if value != nil && reflect.TypeOf(value) == t && scalarKind(t.Kind()) {
+		// A float that is no number is the decoder's to word
+		if v := reflect.ValueOf(value); !v.CanFloat() || scalarValue(v) == nil {
+			return target, true, scalarValue(v)
+		}
+	}
+	listed := value
+	if single(s.marks, item.path) {
+		listed = oneList(item.defaultValue, value)
+	}
+	target = reflect.New(t).Elem()
+	if err := decodeInto(listed, target, 0, strict); err != nil {
+		if single(s.marks, item.path) {
+			err = unlisted(err, t, value)
+		}
+		return target, false, err
 	}
 	// What a snapshot could not copy is refused here, not when a reader asks for it
-	if _, err := copyReflect(target, 0); err != nil {
-		return nil, err
-	}
-	return target.Interface(), nil
+	return target, false, copyInto(reflect.Value{}, target, 0)
 }
 
 // Unregister removes a path, or every path under it
@@ -179,22 +300,28 @@ func (c *Config) Unregister(path string) error {
 	return c.publish(func(next *candidate) error {
 		found := false
 		for existing := range next.items {
-			if existing == path || strings.HasPrefix(existing, path+".") {
+			if existing == path || below(existing, path) {
 				delete(next.items, existing)
+				next.mark(existing, mark{})
 				found = true
 			}
 		}
 		if !found {
 			return wrapError(ErrPathNotRegistered, fmt.Errorf("path not registered: %q", path))
 		}
+		next.tables, next.ownTables = nil, false
+		for path := range next.items {
+			next.enter(path)
+		}
 		return nil
 	})
 }
 
 // RegisterStruct registers a path per field, named by its toml tag under prefix
-// ("log." or ""), the field's value its default; tags `env:"NAME"` and
-// `required:"true"` act as RegisterWithEnv and RegisterRequired. All fields
-// register or none do, and the error lists every field it refuses.
+// ("log." or ""), the field's value its default; tags `env:"NAME"`,
+// `required:"true"`, `single:"true"` and `overlay:"true"` act as RegisterWithEnv,
+// RegisterRequired, SetSingle and SetOverlay. All fields register or none do,
+// and the error lists every field it refuses.
 func (c *Config) RegisterStruct(prefix string, structWithDefaults any) error {
 	staged, err := stageStruct(prefix, structWithDefaults)
 	if err != nil {
@@ -203,121 +330,165 @@ func (c *Config) RegisterStruct(prefix string, structWithDefaults any) error {
 	return c.publish(func(next *candidate) error { return next.merge(staged) })
 }
 
-// stageStruct registers the struct's fields into a candidate of its own, which
-// no reader sees: a refused field leaves nothing behind
-func stageStruct(prefix string, structWithDefaults any) (map[string]configItem, error) {
+// stageStruct registers the struct's fields into a state of its own, which no
+// reader sees: a refused field leaves nothing behind
+func stageStruct(prefix string, structWithDefaults any) (state, error) {
 	v := reflect.ValueOf(structWithDefaults)
 	if v.Kind() == reflect.Pointer {
 		if v.IsNil() {
-			return nil, wrapError(ErrTypeMismatch, fmt.Errorf("RegisterStruct requires a non-nil struct pointer or value"))
+			return state{}, wrapError(ErrTypeMismatch, fmt.Errorf("RegisterStruct requires a non-nil struct pointer or value"))
 		}
 		v = v.Elem()
 	}
 	if v.Kind() != reflect.Struct {
-		return nil, wrapError(ErrTypeMismatch, fmt.Errorf("RegisterStruct requires a struct or struct pointer, got %T", structWithDefaults))
+		return state{}, wrapError(ErrTypeMismatch, fmt.Errorf("RegisterStruct requires a struct or struct pointer, got %T", structWithDefaults))
 	}
 
-	var errors []string
-	staged := &candidate{state: state{items: make(map[string]configItem)}, owned: make(map[string]bool)}
-	staged.registerFields(v, prefix, "", nil, &errors)
-	if len(errors) > 0 {
-		return nil, wrapError(ErrTypeMismatch, fmt.Errorf("failed to register %d field(s): %s", len(errors), strings.Join(errors, "; ")))
+	if prefix != "" && !strings.HasSuffix(prefix, ".") {
+		prefix += "."
 	}
-	return staged.items, nil
+	var room struct { // where the walk stands, on the stack while no list outgrows it
+		path  [64]byte
+		above [8]reflect.Type
+		names [8]string
+	}
+	staged := staging{candidate: candidate{state: state{items: make(map[string]configItem, settings(v.Type(), room.above[:0]))}}, dots: strings.Count(prefix, ".")}
+	sound := prefix == "" || validatePath(strings.TrimSuffix(prefix, ".")) == nil
+	staged.fields(v, spot{append(room.path[:0], prefix...), room.above[:0], room.names[:0]}, sound, "")
+	if len(staged.errors) > 0 {
+		return state{}, wrapError(ErrTypeMismatch, fmt.Errorf("failed to register %d field(s): %s", len(staged.errors), strings.Join(staged.errors, "; ")))
+	}
+	return staged.state, nil
 }
 
-// merge registers the staged items, each keeping the values its path holds, which
+// settings counts the paths a struct of type t registers, to size their map
+func settings(t reflect.Type, above []reflect.Type) (paths int) {
+	above = append(above, t)
+	for _, f := range shapeOf(t).fields {
+		if f.table == nil {
+			paths++
+		} else if !slices.Contains(above, f.table) {
+			paths += settings(f.table, above)
+		}
+	}
+	return paths
+}
+
+// merge registers staged's items, each keeping the values its path holds, which
 // must convert to the new default; of several refusals the first in path order stands
-func (n *candidate) merge(staged map[string]configItem) error {
-	for _, path := range slices.Sorted(maps.Keys(staged)) {
-		if err := n.overlaps(path); err != nil {
-			return err
-		}
-		if err := n.tableOnly(path, staged[path].defaultValue); err != nil {
-			return err
-		}
-		for _, held := range n.items[path].values {
-			if _, err := typedValue(staged[path], held, false); err != nil {
-				return refused(path, err)
+func (n *candidate) merge(staged state) error {
+	var first string
+	var refusal error
+	if len(n.items) > 0 || len(n.open) > 0 { // else nothing refuses: no path, no open table, no value
+		for path, item := range staged.items {
+			n.mark(path, staged.marks[path]) // first: a held value is judged as the path is marked now
+			if err := n.admits(path, item.defaultValue); err != nil && (refusal == nil || path < first) {
+				first, refusal = path, err
 			}
 		}
 	}
-	for path, item := range staged {
-		item.values = n.own(path).values
+	if refusal != nil {
+		return refusal
+	}
+	if len(n.items) == 0 && len(staged.items) > 0 {
+		// Nothing to keep: the staged maps are the candidate's own
+		n.items, n.tables, n.ownTables, n.marks, n.ownMarks = staged.items, staged.tables, true, staged.marks, true
+		n.singles = n.singles || staged.singles
+		return nil
+	}
+	for path, item := range staged.items {
+		item.values = n.items[path].values
+		item.currentValue = n.effective(item)
 		n.items[path] = item
+		n.enter(path)
 	}
 	return nil
 }
 
-// registerFields registers v's fields under pathPrefix; above holds the types of
-// the tables v lies in, which none of its own tables may be
-func (n *candidate) registerFields(v reflect.Value, pathPrefix, fieldPath string, above []reflect.Type, errors *[]string) {
+// staging is a struct's registration into a candidate of its own
+type staging struct {
+	candidate
+	errors []string
+	dots   int // those of the prefix the paths start with
+}
+
+// spot is where a staging reads: its table as a path with its dot, a prefix at
+// the top, the types of the tables that lies in, which none of its own may be,
+// and the Go names of the fields down to it. Passed by value: nothing keeps it.
+type spot struct {
+	path  []byte
+	above []reflect.Type
+	names []string
+}
+
+// fields registers v's fields under at's path. sound says that path's segments
+// are keys, which leaves a field's own, checked once per type, and the nesting;
+// holder is the registered path that holds them, "" for none.
+func (s *staging) fields(v reflect.Value, at spot, sound bool, holder string) {
 	t := v.Type()
-	above = append(above, t)
-
-	for i := 0; i < v.NumField(); i++ {
-		field := t.Field(i)
-		fieldValue := v.Field(i)
-
-		if !field.IsExported() {
-			continue
-		}
-		key := fieldKey(field)
-		if key == "-" {
-			continue
-		}
-		if strings.Contains(key, ".") {
+	at.above = append(at.above, t)
+	entered := false // a table's paths lie in the same tables: the first registered enters them
+	fields := shapeOf(t).fields
+	for i := range fields {
+		f := &fields[i]
+		value, key := v.Field(f.index), append(at.path, f.key...)
+		var why string // the field's refusal, after its name
+		switch {
+		case strings.Contains(f.key, "."):
 			// It would register as a nested path and decode as one key
-			*errors = append(*errors, fmt.Sprintf("field %s%s: toml tag %q holds a dot", fieldPath, field.Name, key))
-			continue
-		}
-		envTag := field.Tag.Get("env")
-		required := field.Tag.Get("required") == "true"
-
-		currentPath := key
-		if pathPrefix != "" {
-			if !strings.HasSuffix(pathPrefix, ".") {
-				pathPrefix += "."
+			why = fmt.Sprintf("toml tag %q holds a dot", f.key)
+		case f.single && !takesList(f.typ):
+			why = fmt.Sprintf("tag single: type %s takes no list", f.typ)
+		case f.overlay && !tableType(f.typ):
+			why = fmt.Sprintf("tag overlay: type %s takes no table", f.typ)
+		case f.table != nil && slices.Contains(at.above, f.table):
+			why = fmt.Sprintf("type %s contains itself", f.table)
+		case f.table != nil && shapeOf(f.table).bare:
+			why = fmt.Sprintf("type %s has no exported field, so it holds no setting: tag it `toml:\"-\"`", f.table)
+		case f.table != nil:
+			if value.Kind() == reflect.Pointer {
+				if value.IsNil() {
+					value = reflect.New(f.table)
+				}
+				value = value.Elem()
 			}
-			currentPath = pathPrefix + key
-		}
-
-		// A struct is a table of paths, unless its type is one atomic value
-		fieldType := fieldValue.Type()
-		isStruct := fieldValue.Kind() == reflect.Struct
-		isPtrToStruct := fieldValue.Kind() == reflect.Pointer && fieldType.Elem().Kind() == reflect.Struct
-		if (isStruct || isPtrToStruct) && !atomicType(fieldType) {
-			nestedValue := fieldValue
-			if isPtrToStruct {
-				if fieldValue.IsNil() {
-					nestedValue = reflect.New(fieldType.Elem()).Elem()
-				} else {
-					nestedValue = fieldValue.Elem()
+			under := holder
+			if _, registered := s.items[string(key)]; registered && under == "" {
+				under = string(key)
+			}
+			s.fields(value, spot{append(key, '.'), at.above, append(at.names, f.name)}, sound && f.valid, under)
+		default:
+			path := string(key)
+			if _, exists := s.items[path]; exists {
+				s.errors = append(s.errors, fmt.Sprintf("duplicate TOML path %q", path))
+				continue
+			}
+			var owned any
+			var err error
+			if !sound || !f.valid || s.dots+len(at.above)-1 >= maxValueDepth {
+				err = validatePath(path)
+			}
+			if err == nil {
+				if owned, err = copyValue(value.Interface()); err != nil {
+					err = refused(path, err)
 				}
 			}
-			switch nested := nestedValue.Type(); {
-			case slices.Contains(above, nested):
-				*errors = append(*errors, fmt.Sprintf("field %s%s: type %s contains itself", fieldPath, field.Name, nested))
-			case !slices.ContainsFunc(slices.Collect(nested.Fields()), reflect.StructField.IsExported):
-				*errors = append(*errors, fmt.Sprintf("field %s%s: type %s has no exported field, so it holds no setting: tag it `toml:\"-\"`", fieldPath, field.Name, nested))
-			default:
-				n.registerFields(nestedValue, currentPath+".", fieldPath+field.Name+".", above, errors)
+			if err == nil {
+				err = s.overlap(path, holder)
 			}
-			continue
+			if err != nil {
+				why = err.Error()
+				break
+			}
+			s.items[path] = configItem{path: path, defaultValue: owned, currentValue: owned}
+			s.mark(path, mark{required: f.required, single: f.single, overlay: f.overlay, env: f.env})
+			if !entered {
+				s.enter(path)
+				entered = true
+			}
 		}
-
-		if _, exists := n.items[currentPath]; exists {
-			*errors = append(*errors, fmt.Sprintf("duplicate TOML path %q", currentPath))
-			continue
-		}
-		owned, err := admitDefault(currentPath, fieldValue.Interface())
-		if err == nil {
-			err = n.register(currentPath, owned, func(item *configItem) {
-				item.required, item.envName = required, envTag
-			})
-		}
-		if err != nil {
-			*errors = append(*errors, fmt.Sprintf("field %s%s: %v", fieldPath, field.Name, err))
+		if why != "" {
+			s.errors = append(s.errors, "field "+strings.Join(append(at.names, f.name), ".")+": "+why)
 		}
 	}
 }
