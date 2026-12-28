@@ -300,12 +300,24 @@ func (w *watcher) checkAndReload(c *Config) {
 }
 
 // lineBreaks are what ends a line in a terminal or a log, each made "; "
-var lineBreaks = strings.NewReplacer("\r\n", "; ", "\n", "; ", "\r", "; ", "\v", "; ", "\f", "; ", "\x1c", "; ", "\x1d", "; ", "\x1e", "; ", "\u0085", "; ", "\u2028", "; ", "\u2029", "; ")
+var lineBreaks = [...]string{"\r\n", "\n", "\r", "\v", "\f", "\x1c", "\x1d", "\x1e", "\u0085", "\u2028", "\u2029"}
 
 // reloadError is the event of a reload that failed: one line, worded as LoadFile
 // words the failure, a validator's lines joined
 func reloadError(err error) string {
-	return EventReloadError + ":" + lineBreaks.Replace(err.Error())
+	text := err.Error()
+	line := []byte(EventReloadError + ":")
+next:
+	for len(text) > 0 {
+		for _, end := range lineBreaks {
+			if strings.HasPrefix(text, end) {
+				line, text = append(line, "; "...), text[len(end):]
+				continue next
+			}
+		}
+		line, text = append(line, text[0]), text[1:]
+	}
+	return string(line)
 }
 
 // A timeout is retryable even when the file contents have not changed. Suppress
