@@ -27,7 +27,10 @@ var slots = [...]Source{SourceFile, SourceEnv, SourceCLI, SourceRuntime}
 
 // held is the value source holds for the item, and whether it holds one
 func (item configItem) held(source Source) (any, bool) {
-	if i := slices.Index(slots[:], source); i >= 0 && item.values != nil && item.values[i] != nil {
+	if item.values == nil {
+		return nil, false
+	}
+	if i := slices.Index(slots[:], source); i >= 0 && item.values[i] != nil {
 		return item.values[i], true
 	}
 	return nil, false
@@ -61,6 +64,7 @@ type state struct {
 	document []byte              // the file source's text as applied, nil while it holds none
 	template []byte              // the document the defaults came from, which Upgrade fills from and a new file starts as
 	open     map[string]keyNames // the open tables by path, judged and filled key by key (WithOpenTable)
+	tables   map[string]bool     // the tables the paths lie in, nil until a registration reads them; never written once published
 	sum      digest              // of what the store held when the file source was last applied
 	unknown  map[Source][]string // by source, what its last load held that no path takes
 	args     []string            // the command line's words that are no flag
@@ -108,8 +112,10 @@ func NewWithOptions(opts LoadOptions) *Config {
 type candidate struct {
 	state
 	before    map[string]configItem // the published items it started from
-	owned     map[string]bool       // paths whose values map is its own, their effective value due
-	all       bool                  // the precedence moved: every effective value is due
+	sole      string                // the first path it changed, its effective value due
+	owned     map[string]bool       // the paths it changed after that one; none kept once all are due
+	all       bool                  // every effective value is due: the precedence moved, or every path is new
+	ownTables bool                  // tables is a map of its own
 	fileMoved bool                  // the file source was replaced: a staged reload is stale
 	owed      []string              // the paths given a runtime value, which a Persist owes its store
 	guard     func() error          // run under mutex before the swap; an error ends the publication
@@ -126,7 +132,7 @@ func (c *Config) publish(edit func(next *candidate) error) error {
 	c.pub.Lock()
 	defer c.pub.Unlock()
 	c.mutex.RLock()
-	next := &candidate{state: c.state, before: c.items, owned: make(map[string]bool)}
+	next := &candidate{state: c.state, before: c.items}
 	c.mutex.RUnlock()
 	next.items = maps.Clone(next.items)
 	if err := edit(next); err != nil {
@@ -167,14 +173,18 @@ func (c *Config) publish(edit func(next *candidate) error) error {
 // them, each validator on a Config of the candidate alone. A validator's refusal
 // reads as the validator worded it.
 func (c *Config) check(next *candidate) error {
-	for path, item := range next.items {
-		if next.all || next.owned[path] {
-			item.currentValue = next.effective(item)
-			next.items[path] = item
+	// A required path the candidate left alone was set when its own state passed
+	var required []string
+	for path, item := range next.due {
+		item.currentValue = next.effective(item)
+		next.items[path] = item
+		if item.required && next.built {
+			required = append(required, path)
 		}
 	}
-	if next.built {
-		if err := next.missing(); err != nil {
+	if len(required) > 0 {
+		slices.Sort(required)
+		if err := next.missing(required...); err != nil {
 			return err
 		}
 	}
@@ -200,6 +210,26 @@ func (c *Config) check(next *candidate) error {
 	return nil
 }
 
+// due yields the items whose effective value the candidate may have moved
+func (n *candidate) due(yield func(string, configItem) bool) {
+	if n.all {
+		for path, item := range n.items {
+			if !yield(path, item) {
+				return
+			}
+		}
+		return
+	}
+	if item, registered := n.items[n.sole]; registered && n.sole != "" && !yield(n.sole, item) {
+		return
+	}
+	for path := range n.owned {
+		if item, registered := n.items[path]; registered && !yield(path, item) {
+			return
+		}
+	}
+}
+
 // detached is a Config of s with its own locks and cache, no watcher and no
 // validators: what a validator is given, and where Clone starts
 func (c *Config) detached(s state) *Config {
@@ -213,7 +243,20 @@ func (c *Config) detached(s state) *Config {
 // own gives path's item, which the candidate puts back changed, and makes its
 // effective value due
 func (n *candidate) own(path string) configItem {
-	n.owned[path] = true
+	switch {
+	case n.all, path == n.sole:
+	case n.sole == "":
+		n.sole = path // most publications change one path: no set made for it
+	default:
+		if n.owned == nil {
+			n.owned = make(map[string]bool)
+		}
+		n.owned[path] = true
+		// Past a quarter of the paths, a pass over all costs less than their set
+		if len(n.owned) > 8 && len(n.owned) > len(n.items)/4 {
+			n.all, n.owned = true, nil
+		}
+	}
 	return n.items[path]
 }
 
@@ -232,8 +275,8 @@ func (n *candidate) put(path string, source Source, value any) {
 // changed lists, in path order, the paths whose effective value the candidate moved
 func (n *candidate) changed() []string {
 	var paths []string
-	for path, item := range n.items {
-		if (n.all || n.owned[path]) && !reflect.DeepEqual(n.before[path].currentValue, item.currentValue) {
+	for path, item := range n.due {
+		if !reflect.DeepEqual(n.before[path].currentValue, item.currentValue) {
 			paths = append(paths, path)
 		}
 	}
@@ -365,13 +408,16 @@ func (c *Config) GetSource(path string, source Source) (any, bool) {
 // Set gives path a runtime value, which outranks every load by default and which
 // no load replaces; nil takes it away. A string is one value, never split.
 func (c *Config) Set(path string, value any) error {
-	return c.SetAll(SourceRuntime, map[string]any{path: value})
+	return c.publish(func(next *candidate) error { return next.set(SourceRuntime, path, value) })
 }
 
 // SetSource gives path a value in source, nil taking it away. A text source's
 // string for a list path splits at commas, as its load's would.
 func (c *Config) SetSource(source Source, path string, value any) error {
-	return c.SetAll(source, map[string]any{path: value})
+	if !validSource(source) {
+		return wrapError(ErrTypeMismatch, fmt.Errorf("invalid source %q", source))
+	}
+	return c.publish(func(next *candidate) error { return next.set(source, path, value) })
 }
 
 // SetAll joins values, by path, to what source holds, in one publication: all
@@ -382,13 +428,15 @@ func (c *Config) SetAll(source Source, values map[string]any) error {
 		return wrapError(ErrTypeMismatch, fmt.Errorf("invalid source %q", source))
 	}
 	return c.publish(func(next *candidate) error {
-		// In path order, so the first refusal is the same every run
-		for _, path := range slices.Sorted(maps.Keys(values)) {
-			if err := next.set(source, path, values[path]); err != nil {
-				return err
+		// Of several refusals the first in path order stands, the same every run
+		var first string
+		var refusal error
+		for path, value := range values {
+			if err := next.set(source, path, value); err != nil && (refusal == nil || path < first) {
+				first, refusal = path, err
 			}
 		}
-		return nil
+		return refusal
 	})
 }
 
@@ -404,21 +452,29 @@ func (n *candidate) set(source Source, path string, value any) error {
 		}
 		return nil
 	}
-	value, err := admitValue(path, item, source, value)
-	if err != nil {
-		return err
-	}
 	if source != SourceDefault {
+		value, err := admitValue(path, item, source, value)
+		if err != nil {
+			return err
+		}
 		if n.put(path, source, value); source == SourceRuntime {
 			n.owed = append(n.owed, path)
 		}
 		return nil
 	}
-	if value, err = typedValue(item, value, false); err != nil {
+	// Judged as a source's value is, then kept as the path's type, which a nil
+	// default leaves open
+	typed, err := typedValue(item, value, false)
+	if err == nil && item.defaultValue == nil {
+		typed, err = copyValue(value)
+	} else if err == nil {
+		_, err = detach(value, 0, false)
+	}
+	if err != nil {
 		return refused(path, err)
 	}
 	item = n.own(path)
-	item.defaultValue = value
+	item.defaultValue = typed
 	n.items[path] = item
 	return nil
 }
@@ -551,6 +607,9 @@ func (n *candidate) setUnknown(source Source, keys []string) {
 // supplier is the first source in precedence order that holds a value for item,
 // SourceDefault and false when none does
 func (s *state) supplier(item configItem) (Source, bool) {
+	if item.values == nil {
+		return SourceDefault, false
+	}
 	for _, source := range s.options.Sources {
 		if source == SourceDefault {
 			break
