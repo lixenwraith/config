@@ -96,7 +96,7 @@ func (f *flagsRead) take(name string) (text string, given bool) {
 // readFlags reads fs before any publication starts: a flag's String is the
 // program's code
 func readFlags(fs *flag.FlagSet) flagsRead {
-	flags := flagsRead{defined: make(map[string]bool), words: slices.Clone(fs.Args()), by: make(map[string]string)}
+	flags := flagsRead{defined: make(map[string]bool), words: slices.Clone(fs.Args()), by: make(map[string]string), given: make([][2]string, 0, fs.NFlag())}
 	fs.Visit(func(f *flag.Flag) { flags.given = append(flags.given, [2]string{f.Name, f.Value.String()}) })
 	fs.VisitAll(func(f *flag.Flag) { flags.defined[f.Name] = true })
 	return flags
@@ -106,15 +106,17 @@ func readFlags(fs *flag.FlagSet) flagsRead {
 // must be a flag of the set and its path registered, given or not, so a typo
 // fails at once; two flags given that set one path must agree.
 func (n *candidate) bindFlags(flags *flagsRead, names map[string]string) error {
-	for _, name := range slices.Sorted(maps.Keys(names)) {
-		if !flags.defined[name] {
-			return wrapError(ErrNotConfigured, fmt.Errorf("flag -%s: no such flag", nameText(name)))
-		}
-		if _, registered := n.items[names[name]]; !registered {
-			return wrapError(ErrPathNotRegistered, fmt.Errorf("flag -%s: path %q is not registered", nameText(name), names[name]))
+	if len(names) > 0 {
+		for _, name := range slices.Sorted(maps.Keys(names)) {
+			if !flags.defined[name] {
+				return wrapError(ErrNotConfigured, fmt.Errorf("flag -%s: no such flag", nameText(name)))
+			}
+			if _, registered := n.items[names[name]]; !registered {
+				return wrapError(ErrPathNotRegistered, fmt.Errorf("flag -%s: path %q is not registered", nameText(name), names[name]))
+			}
 		}
 	}
-	values := make(map[string]any)
+	var values map[string]any
 	for _, given := range flags.given {
 		name, text := given[0], given[1]
 		path, mapped := names[name]
@@ -125,6 +127,9 @@ func (n *candidate) bindFlags(flags *flagsRead, names map[string]string) error {
 			continue // the program's own flag
 		}
 		if other, bound := flags.by[path]; !bound {
+			if values == nil {
+				values = make(map[string]any)
+			}
 			flags.by[path], values[path] = name, text
 		} else if values[path] != text {
 			return wrapError(ErrTypeMismatch, fmt.Errorf("flag -%s: flag -%s gives %s another value", nameText(name), nameText(other), path))
@@ -143,16 +148,17 @@ func (c *Config) Validate(required ...string) error {
 
 // missing is Validate on a state: the paths, in order, no source sets
 func (s *state) missing(required ...string) error {
+	var missing []string
 	if len(required) == 0 {
 		for path, item := range s.items {
 			if item.required {
-				required = append(required, path)
+				if _, set := s.supplier(item); !set {
+					missing = append(missing, path)
+				}
 			}
 		}
-		slices.Sort(required)
+		slices.Sort(missing)
 	}
-
-	var missing []string
 	for _, path := range required {
 		item, exists := s.items[path]
 		if !exists {
@@ -247,14 +253,22 @@ func QuickTyped[T any](target *T, envPrefix, configFile string) (*Config, error)
 // GetTyped converts path's effective value to T, as Scan converts
 func GetTyped[T any](c *Config, path string) (T, error) {
 	var zero T
-
-	rawValue, exists := c.Get(path)
+	c.mutex.RLock()
+	item, exists := c.items[path]
+	c.mutex.RUnlock()
 	if !exists {
 		return zero, wrapError(ErrPathNotFound, fmt.Errorf("path %q not found", path))
 	}
-
+	// Straight from the held value: a decode shares nothing with what it reads
+	var scalar T
+	if done, err := decodeScalarConfig(item.currentValue, &scalar); done {
+		if err != nil {
+			return zero, err
+		}
+		return scalar, nil
+	}
 	var target T
-	if err := decodeConfig(rawValue, &target); err != nil {
+	if err := decodeConfig(item.currentValue, &target); err != nil {
 		return zero, err
 	}
 	return target, nil
@@ -283,6 +297,10 @@ func GetTypedWithDefault[T any](c *Config, path string, defaultValue T) (T, erro
 		if err != nil && err != errDropped {
 			return defaultValue, err
 		}
+	}
+	var scalar T
+	if done, err := decodeScalarConfig(raw, &scalar); done {
+		return scalar, err
 	}
 	var result T
 	err := decodeConfig(raw, &result)
