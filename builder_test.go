@@ -213,7 +213,7 @@ func TestDiscoveryReadsItsFlagFromTheFlagSet(t *testing.T) {
 	mustNoError(t, fs.Parse([]string{"-c", file, "-debug"}))
 
 	// The arguments are not the command line then
-	cfg, err := discoveryBuilder("--c", "elsewhere.toml").WithFlags(fs, nil).
+	cfg, err := discoveryBuilder("--c", "elsewhere.toml").WithFlags(flagSet{fs}, nil).
 		WithFileDiscovery(FileDiscoveryOptions{CLIFlag: "-c"}).Build()
 	checkEqual(t, loadedName(t, cfg, err), "set")
 	if debug, _ := cfg.Get("debug"); fmt.Sprint(debug) != "true" {
@@ -225,7 +225,7 @@ func TestDiscoveryReadsItsFlagFromTheFlagSet(t *testing.T) {
 	if !errors.Is(err, ErrNotConfigured) {
 		t.Errorf("a -c flag without a flag set: %v, want ErrNotConfigured", err)
 	}
-	_, err = discoveryBuilder().WithFlags(fs, nil).WithFileDiscovery(FileDiscoveryOptions{CLIFlag: "--cfg"}).Build()
+	_, err = discoveryBuilder().WithFlags(flagSet{fs}, nil).WithFileDiscovery(FileDiscoveryOptions{CLIFlag: "--cfg"}).Build()
 	if !errors.Is(err, ErrNotConfigured) || err.Error() != "WithFileDiscovery: the flag set defines no flag -cfg" {
 		t.Errorf("a flag the set does not define: %v", err)
 	}
@@ -233,7 +233,7 @@ func TestDiscoveryReadsItsFlagFromTheFlagSet(t *testing.T) {
 	empty := flag.NewFlagSet("app", flag.ContinueOnError)
 	empty.String("c", "", "")
 	mustNoError(t, empty.Parse([]string{"-c", ""}))
-	_, err = discoveryBuilder().WithFlags(empty, nil).WithFileDiscovery(FileDiscoveryOptions{CLIFlag: "-c"}).Build()
+	_, err = discoveryBuilder().WithFlags(flagSet{empty}, nil).WithFileDiscovery(FileDiscoveryOptions{CLIFlag: "-c"}).Build()
 	if !errors.Is(err, ErrCLIParse) || !errors.Is(err, ErrTypeMismatch) || err.Error() != "flag -c needs a value" {
 		t.Errorf("an empty flag: %v", err)
 	}
@@ -547,7 +547,7 @@ func TestBuildBindsFlagsInItsOnePublication(t *testing.T) {
 		mustNoError(t, fs.Parse(args))
 		var target C
 		c, err := NewBuilder().WithTarget(&target).WithFile(path).WithArgs([]string{"--port=1"}).
-			WithFlags(fs, map[string]string{"p": "port"}).
+			WithFlags(flagSet{fs}, map[string]string{"p": "port"}).
 			WithTypedValidator(func(c *C) error {
 				if c.TLS && c.Cert == "" {
 					return errors.New("tls needs a cert")
