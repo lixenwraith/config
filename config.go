@@ -74,7 +74,8 @@ type state struct {
 	store    Store               // where the file source loads from; a watcher follows a FileStore
 	document []byte              // the file source's text as applied, nil while it holds none
 	template []byte              // the document the defaults came from, which Upgrade fills from and a new file starts as
-	fills    []byte              // the keys template sets, as keyPaths lists them: what an Upgrade's fill could add
+	fills    string              // the keys template sets, as keyPaths lists them: what an Upgrade's fill could add
+	upgrades *upgrading          // what an Upgrade keeps and renames, nil for neither (SetUpgradeOptions)
 	open     map[string]keyNames // the open tables by path, judged and filled key by key (WithOpenTable)
 	tables   map[string]bool     // every table a path lies in; never written once published
 	marks    map[string]mark     // by path, what few paths have; never written once published
@@ -133,6 +134,8 @@ type candidate struct {
 	fileMoved bool                  // the file source was replaced: a staged reload is stale
 	owed      []string              // the paths given a runtime value, which a Persist owes its store
 	guard     func() error          // run under mutex before the swap; an error ends the publication
+	// withLines gives the validators' refusal the lines of the document a load applied, which sets it
+	withLines func(*candidate, error) error
 }
 
 // errDropped ends a publication that has nothing to publish; it is no failure
@@ -153,6 +156,9 @@ func (c *Config) publish(edit func(next *candidate) error) error {
 		return err
 	}
 	if err := c.check(next); err != nil {
+		if next.withLines != nil {
+			err = next.withLines(next, err)
+		}
 		return err
 	}
 	c.mutex.Lock()
@@ -278,6 +284,9 @@ func (c *Config) SetLoadOptions(opts LoadOptions) error {
 		return err
 	}
 	return c.publish(func(next *candidate) error {
+		if opts.StrictKeys && next.upgrades != nil && next.upgrades.kept != nil {
+			return errKeptStrict()
+		}
 		next.options = opts
 		next.rank()
 		return nil

@@ -270,7 +270,7 @@ func (t *sourceTables) decode(at []byte, dst reflect.Value, depth int) error {
 			err = t.decode(at, dst.Field(f.index), depth+1)
 		}
 		if err != nil {
-			return fmt.Errorf("%s: %w", toml.Key{f.key}, err)
+			return &inside{step{key: f.key}, err}
 		}
 	}
 	return fields.repeated()
@@ -301,7 +301,7 @@ func (t *sourceTables) decodePlain(at string, dst reflect.Value, depth int) erro
 			err = graft(under, rest, value, depth+2)
 		}
 		if err != nil {
-			return &keyRefusal{key: key, err: err}
+			return &inside{step{key: key}, err}
 		}
 	}
 	dst.Set(reflect.ValueOf(next))
@@ -505,7 +505,7 @@ func decodeValue(src, dst reflect.Value, depth int, strict bool) error {
 			f := &fields.fields[i]
 			if v, ok := m[f.key]; ok {
 				if err := decodeValue(reflect.ValueOf(v), dst.Field(f.index), depth+1, strict); err != nil {
-					return fmt.Errorf("%s: %w", toml.Key{f.key}, err)
+					return &inside{step{key: f.key}, err}
 				}
 			}
 		}
@@ -523,7 +523,7 @@ func decodeValue(src, dst reflect.Value, depth int, strict bool) error {
 		for key, value := range entries(src) {
 			v.SetZero()
 			if err := decodeValue(value, v, depth+1, strict); err != nil {
-				return &keyRefusal{key: key, err: err}
+				return &inside{step{key: key}, err}
 			}
 			k.SetString(key)
 			next.SetMapIndex(k, v)
@@ -555,7 +555,7 @@ func decodeValue(src, dst reflect.Value, depth int, strict bool) error {
 				elem = elem.Elem() // the value it holds, at no depth of its own
 			}
 			if err := decodeValue(elem, dst.Index(i), depth+1, strict); err != nil {
-				return fmt.Errorf("index %d: %w", i, err)
+				return &inside{step{nth: i + 1}, err}
 			}
 		}
 	default:
@@ -798,15 +798,34 @@ func tooDeep(depth int) error {
 	return nil
 }
 
-// keyRefusal is a map's refusal of the value at key, which its text spells as a
-// file would, control runes escaped
-type keyRefusal struct {
-	key string
+// inside is a refusal of the value at a key of a table, a struct's field too,
+// or at an index of a list: the place goes up as elements, which a KeyError
+// spells into its Key. A read words them itself: the key as a file would spell
+// it, control runes escaped, and a list's element as index n.
+type inside struct {
+	step
 	err error
 }
 
-func (e *keyRefusal) Error() string { return toml.Key{e.key}.String() + ": " + e.err.Error() }
-func (e *keyRefusal) Unwrap() error { return e.err }
+func (e *inside) Error() string {
+	if e.nth > 0 {
+		return "index " + strconv.Itoa(e.nth-1) + ": " + e.err.Error()
+	}
+	return toml.Key{e.key}.String() + ": " + e.err.Error()
+}
+func (e *inside) Unwrap() error { return e.err }
+
+// after is the key s leads to from name, the key above it, none at the top, as
+// a document writes it: a list's element by its index
+func (s step) after(name string) string {
+	switch {
+	case s.nth > 0:
+		return name + "[" + strconv.Itoa(s.nth-1) + "]"
+	case name == "":
+		return toml.Key{s.key}.String()
+	}
+	return name + "." + toml.Key{s.key}.String()
+}
 
 var (
 	errDuration = errors.New("invalid duration: want a number and a unit, as 30s")
@@ -919,6 +938,31 @@ func oneList(defaultValue, value any) any {
 		return value
 	}
 	return out
+}
+
+// unlisted is err, the refusal of what oneList made of value for a path of type
+// t, less the index of a list the source did not write: one value is refused
+// where it stands, at the path or at its key of a table of lists
+func unlisted(err error, t reflect.Type, value any) error {
+	at, ok := err.(*inside)
+	if !ok {
+		return err
+	}
+	if listType(t) {
+		if at.nth == 1 && lone(reflect.ValueOf(value)) {
+			return at.err
+		}
+		return err
+	}
+	table, _, _ := reach(reflect.ValueOf(value), 0)
+	if element, ok := at.err.(*inside); ok && at.nth == 0 && element.nth == 1 && table.IsValid() && tableType(table.Type()) {
+		for key, held := range entries(table) {
+			if key == at.key && lone(held) {
+				return &inside{at.step, element.err}
+			}
+		}
+	}
+	return err
 }
 
 // listed is raw, the effective value GetTyped read at path, as its decode of

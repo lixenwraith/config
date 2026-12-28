@@ -242,10 +242,14 @@ func (s *state) admitValue(path string, item configItem, source Source, value an
 			value = owned
 		}
 	}
-	if err != nil {
-		return nil, refused(path, err)
+	switch {
+	case err == nil:
+		return value, nil
+	case source == SourceEnv || source == SourceCLI:
+		// Text has no key to name: its error names the variable or the flag, the element in its reason
+		return nil, wrapError(ErrTypeMismatch, &KeyError{Path: path, Key: path, Err: err})
 	}
-	return value, nil
+	return nil, refused(path, err)
 }
 
 // typedValue converts value to the type of item's default, which an untyped nil
@@ -276,11 +280,15 @@ func (s *state) converted(item configItem, value any, strict bool) (target refle
 			return target, true, scalarValue(v)
 		}
 	}
+	listed := value
 	if single(s.marks, item.path) {
-		value = oneList(item.defaultValue, value)
+		listed = oneList(item.defaultValue, value)
 	}
 	target = reflect.New(t).Elem()
-	if err := decodeInto(value, target, 0, strict); err != nil {
+	if err := decodeInto(listed, target, 0, strict); err != nil {
+		if single(s.marks, item.path) {
+			err = unlisted(err, t, value)
+		}
 		return target, false, err
 	}
 	// What a snapshot could not copy is refused here, not when a reader asks for it

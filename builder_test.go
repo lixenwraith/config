@@ -356,7 +356,7 @@ func TestBuildErrorOrder(t *testing.T) {
 		text           string
 		matches        []error
 	}{
-		{bad, "x", "--port=y", false, `config file "` + bad + `": port: takes a whole number`, []error{ErrTypeMismatch}},
+		{bad, "x", "--port=y", false, `config file "` + bad + `": port, line 1: takes a whole number`, []error{ErrTypeMismatch}},
 		{missing, "x", "--port=y", false, "ZZ_PORT: takes a whole number\n--port: takes a whole number", []error{ErrTypeMismatch, ErrEnvParse, ErrCLIParse}},
 		{missing, "", "--port=y", false, "--port: takes a whole number", []error{ErrTypeMismatch, ErrCLIParse}},
 		{missing, "", "", false, "missing required configuration: port", []error{ErrValidation}},

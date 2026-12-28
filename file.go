@@ -2,6 +2,7 @@ package config
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -1019,11 +1020,177 @@ func (n *candidate) apply(root map[string]any, data []byte, sum digest, s Store)
 		err = load.replace()
 	}
 	if err != nil {
-		return storeError(s, err)
+		return storeError(s, lined(err, data))
 	}
 	n.setUnknown(SourceFile, read.unknown)
 	n.store, n.document, n.sum, n.fileMoved = s, data, sum, true
+	n.withLines = inDocument
 	return nil
+}
+
+// lines tells where a document writes a key, parsing its text when first asked:
+// only a refusal asks
+type lines struct {
+	text []byte
+	doc  *toml.Document
+}
+
+// of is the line the document writes the key of steps on, from 1, 0 for none
+func (l *lines) of(steps []any) int {
+	if l.doc == nil && l.text != nil {
+		l.doc, _ = toml.ParseDocument(l.text)
+		l.text = nil
+	}
+	if l.doc == nil {
+		return 0
+	}
+	return l.doc.Line(steps...)
+}
+
+// keyLines is, for each of keys, spelled as UnknownKeys spells one, the line
+// the document text writes it on, 0 for none
+func keyLines(keys []string, text []byte) []int {
+	l, at := lines{text: text}, make([]int, len(keys))
+	for i, key := range keys {
+		if steps, ok := keySteps(key); ok {
+			at[i] = l.of(steps)
+		}
+	}
+	return at
+}
+
+// lined gives err, a load's own refusal of the document text, made for this
+// load alone, the line of the key it refuses, or of each
+func lined(err error, text []byte) error {
+	if f, ok := err.(*failure); ok && text != nil {
+		switch e := f.err.(type) {
+		case *KeyError:
+			e.Line = keyLines([]string{e.Key}, text)[0]
+		case *UnknownKeysError:
+			e.Lines = keyLines(e.Keys, text)
+		}
+	}
+	return err
+}
+
+// inDocument is err, the validators' refusal of the state n's document made,
+// with the line that document writes each key they name on
+func inDocument(n *candidate, err error) error { return n.located(err, n.document) }
+
+// located is err, the validators' refusal of a state the document text made,
+// with each KeyError they returned, alone or joined, in a copy that still
+// matches it and tells its Key, the Path where it names none, and the line
+// text writes that on where the file source supplies its path. A KeyError
+// they wrapped otherwise, or gave a line, stays theirs.
+func (s *state) located(err error, text []byte) error {
+	f, ok := err.(*failure)
+	if !ok || f.kind != ErrValidation || f.text != "" {
+		return err
+	}
+	l := lines{text: text}
+	var place func(err error) error
+	place = func(err error) error {
+		switch e := err.(type) {
+		case *KeyError:
+			if e.Line != 0 {
+				return err
+			}
+			told := *e
+			if told.in = e; told.Key == "" {
+				told.Key = e.Path
+			}
+			if steps, ok := keySteps(told.Key); ok && s.supplied(steps) {
+				told.Line = l.of(steps)
+			}
+			return &told
+		case interface{ Unwrap() []error }:
+			// errors.Join's own type, told by name: its text is its parts', a line each
+			if t := reflect.TypeOf(e); t.Kind() != reflect.Pointer || t.Elem().PkgPath() != "errors" || t.Elem().Name() != "joinError" {
+				return err
+			}
+			parts, moved := slices.Clone(e.Unwrap()), false
+			for i, part := range parts {
+				parts[i] = place(part)
+				moved = moved || parts[i] != part
+			}
+			if moved {
+				return errors.Join(parts...)
+			}
+		}
+		return err
+	}
+	if told := place(f.err); told != f.err {
+		return &failure{kind: f.kind, origin: f.origin, err: told}
+	}
+	return err
+}
+
+// supplied reports that the file source supplies the registered path the key
+// of steps is, or lies in the value of, or that it names no such path
+func (s *state) supplied(steps []any) bool {
+	path := ""
+	for _, step := range steps {
+		key, ok := step.(string)
+		if !ok {
+			break
+		}
+		if path += key; s.tables[path] {
+			path += "."
+			continue
+		}
+		if item, registered := s.items[path]; registered {
+			source, _ := s.supplier(item)
+			return source == SourceFile
+		}
+		break
+	}
+	return true
+}
+
+// keySteps is key, spelled as UnknownKeys spells one, as toml's Line takes it:
+// each key a string and each index of a list an int; false for another spelling
+func keySteps(key string) (steps []any, ok bool) {
+	for rest := key; rest != ""; {
+		if len(steps) > 0 && rest[0] == '[' {
+			end := strings.IndexByte(rest, ']')
+			n, err := strconv.Atoi(rest[1:max(end, 1)])
+			if err != nil || n < 0 {
+				return nil, false
+			}
+			steps, rest = append(steps, n), rest[end+1:]
+			continue
+		}
+		if len(steps) > 0 {
+			if rest[0] != '.' {
+				return nil, false
+			}
+			rest = rest[1:]
+		}
+		end := 0
+		for end < len(rest) && (rest[end] == '_' || rest[end] == '-' || rest[end] >= '0' && rest[end] <= '9' || rest[end]|0x20 >= 'a' && rest[end]|0x20 <= 'z') {
+			end++
+		}
+		name := rest[:end]
+		if end == 0 && rest != "" && rest[0] == '"' {
+			// To the quote no backslash escapes; toml reads what it holds
+			for end = 1; end < len(rest) && rest[end] != '"'; end++ {
+				if rest[end] == '\\' {
+					end++
+				}
+			}
+			tree, err := toml.NewParser([]byte(rest[:min(end+1, len(rest))] + " = 0")).Parse()
+			if end++; err != nil || len(tree) != 1 {
+				return nil, false
+			}
+			for k := range tree {
+				name = k
+			}
+		} else if end == 0 {
+			return nil, false
+		}
+		steps, rest = append(steps, name), rest[end:]
+	}
+	return steps, len(steps) > 0
 }
 
 // keysRead is a document's tree read beside the registered paths
@@ -1148,14 +1315,9 @@ func (w *keyWalk) opens(v any) bool {
 // as a document writes it, a list's element by its index, which Delete leaves out
 func (w *keyWalk) stray() {
 	name, key := "", make(toml.Key, 0, len(w.trail))
-	for i, s := range w.trail {
-		switch {
-		case s.nth > 0:
-			name += "[" + strconv.Itoa(s.nth-1) + "]"
-		case i == 0:
-			name, key = toml.Key{s.key}.String(), append(key, s.key)
-		default:
-			name, key = name+"."+toml.Key{s.key}.String(), append(key, s.key)
+	for _, s := range w.trail {
+		if name = s.after(name); s.nth == 0 {
+			key = append(key, s.key)
 		}
 	}
 	w.unknown, w.strays = append(w.unknown, name), append(w.strays, key)
@@ -1259,9 +1421,9 @@ func strays(t reflect.Type) bool {
 // judge is what a Config of base's paths and defaults alone makes of read, the
 // keys of the document data: its types' refusal, starting with the file s
 // names, else the validators'. Required paths are not judged: another source
-// may set them.
-func (c *Config) judge(base state, read keysRead, data []byte, s Store) error {
-	return c.judged(base.alone(), read, data, s)
+// may set them. A refusal tells the line held, what s holds, writes its key on.
+func (c *Config) judge(base state, read keysRead, data, held []byte, s Store) error {
+	return c.judged(base.alone(), read, data, held, s)
 }
 
 // alone is s with its paths and defaults alone, in an items map of its own: no
@@ -1276,19 +1438,23 @@ func (s state) alone() state {
 	return s
 }
 
-// judged is judge over alone, a state of defaults alone, whose items map it writes
-func (c *Config) judged(alone state, read keysRead, data []byte, s Store) error {
+// judged is judge over alone, a state of defaults alone, whose items map it
+// writes; with no text held its refusal tells no line, and is as it was made
+func (c *Config) judged(alone state, read keysRead, data, held []byte, s Store) error {
 	next := &candidate{state: alone}
 	err := read.refusal(false)
 	if err == nil {
 		err = next.replaceSource(SourceFile, read.values)
 	}
 	if err != nil {
-		return storeError(s, err)
+		return storeError(s, lined(err, held))
 	}
 	next.setUnknown(SourceFile, read.unknown)
 	next.document = data
-	return c.check(next)
+	if err = c.check(next); err != nil && held != nil {
+		err = next.located(err, held)
+	}
+	return err
 }
 
 // SetTemplate makes doc, a TOML document the program ships, the template: each
@@ -1311,7 +1477,7 @@ func (n *candidate) setTemplate(root map[string]any, doc []byte) error {
 	read := n.fileKeys(root)
 	err := read.refusal(false)
 	if err == nil && len(read.unknown) > 0 {
-		err = wrapError(ErrPathNotRegistered, errors.New(unknownText(read.unknown)))
+		err = wrapError(ErrPathNotRegistered, errors.New(unknownText(read.unknown, keyLines(read.unknown, doc))))
 	}
 	for _, path := range slices.Sorted(maps.Keys(read.values)) {
 		if err == nil { // a value keeps its TOML type, as a file's does
@@ -1321,10 +1487,12 @@ func (n *candidate) setTemplate(root map[string]any, doc []byte) error {
 		}
 	}
 	if err != nil {
-		return placed("template", err)
+		return placed("template", lined(err, doc))
 	}
-	if n.template, n.fills = nil, nil; len(doc) > 0 {
-		n.template, n.fills = doc, bytes.Clone(keyPaths(nil, make([]byte, 0, 64), root)) // no more than it holds, at rest
+	if n.template, n.fills = nil, ""; len(doc) > 0 {
+		var fills strings.Builder
+		keyPaths(&fills, make([]byte, 0, 64), root)
+		n.template, n.fills = doc, strings.Clone(fills.String()) // no more than it holds, at rest
 	}
 	return nil
 }
@@ -1336,15 +1504,184 @@ const (
 	ChangeDropped ChangeKind = "dropped" // a key no registration takes went, with its comments
 	ChangeReset   ChangeKind = "reset"   // a value its type or a validator refuses went, so the default stands
 	ChangeAdded   ChangeKind = "added"   // a key the template sets, which the document lacked, came in
+	ChangeKept    ChangeKind = "kept"    // a key no registration takes was left where it is
+	ChangeRenamed ChangeKind = "renamed" // a key was renamed to the path that took its place
 )
 
 // Change is one thing an Upgrade did. Path is the key as UnknownKeys spells
 // one; Err is why a value was reset, the reason alone, matching ErrTypeMismatch
-// for a type's refusal and ErrValidation for a validator's.
+// for a type's refusal and ErrValidation for a validator's; From is, for
+// ChangeRenamed, the key as the document held it.
 type Change struct {
 	Kind ChangeKind
 	Path string
 	Err  error
+	From string
+}
+
+// UpgradeOptions is what Upgrade, WriteUpgrade and LoadUpgraded do beside
+// dropping, resetting and filling; the zero value is none of it
+type UpgradeOptions struct {
+	// KeepUnknown leaves a key no registration takes where it is, with its
+	// comments, and tells it as ChangeKept. StrictKeys beside it is refused.
+	KeepUnknown bool
+
+	// Renames maps a key the document may still hold to the registered path
+	// that took its place: where the document sets the key and not the path,
+	// the key is renamed where it stands, then judged as the path's value
+	Renames map[string]string
+}
+
+// upgrading is UpgradeOptions as a state keeps them, checked. kept and rename
+// are the code only KeepUnknown and a rename need, each nil without its option:
+// a program that sets none links none of it.
+type upgrading struct {
+	renames   [][2]string // each a key and the path that took its place, in the paths' order
+	kept      func(unknown []string) []Change
+	rename    func(*renaming) error
+	unrenamed func(run *renaming, changes ...[]Change) // set with rename
+}
+
+// renaming is what the renames of one Upgrade work on and leave. What a func
+// value is handed is the heap's, so only an Upgrade that has renames makes one.
+type renaming struct {
+	state   state
+	doc     *toml.Document
+	left    budget
+	read    keysRead         // the document's keys as the renames left it
+	renamed []Change         // every key renamed so far, by path
+	reset   []Change         // each value where a table belongs, which went first
+	back    []toml.Key       // and its key
+	refused map[string]error // by each key toml would not rename, its reason
+}
+
+// errKeptStrict is made when refused: a package's variable would be set before main
+func errKeptStrict() error {
+	return wrapError(ErrNotConfigured, errors.New("StrictKeys with KeepUnknown: a key no path takes is refused or kept, not both"))
+}
+
+// SetUpgradeOptions replaces what an Upgrade keeps and renames. A rename's path
+// must be registered, its key a path that is none, overlaps none and is renamed
+// to no other; KeepUnknown beside StrictKeys contradicts it. All is set or none.
+func (c *Config) SetUpgradeOptions(opts UpgradeOptions) error {
+	return c.publish(func(next *candidate) error { return next.setUpgradeOptions(opts) })
+}
+
+func (n *candidate) setUpgradeOptions(opts UpgradeOptions) error {
+	if opts.KeepUnknown && n.options.StrictKeys {
+		return errKeptStrict()
+	}
+	next := new(upgrading)
+	if opts.KeepUnknown {
+		next.kept = keptKeys
+	}
+	for _, from := range slices.Sorted(maps.Keys(opts.Renames)) { // of several refusals the first in key order stands
+		to := opts.Renames[from]
+		refuse := func(kind error, format string, a ...any) error {
+			return wrapError(kind, fmt.Errorf("rename %q to %q: "+format, append([]any{from, to}, a...)...))
+		}
+		if err := validatePath(from); err != nil {
+			return refuse(ErrInvalidPath, "%w", errors.Unwrap(err))
+		}
+		if _, registered := n.items[to]; !registered {
+			return refuse(ErrPathNotRegistered, "path %q is not registered", to)
+		}
+		if _, registered := n.items[from]; registered {
+			return refuse(ErrInvalidPath, "path %q is registered", from)
+		}
+		if err := n.overlap(from, n.holder(from)); err != nil {
+			return refuse(ErrInvalidPath, "%w", errors.Unwrap(err))
+		}
+		next.renames, next.rename, next.unrenamed = append(next.renames, [2]string{from, to}), renameKeys, unrenamed
+	}
+	slices.SortFunc(next.renames, func(a, b [2]string) int { return cmp.Or(strings.Compare(a[1], b[1]), strings.Compare(a[0], b[0])) })
+	for i := 1; i < len(next.renames); i++ {
+		if a, b := next.renames[i-1], next.renames[i]; a[1] == b[1] {
+			return wrapError(ErrInvalidPath, fmt.Errorf("rename %q to %q: %q is renamed to it too", b[0], b[1], a[0]))
+		}
+	}
+	if n.upgrades = next; next.kept == nil && next.rename == nil {
+		n.upgrades = nil
+	}
+	return nil
+}
+
+// renameKeys is what an Upgrade under renames does before it judges, and again
+// once a path was reset: a value where a table belongs goes first, since a
+// renamed key may be that table's, then each key the document holds goes to its
+// path where the document sets none there, unless toml refuses the rename
+func renameKeys(run *renaming) error {
+	doc, s := run.doc, &run.state
+	run.read, run.reset, run.back = s.fileKeys(doc.Tree()), nil, nil // the caller appends to those it took
+	for _, path := range run.read.scalars {
+		run.reset, run.back = append(run.reset, Change{Kind: ChangeReset, Path: path, Err: wrapError(ErrTypeMismatch, errTable())}), append(run.back, strings.Split(path, "."))
+	}
+	if err := remove(doc, run.back, &run.left); err != nil {
+		return err
+	}
+	edited := len(run.back) > 0
+	for _, r := range s.upgrades.renames {
+		held, set := heldAt(doc.Tree(), r[0])
+		if _, taken := heldAt(doc.Tree(), r[1]); !set || taken {
+			continue
+		}
+		// toml parses the text for the key where it stands, again where it moves, and once more for each key under it that does
+		if err := run.left.spend((2 + keysUnder(held)) * int64(len(doc.Bytes()))); err != nil {
+			return err
+		}
+		switch made, err := doc.Rename(strings.Split(r[0], "."), strings.Split(r[1], ".")); {
+		case made:
+			run.renamed, edited = append(run.renamed, Change{Kind: ChangeRenamed, Path: r[1], From: r[0]}), true
+			delete(run.refused, r[0])
+		case err != nil:
+			if run.refused == nil {
+				run.refused = make(map[string]error)
+			}
+			run.refused[r[0]] = wrapError(ErrFileFormat, err)
+		}
+	}
+	if edited {
+		run.read = s.fileKeys(doc.Tree())
+	}
+	slices.SortFunc(run.renamed, func(a, b Change) int { return strings.Compare(a.Path, b.Path) })
+	return nil
+}
+
+// unrenamed gives the change that tells what became of each key toml would not
+// rename, the key's own or that of the table it went or stayed with, dropped
+// or kept, toml's reason: of several keys, that of the first in the paths' order
+func unrenamed(run *renaming, changes ...[]Change) {
+	for _, r := range run.state.upgrades.renames {
+		why := run.refused[r[0]]
+		for _, list := range changes {
+			for i := range list {
+				if c := &list[i]; why != nil && c.Err == nil && (c.Kind == ChangeDropped || c.Kind == ChangeKept) && (c.Path == r[0] || below(r[0], c.Path)) {
+					c.Err = why
+				}
+			}
+		}
+	}
+}
+
+// keptKeys tells each of unknown, the keys no registration takes, as kept
+func keptKeys(unknown []string) []Change {
+	kept := make([]Change, len(unknown))
+	for i, name := range unknown {
+		kept[i] = Change{Kind: ChangeKept, Path: name}
+	}
+	return kept
+}
+
+// keysUnder counts the keys v holds down its tables, one for a value
+func keysUnder(v any) (n int64) {
+	table, ok := v.(map[string]any)
+	if !ok || len(table) == 0 {
+		return 1
+	}
+	for _, under := range table {
+		n += keysUnder(under)
+	}
+	return n
 }
 
 // editBudget is the bytes an Upgrade, a Persist or a Save may make toml parse
@@ -1398,25 +1735,32 @@ func (c *Config) upgraded(base state, data []byte) (*toml.Document, []Change, er
 	}
 	left := budget(editBudget)
 	text := doc.Bytes()
-	read := base.fileKeys(doc.Tree())
+	var (
+		renamed, kept, dropped, reset, added []Change
+		gone, back                           []toml.Key // the keys to delete next, and every key reset
+		read                                 keysRead
+		run                                  *renaming // nil for no rename
+	)
+	// The renames, where there are any, come first and read the document after them
+	up := base.upgrades
+	if up == nil || up.rename == nil {
+		read = base.fileKeys(doc.Tree())
+	} else {
+		run = &renaming{state: base, doc: doc, left: left}
+		if err := up.rename(run); err != nil {
+			return nil, nil, err
+		}
+		read, left, reset, back = run.read, run.left, run.reset, run.back
+	}
+	keep, tried := up != nil && up.kept != nil, len(back) // a key no registration takes stays; the resets made when the renames last ran
 	// Each judgment writes an items map: a copy of the one made once
 	alone := base.alone()
 	judge := func(read keysRead) error {
 		round := alone
 		round.items = maps.Clone(alone.items)
-		return c.judged(round, read, doc.Bytes(), nil)
+		return c.judged(round, read, doc.Bytes(), nil, nil)
 	}
-	var (
-		dropped, reset, added []Change
-		gone, back            []toml.Key // the keys to delete next, and every key reset
-	)
-	seen := make(map[string]bool)
-	for i, name := range read.unknown {
-		dropped = append(dropped, Change{Kind: ChangeDropped, Path: name})
-		if key := read.strays[i]; !seen[key.String()] {
-			seen[key.String()], gone = true, append(gone, key)
-		}
-	}
+	asked := false // a key was to go
 	// A reset is per registered path: its key goes whole, so the default stands
 	resetPath := func(path string, reason error) {
 		key := toml.Key(strings.Split(path, "."))
@@ -1432,11 +1776,20 @@ func (c *Config) upgraded(base state, data []byte) (*toml.Document, []Change, er
 		read.values[path], keyed = table, append(keyed, openReset{len(reset), path, name})
 		reset, gone = append(reset, Change{Kind: ChangeReset, Path: key.String(), Err: reason}), append(gone, key)
 	}
+	if keep {
+		read.unknown = nil
+	}
+	seen := make(map[string]bool)
+	for i, name := range read.unknown {
+		dropped = append(dropped, Change{Kind: ChangeDropped, Path: name})
+		if key := read.strays[i]; !seen[key.String()] {
+			seen[key.String()], gone = true, append(gone, key)
+		}
+	}
 	for _, path := range read.scalars {
 		resetPath(path, wrapError(ErrTypeMismatch, errTable()))
 	}
 	read.unknown, read.strays, read.scalars = nil, nil, nil
-	asked := false // a key was to go
 	// Each round resets what a type, then the validators, refuse of what the document still holds; one that resets nothing ends it
 	for {
 		asked = asked || len(gone) > 0
@@ -1446,7 +1799,21 @@ func (c *Config) upgraded(base state, data []byte) (*toml.Document, []Change, er
 		gone = nil
 		refusal := judge(read)
 		if refusal == nil {
-			break
+			if run == nil || len(back) == tried {
+				break
+			}
+			// A key kept beside its path, which was reset since, takes the path's place now, not at the next upgrade
+			made := len(run.renamed)
+			run.left = left
+			if err := up.rename(run); err != nil {
+				return nil, nil, err
+			}
+			read, left, tried = run.read, run.left, len(back)
+			read.unknown, read.strays, read.scalars = nil, nil, nil
+			if len(run.renamed) == made {
+				break
+			}
+			continue
 		}
 		kind := ErrValidation // a validator's refusal, unless a type's
 		if f, ok := refusal.(*failure); ok && f.kind == ErrTypeMismatch {
@@ -1466,7 +1833,7 @@ func (c *Config) upgraded(base state, data []byte) (*toml.Document, []Change, er
 					}
 				case related(path, named.Path):
 					if _, said := whole[path]; !said {
-						whole[path] = wrapError(kind, named.Err)
+						whole[path] = wrapError(kind, named.reason())
 					}
 				}
 			}
@@ -1481,7 +1848,7 @@ func (c *Config) upgraded(base state, data []byte) (*toml.Document, []Change, er
 			}
 		}
 		if len(gone) == 0 {
-			return nil, nil, refusal
+			return nil, nil, base.located(refusal, nil) // what is refused still is no key the document writes
 		}
 	}
 	var keys []toml.Key // what the fill added
@@ -1494,9 +1861,12 @@ func (c *Config) upgraded(base state, data []byte) (*toml.Document, []Change, er
 			err = left.spend(int64(len(doc.Bytes())))
 		}
 		// Where the document holds every key of the source, a fill reads both whole to add none
-		if err == nil && !covered(keyPaths(nil, make([]byte, 0, 64), src.Tree()), doc.Tree()) {
-			if keys, err = doc.Fill(src); err != nil {
-				err = wrapError(ErrFileFormat, err)
+		if err == nil {
+			var sets strings.Builder
+			if keyPaths(&sets, make([]byte, 0, 64), src.Tree()); !covered(sets.String(), doc.Tree()) {
+				if keys, err = doc.Fill(src); err != nil {
+					err = wrapError(ErrFileFormat, err)
+				}
 			}
 		}
 		if err != nil {
@@ -1519,15 +1889,24 @@ func (c *Config) upgraded(base state, data []byte) (*toml.Document, []Change, er
 	if now := doc.Bytes(); asked || len(now) != len(text) || len(now) > 0 && &now[0] != &text[0] {
 		final := base.fileKeys(doc.Tree())
 		switch {
-		case len(final.unknown) > 0:
+		case !keep && len(final.unknown) > 0:
 			err = wrapError(ErrFileFormat, fmt.Errorf("the key %s could not be removed", final.unknown[0]))
 		case len(final.scalars) > 0:
 			err = wrapError(ErrFileFormat, fmt.Errorf("the key %s could not be removed", final.scalars[0]))
 		case !reflect.DeepEqual(final.values, read.values):
-			err = judge(final)
+			err = base.located(judge(final), nil)
 		}
 		if err != nil {
 			return nil, nil, err
+		}
+	}
+	if keep {
+		// Read last: a key that went with a path reset whole was not kept
+		kept = up.kept(base.fileKeys(doc.Tree()).unknown)
+	}
+	if run != nil {
+		if renamed = run.renamed; len(run.refused) > 0 {
+			up.unrenamed(run, kept, dropped)
 		}
 	}
 	pathOrder := func(a, b Change) int { return strings.Compare(a.Path, b.Path) }
@@ -1535,7 +1914,7 @@ func (c *Config) upgraded(base state, data []byte) (*toml.Document, []Change, er
 	slices.SortFunc(added, pathOrder)
 	lost := slices.DeleteFunc(slices.Clone(reset), func(c Change) bool { return c.Kind != ChangeDropped })
 	reset = slices.DeleteFunc(reset, func(c Change) bool { return c.Kind == ChangeDropped })
-	return doc, slices.Concat(dropped, lost, reset, added), nil
+	return doc, slices.Concat(renamed, kept, dropped, lost, reset, added), nil
 }
 
 // openReset is a key of the open table at path that Upgrade reset alone, the
@@ -1554,7 +1933,7 @@ func (s *state) openKey(path string, named *KeyError, value any) (name string, h
 	if _, open := s.open[path]; !open || !ok {
 		return "", false, nil
 	}
-	if r, ok := named.Err.(*keyRefusal); ok && named.Path == path {
+	if r, ok := named.in.(*inside); ok && named.Path == path && r.nth == 0 {
 		_, held = table[r.key]
 		return r.key, held, r.err
 	}
@@ -1568,15 +1947,11 @@ func (s *state) openKey(path string, named *KeyError, value any) (name string, h
 
 // keyNamed is the first segment of rest where rest is a key as toml.Key spells one
 func keyNamed(rest string) (string, bool) {
-	tree, err := toml.NewParser([]byte(rest + " = 0")).Parse()
-	var key toml.Key
-	for v := any(tree); err == nil; {
-		table, ok := v.(map[string]any)
-		if !ok || len(table) != 1 {
-			break
-		}
-		for k, next := range table {
-			key, v = append(key, k), next
+	steps, _ := keySteps(rest)
+	key := make(toml.Key, len(steps))
+	for i, step := range steps {
+		if key[i], _ = step.(string); step != key[i] {
+			return "", false
 		}
 	}
 	if len(key) == 0 || key.String() != rest {
@@ -1651,32 +2026,32 @@ func (s *state) fillSource(held keysRead, left *budget) (*toml.Document, error) 
 	return src, remove(src, cut, left)
 }
 
-// keyPaths appends the keys table sets, a table of its own by those under it:
-// each a path from at, its keys parted by 0xff and ended by 0xfe, which no key
-// holds. The order is the maps'.
-func keyPaths(out, at []byte, table map[string]any) []byte {
+// keyPaths writes to out the keys table sets, a table of its own by those under
+// it: each a path from at, its keys parted by 0xff and ended by 0xfe, which no
+// key holds. The order is the maps'.
+func keyPaths(out *strings.Builder, at []byte, table map[string]any) {
 	for k, v := range table {
 		path := append(at, k...)
 		if sub, ok := v.(map[string]any); ok && len(sub) > 0 {
-			out = keyPaths(out, append(path, 0xff), sub)
+			keyPaths(out, append(path, 0xff), sub)
 		} else {
-			out = append(append(out, path...), 0xfe)
+			out.Write(path)
+			out.WriteByte(0xfe)
 		}
 	}
-	return out
 }
 
 // covered reports that held has a value at every key of paths, keyPaths' list,
 // or over it, down the tables it holds: toml's Fill then finds no key or table
 // to add
-func covered(paths []byte, held map[string]any) bool {
+func covered(paths string, held map[string]any) bool {
 	for len(paths) > 0 {
-		var path []byte
-		path, paths, _ = bytes.Cut(paths, []byte{0xfe})
+		var path string
+		path, paths, _ = strings.Cut(paths, "\xfe")
 		for table, more := held, true; more; {
-			var k []byte
-			k, path, more = bytes.Cut(path, []byte{0xff})
-			v, ok := table[string(k)]
+			var k string
+			k, path, more = strings.Cut(path, "\xff")
+			v, ok := table[k]
 			if !ok {
 				return false
 			}
@@ -1756,7 +2131,17 @@ func (c *Config) LoadUpgraded(s Store) ([]Change, error) {
 		if out == nil || !fresh(s) {
 			out = append([]byte{}, out...)
 		}
-		err = c.publish(func(next *candidate) error { return next.apply(doc.Tree(), out, sum, s) })
+		// The validators' refusal tells the lines of what s holds, not of the text applied
+		var applied *candidate
+		err = c.publish(func(next *candidate) error {
+			applied = next
+			err := next.apply(doc.Tree(), out, sum, s)
+			next.withLines = nil
+			return err
+		})
+		if err != nil && applied != nil {
+			err = applied.located(err, data)
+		}
 	}
 	if err != nil {
 		c.refuse(sum, generation)
@@ -1829,7 +2214,7 @@ func (c *Config) Persist(s Store) error {
 				return nil, documentError(s, err)
 			}
 		}
-		return data, c.judge(base, base.fileKeys(root), data, s)
+		return data, c.judge(base, base.fileKeys(root), data, old, s)
 	})
 	if err != nil {
 		return err
@@ -2408,7 +2793,7 @@ func (s *state) fileForm(path string, value any) (any, error) {
 		value, err = fileValue(reflect.ValueOf(value), 0)
 	}
 	if err != nil {
-		return nil, wrapError(ErrFileFormat, &KeyError{Path: path, Err: err})
+		return nil, wrapError(ErrFileFormat, keyError(path, err))
 	}
 	return value, nil
 }
@@ -2471,7 +2856,7 @@ func fileValue(v reflect.Value, depth int) (any, error) {
 			f := &s.fields[i]
 			value, err := fileValue(v.Field(f.index), depth+1)
 			if err != nil {
-				return nil, err
+				return nil, &inside{step{key: f.key}, err}
 			}
 			if i == s.distinct {
 				return nil, s.repeated()
@@ -2488,7 +2873,7 @@ func fileValue(v reflect.Value, depth int) (any, error) {
 		for it.Next() {
 			value, err := fileValue(it.Value(), depth+1)
 			if err != nil {
-				return nil, err
+				return nil, &inside{step{key: it.Key().String()}, err}
 			}
 			out[it.Key().String()] = value
 		}
@@ -2498,7 +2883,7 @@ func fileValue(v reflect.Value, depth int) (any, error) {
 		for i := range out {
 			value, err := fileValue(v.Index(i), depth+1)
 			if err != nil {
-				return nil, err
+				return nil, &inside{step{nth: i + 1}, err}
 			}
 			out[i] = value
 		}

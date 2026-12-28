@@ -132,18 +132,24 @@ func fuzzRules(c *fuzzTarget) error {
 	return errors.Join(refused...)
 }
 
+// fuzzRenames are keys fuzzDocuments hold that no path takes, each to a path
+var fuzzRenames = map[string]string{"old": "port", "retired": "meta", "x.y": "ratio", "sub.levle": "sub.level", "extra": "on", "quit": "hosts"}
+
 // Upgrade never panics, refuses only what does not parse, and leaves a document
 // that loads under StrictKeys and upgrades to itself; one that loaded as it was
 // keeps every value and has none reset. meta is an open table, a key in either
 // case one and one starting with x none it takes: its text the rules take stays,
-// and it gains the template's k where it held k in no spelling.
+// and it gains the template's k where it held k in no spelling. Under upgrade
+// options the document draws, what is kept stays and is kept again, and a
+// renamed key's value stands at its path unless a change there says otherwise.
 func FuzzUpgrade(f *testing.F) {
 	for _, s := range fuzzDocuments {
 		f.Add([]byte(s))
 	}
 	f.Add([]byte("[meta]\nK = \"v\"\nbad = \"x\"\nxa = \"1\"\nt = [1]\n\"a.b\" = \"2\"\n"))
-	build := func(strict bool) *Config {
-		b := NewBuilder().WithTarget(&fuzzTarget{}).WithTemplate([]byte(fuzzTemplate)).WithTypedValidator(fuzzRules).WithArgs(nil).
+	f.Add([]byte("port = 70000\nold = 81 # was\nextra = \"no\"\nquit = \"h\"\n[sub]\nlevle = \"warn\"\n[retired]\nxq = \"1\"\nK = \"w\"\n"))
+	build := func(strict bool, opts UpgradeOptions) *Config {
+		b := NewBuilder().WithTarget(&fuzzTarget{}).WithTemplate([]byte(fuzzTemplate)).WithTypedValidator(fuzzRules).WithArgs(nil).WithUpgradeOptions(opts).
 			WithOpenTable("meta", func(k string) (string, bool) { return strings.ToLower(k), !strings.HasPrefix(k, "x") })
 		if strict {
 			b.WithStrictKeys()
@@ -154,8 +160,10 @@ func FuzzUpgrade(f *testing.F) {
 		}
 		return cfg
 	}
-	cfg, strict, m := build(false), build(true), &memStore{}
+	cfg, strict, m := build(false, UpgradeOptions{}), build(true, UpgradeOptions{}), &memStore{}
+	optioned := [4]*Config{1: build(false, UpgradeOptions{KeepUnknown: true}), 2: build(false, UpgradeOptions{Renames: fuzzRenames}), 3: build(false, UpgradeOptions{KeepUnknown: true, Renames: fuzzRenames})}
 	f.Fuzz(func(t *testing.T, data []byte) {
+		fuzzUpgradeOptions(t, optioned, strict, data)
 		out, changes, err := cfg.Upgrade(data)
 		tree, syntax := toml.NewParser(data).Parse()
 		if syntax != nil {
@@ -195,4 +203,49 @@ func FuzzUpgrade(f *testing.F) {
 			t.Fatalf("%q loads as %+v and upgrades to %q, which loads as %+v, with %v", data, was, out, now, changes)
 		}
 	})
+}
+
+// fuzzUpgradeOptions upgrades data under the options its bytes draw, if any
+func fuzzUpgradeOptions(t *testing.T, optioned [4]*Config, strict *Config, data []byte) {
+	draw := 0
+	for _, b := range data {
+		draw ^= int(b)
+	}
+	c := optioned[draw&3]
+	tree, syntax := toml.NewParser(data).Parse()
+	if c == nil || syntax != nil {
+		return
+	}
+	out, changes, err := c.Upgrade(data)
+	if err != nil {
+		t.Fatalf("upgrade of %q under options %d: %v", data, draw&3, err)
+	}
+	var kept []Change
+	for _, change := range changes {
+		if change.Kind == ChangeKept {
+			kept = append(kept, change)
+		}
+	}
+	same := func(a, b Change) bool { return a.Kind == b.Kind && a.Path == b.Path } // a key not renamed is kept with a reason
+	if again, more, err := c.Upgrade(out); err != nil || !slices.EqualFunc(more, kept, same) || !bytes.Equal(again, out) {
+		t.Fatalf("under options %d %q upgrades to %q with %v, and that to %q with %v, %v", draw&3, data, out, changes, again, more, err)
+	}
+	loads := strict
+	if draw&1 != 0 {
+		loads = optioned[1]
+	}
+	if err := loads.LoadStore(holding(string(out))); err != nil || len(loads.UnknownKeys(SourceFile)) != len(kept) {
+		t.Fatalf("under options %d %q upgrades to %q, kept %v, which loads with %v and the unknown keys %q", draw&3, data, out, kept, err, loads.UnknownKeys(SourceFile))
+	}
+	upgraded, _ := toml.NewParser(out).Parse()
+	for _, change := range changes {
+		// Another change at the path, or under it, tells what became of the value
+		if change.Kind != ChangeRenamed || slices.ContainsFunc(changes, func(c Change) bool { return c != change && related(change.Path, c.Path) }) {
+			continue
+		}
+		was, _ := heldAt(tree, change.From)
+		if now, _ := heldAt(upgraded, change.Path); !reflect.DeepEqual(was, now) {
+			t.Fatalf("under options %d %q upgrades to %q with %v: %s held %v and %s holds %v", draw&3, data, out, changes, change.From, was, change.Path, now)
+		}
+	}
 }

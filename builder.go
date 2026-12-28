@@ -30,9 +30,10 @@ type Builder struct {
 	typedValidators []reflect.Value
 	open            map[string]keyNames
 
-	// What a template, discovery and a flag set alone need is reached through
-	// these, so a program that asks for none links none of it
+	// What a template, upgrade options, discovery and a flag set alone need is
+	// reached through these, so a program that asks for none links none of it
 	setTemplate func(*candidate, map[string]any, []byte) error
+	upgrade     func(*candidate) error
 	discover    func(*Builder, []string, *flagsRead) (string, []string, error)
 	readFlags   func(*flag.FlagSet) flagsRead
 	bindFlags   func(*candidate, *flagsRead, map[string]string) (func(string) string, error)
@@ -164,6 +165,11 @@ func (b *Builder) Build() (*Config, error) {
 				return err
 			}
 		}
+		if b.upgrade != nil {
+			if err := b.upgrade(next); err != nil {
+				return err
+			}
+		}
 		if found {
 			if err := next.apply(root, data, digestOf(data), store); err != nil {
 				return err
@@ -249,6 +255,14 @@ func (b *Builder) WithFile(path string) *Builder {
 // are registered: its values replace theirs
 func (b *Builder) WithTemplate(doc []byte) *Builder {
 	b.template, b.setTemplate = append([]byte{}, doc...), (*candidate).setTemplate
+	return b
+}
+
+// WithUpgradeOptions sets what an Upgrade keeps and renames, as
+// SetUpgradeOptions does, once the defaults are registered
+func (b *Builder) WithUpgradeOptions(opts UpgradeOptions) *Builder {
+	opts.Renames = maps.Clone(opts.Renames)
+	b.upgrade = func(next *candidate) error { return next.setUpgradeOptions(opts) }
 	return b
 }
 

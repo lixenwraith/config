@@ -87,32 +87,65 @@ func wrapError(kind error, detail error) error {
 	return &failure{kind: kind, err: detail}
 }
 
-// KeyError is a value refused at Path, spelled as the path is registered. Its
-// text names the path and the reason, never the value. A validator returns
-// one, or several joined, to name what it refuses: Upgrade resets those.
+// KeyError is a value refused at Path, spelled as the path is registered. Key
+// is what is refused, as UnknownKeys spells a key: Path, or an element of its
+// value. Line is the line of the document that wrote it, from 1, 0 where none
+// did. The text names Key, the line and the reason, never the value. A
+// validator returns one, or several joined, by Path: Upgrade resets those.
 type KeyError struct {
 	Path string
+	Key  string
+	Line int
 	Err  error
+	in   error // what it was made of, which it still matches: Err under its elements, or the validator's own KeyError
 }
 
 func (e *KeyError) Error() string {
-	if e.Err == nil {
-		return e.Path
+	text := e.Key
+	if text == "" {
+		text = e.Path
 	}
-	return e.Path + ": " + e.Err.Error()
+	if e.Line > 0 {
+		text += ", line " + strconv.Itoa(e.Line)
+	}
+	if e.Err == nil {
+		return text
+	}
+	return text + ": " + e.Err.Error()
 }
-func (e *KeyError) Unwrap() error { return e.Err }
+func (e *KeyError) Unwrap() error        { return e.Err }
+func (e *KeyError) Is(target error) bool { return e.in != nil && e.in == target }
+
+// reason is Err under the elements it was refused in, as a read words them
+func (e *KeyError) reason() error {
+	if in, ok := e.in.(*inside); ok {
+		return in
+	}
+	return e.Err
+}
+
+// keyError is reason, a refusal of path's value, with the elements it was
+// refused in spelled into the Key
+func keyError(path string, reason error) *KeyError {
+	key := &KeyError{Path: path, Key: path, Err: reason}
+	for at, ok := reason.(*inside); ok; at, ok = key.Err.(*inside) {
+		key.Key, key.Err, key.in = at.after(key.Key), at.err, reason
+	}
+	return key
+}
 
 func refused(path string, reason error) error {
-	return wrapError(ErrTypeMismatch, &KeyError{Path: path, Err: reason})
+	return wrapError(ErrTypeMismatch, keyError(path, reason))
 }
 
 // UnknownKeysError is a load StrictKeys refused: Keys are what Source, the file
 // or the command line, held that no registered path takes, as UnknownKeys lists
-// them. It matches ErrValidation.
+// them, and Lines the line the document wrote each on, 0 for none, nil for the
+// command line. It matches ErrValidation.
 type UnknownKeysError struct {
 	Source Source
 	Keys   []string
+	Lines  []int
 }
 
 func (e *UnknownKeysError) Error() string {
@@ -123,15 +156,23 @@ func (e *UnknownKeysError) Error() string {
 		}
 		return "--" + strings.Join(e.Keys, ", --") + ": " + noun
 	}
-	return unknownText(e.Keys)
+	return unknownText(e.Keys, e.Lines)
 }
 
 // unknownText words keys no registration takes, each quoted as toml words its
-// own unknown keys: one may hold a comma or a quote
-func unknownText(keys []string) string {
+// own unknown keys, since one may hold a comma or a quote, and with its line
+// of lines where it has one
+func unknownText(keys []string, lines []int) string {
 	quoted := make([]string, len(keys))
 	for i, key := range keys {
 		quoted[i] = strconv.Quote(key)
+		if i >= len(lines) || lines[i] <= 0 {
+			continue
+		}
+		if len(keys) == 1 {
+			return "unknown key " + quoted[0] + ", line " + strconv.Itoa(lines[0])
+		}
+		quoted[i] += " (line " + strconv.Itoa(lines[i]) + ")"
 	}
 	if len(keys) == 1 {
 		return "unknown key " + quoted[0]

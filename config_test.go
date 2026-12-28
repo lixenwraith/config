@@ -959,13 +959,13 @@ func TestASinglePathTakesOneValueOrAList(t *testing.T) {
 	}
 	// One value its element refuses is the element's refusal, and a table is no value
 	for doc, text := range map[string]string{
-		"copy = 5":            "copy: index 0: takes text",
-		"copy = { a = 1 }":    "copy: takes a list",
-		`ports = "x"`:         "ports: index 0: " + wholeInt,
-		"[keys]\ncopy = 5":    "keys: copy: index 0: takes text",
-		"keys = 5":            "keys: takes a table",
-		`tags = "a"`:          "tags: takes a list",
-		"[meta]\nm = [\"a\"]": "meta: m: takes text",
+		"copy = 5":            "copy, line 1: takes text",
+		"copy = { a = 1 }":    "copy, line 1: takes a list",
+		`ports = "x"`:         "ports, line 1: " + wholeInt,
+		"[keys]\ncopy = 5":    "keys.copy, line 2: takes text",
+		"keys = 5":            "keys, line 1: takes a table",
+		`tags = "a"`:          "tags, line 1: takes a list",
+		"[meta]\nm = [\"a\"]": "meta.m, line 2: takes text",
 	} {
 		if err := c.LoadStore(holding(doc)); !errors.Is(err, ErrTypeMismatch) || fmt.Sprint(err) != text {
 			t.Errorf("%q: %v, want %s", doc, err, text)
