@@ -113,6 +113,28 @@ func BenchmarkTake(b *testing.B) {
 	}
 }
 
+// BenchmarkLoadUpgraded is a start that upgrades as it loads: a target, the
+// shipped template and a typed validator built, a store's document that needs
+// nothing upgraded and loaded, and the struct read
+func BenchmarkLoadUpgraded(b *testing.B) {
+	store, template := &Memory{}, []byte(bench.File)
+	mustNoError(b, store.Store(template))
+	valid := func(*bench.Terminal) error { return nil }
+	b.ReportAllocs()
+	for b.Loop() {
+		cfg, err := NewBuilder().WithTarget(bench.Defaults()).WithTemplate(template).WithTypedValidator(valid).WithArgs(nil).Build()
+		if err == nil {
+			_, err = cfg.LoadUpgraded(store)
+		}
+		if err == nil {
+			_, err = cfg.AsStruct()
+		}
+		if err != nil {
+			b.Fatal(err)
+		}
+	}
+}
+
 // benchTerminal is a Config of a terminal's paths, its file loaded
 func benchTerminal(b *testing.B) (*Config, string) {
 	path := filepath.Join(b.TempDir(), "terminal.toml")
@@ -189,8 +211,9 @@ func benchOlder() []byte {
 	return []byte(strings.Replace(older, "columns = 120", "columns = \"wide\"", 1))
 }
 
-// BenchmarkDocument is the calls that edit a document's text: an upgrade, and
-// a Persist and a Save of one value set since the last
+// BenchmarkDocument is the calls that edit a document's text: an upgrade, one
+// of a document that needs none, and a Persist and a Save of one value set
+// since the last
 func BenchmarkDocument(b *testing.B) {
 	older := benchOlder()
 	b.Run("Upgrade", func(b *testing.B) {
@@ -198,6 +221,16 @@ func BenchmarkDocument(b *testing.B) {
 		b.ReportAllocs()
 		for b.Loop() {
 			if _, changes, err := cfg.Upgrade(older); err != nil || len(changes) == 0 {
+				b.Fatal(changes, err)
+			}
+		}
+	})
+	b.Run("UpgradeClean", func(b *testing.B) {
+		cfg, _ := benchTerminal(b)
+		clean := []byte(bench.File)
+		b.ReportAllocs()
+		for b.Loop() {
+			if _, changes, err := cfg.Upgrade(clean); err != nil || len(changes) != 0 {
 				b.Fatal(changes, err)
 			}
 		}
