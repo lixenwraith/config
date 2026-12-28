@@ -8,6 +8,7 @@ import (
 	"os"
 	"strings"
 	"syscall"
+	"time"
 )
 
 const openNonBlock = syscall.O_NONBLOCK
@@ -65,6 +66,16 @@ func owner(info os.FileInfo) (uid, gid uint32, ok bool) {
 		return 0, 0, false
 	}
 	return stat.Uid, stat.Gid, true
+}
+
+// changedAt is when the system last changed the file's inode: no writer sets
+// that time, so one that puts the modification time back still moves it
+func changedAt(info os.FileInfo) time.Time {
+	stat, ok := info.Sys().(*syscall.Stat_t)
+	if !ok {
+		return time.Time{}
+	}
+	return time.Unix(changeTime(stat))
 }
 
 // keepOwner gives f the owner and group of held, the file it replaces. Another

@@ -298,20 +298,31 @@ func BenchmarkRest(b *testing.B) {
 	}
 }
 
-// BenchmarkPoll is one poll of a watcher whose file is untouched
-func BenchmarkPoll(b *testing.B) {
+// benchPoll is one poll of a watcher at rest: its file untouched, its stat seen
+// to stand long enough that a poll by stat reads it only once it moved
+func benchPoll(b *testing.B, check WatchCheck) {
 	cfg, path := benchTerminal(b)
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	opts := DefaultWatchOptions()
-	opts.Debounce = 0
+	opts.Debounce, opts.Check = 0, check
 	w := &watcher{ctx: ctx, cancel: cancel, opts: normalizeWatchOptions(opts), path: path, watchers: make(map[int64]chan string), read: FileStore.read}
 	cfg.mutex.Lock()
 	cfg.watcher = w
 	cfg.mutex.Unlock()
-	b.SetBytes(int64(len(bench.File)))
+	w.checkAndReload(cfg)
+	w.since = w.seenAt.Add(-time.Hour)
+	if check == CheckContent {
+		b.SetBytes(int64(len(bench.File)))
+	}
 	b.ReportAllocs()
 	for b.Loop() {
 		w.checkAndReload(cfg)
 	}
 }
+
+// BenchmarkPoll is a poll that reads and fingerprints the file, CheckContent
+func BenchmarkPoll(b *testing.B) { benchPoll(b, CheckContent) }
+
+// BenchmarkPollStat is a poll by the file's stat, the default
+func BenchmarkPollStat(b *testing.B) { benchPoll(b, CheckStat) }

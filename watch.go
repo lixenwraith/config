@@ -11,16 +11,31 @@ import (
 	"time"
 )
 
+// WatchCheck is how a poll tells that the file changed
+type WatchCheck int
+
+const (
+	// CheckStat reads the file only when its stat moved (the file, its size, mode,
+	// owner and times), and until the watcher has seen that stat stand two seconds.
+	// An edit that keeps the size and the times (a writer that sets the modification
+	// time back where the host tells no change time, a clock set back) is seen at
+	// the file's next change.
+	CheckStat WatchCheck = iota
+	// CheckContent reads and fingerprints the file at every poll, as any other value does
+	CheckContent
+)
+
 type WatchOptions struct {
-	PollInterval      time.Duration // Minimum 100ms; each poll reads and fingerprints the file.
+	PollInterval      time.Duration // Minimum 100ms.
 	Debounce          time.Duration // Quiet interval before publishing a value or error.
 	MaxWatchers       int           // Subscriptions at once; a Watch past it gets a closed channel.
 	ReloadTimeout     time.Duration // A reload that outlasts it, its validators included, does not publish.
 	VerifyPermissions bool          // A change of the group's or others' mode bits is told as permissions_changed.
+	Check             WatchCheck    // How a poll tells a change: CheckStat when zero.
 }
 
 func DefaultWatchOptions() WatchOptions {
-	return WatchOptions{DefaultPollInterval, DefaultDebounce, DefaultMaxWatchers, DefaultReloadTimeout, true}
+	return WatchOptions{DefaultPollInterval, DefaultDebounce, DefaultMaxWatchers, DefaultReloadTimeout, true, CheckStat}
 }
 
 type watcher struct {
@@ -38,8 +53,16 @@ type watcher struct {
 	handled    string
 	timeoutKey string
 	observedAt time.Time
+	seen       os.FileInfo // the file as the last read left it, nil when that read failed
+	seenAt     time.Time   // when that read began
+	since      time.Time   // when a read first left the file so
 	read       func(FileStore, context.Context) (*fileSnapshot, error)
 }
+
+// settle is how long the watcher must have seen a stat stand before a poll rests
+// on it: an edit within the file system's timestamp grain of the last moves
+// none. The watcher's own clock times it, never a file's time set against it.
+const settle = 2 * time.Second
 
 func normalizeWatchOptions(opts WatchOptions) WatchOptions {
 	if opts.PollInterval < MinPollInterval {
@@ -175,8 +198,6 @@ func (w *watcher) checkAndReload(c *Config) {
 	if w.ctx.Err() != nil {
 		return
 	}
-	ctx, cancel := context.WithTimeout(w.ctx, w.opts.ReloadTimeout)
-	defer cancel()
 	c.mutex.RLock()
 	file, _ := fileOf(c.store)
 	generation, loaded, applied, refused := c.fileGeneration, c.document != nil, c.sum, c.refused
@@ -184,10 +205,16 @@ func (w *watcher) checkAndReload(c *Config) {
 	if file.Path != w.path {
 		return // a load moved the file source, and its commit stops this watcher
 	}
+	if w.rests() {
+		return
+	}
+	ctx, cancel := context.WithTimeout(w.ctx, w.opts.ReloadTimeout)
+	defer cancel()
 	snapshot, readErr := w.read(file, ctx)
 	key := ""
 	event := ""
 	if readErr != nil {
+		w.seen = nil
 		key = "error:" + readErr.Error()
 		switch {
 		case errors.Is(readErr, context.DeadlineExceeded):
@@ -198,6 +225,7 @@ func (w *watcher) checkAndReload(c *Config) {
 			event = EventFileDeleted // a file never applied was never there to go
 		}
 	} else {
+		w.saw(snapshot.info, ctx)
 		key = fmt.Sprintf("%x:%o", snapshot.digest, snapshot.info.Mode())
 	}
 	if key != w.observed {
@@ -297,6 +325,40 @@ func (w *watcher) checkAndReload(c *Config) {
 			w.notifyWatchers(path)
 		}
 	}
+}
+
+// saw notes the stat a read by ctx left, for a poll by stat, and that the watcher
+// first sees it now when it is not the one before. The read began as its context
+// was made, which costs no reading of the clock.
+func (w *watcher) saw(info os.FileInfo, ctx context.Context) {
+	if w.opts.Check != CheckStat {
+		return
+	}
+	if w.seen == nil || !unmoved(w.seen, info) {
+		w.since = time.Now()
+	}
+	deadline, _ := ctx.Deadline()
+	w.seen, w.seenAt = info, deadline.Add(-w.opts.ReloadTimeout)
+}
+
+// rests reports a poll by stat with nothing to read: what was observed is handled,
+// which leaves no debounce and no retry owed, and the file is the one last read,
+// its stat unmoved since the watcher first saw it, settle or more before that read
+func (w *watcher) rests() bool {
+	if w.opts.Check != CheckStat || w.seen == nil || w.observed != w.handled || w.seenAt.Sub(w.since) < settle {
+		return false
+	}
+	now, err := os.Stat(w.path)
+	return err == nil && unmoved(w.seen, now)
+}
+
+// unmoved says now is the file seen with nothing its stat tells changed: the
+// file itself, its size, mode and modification time, and what the host adds
+func unmoved(seen, now os.FileInfo) bool {
+	owned, group, _ := owner(seen)
+	by, of, _ := owner(now)
+	return seen.Size() == now.Size() && seen.Mode() == now.Mode() && seen.ModTime().Equal(now.ModTime()) &&
+		owned == by && group == of && changedAt(seen).Equal(changedAt(now)) && os.SameFile(seen, now)
 }
 
 // lineBreaks are what ends a line in a terminal or a log, each made "; "

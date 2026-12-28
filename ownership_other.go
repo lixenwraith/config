@@ -6,6 +6,7 @@ import (
 	"errors"
 	"io/fs"
 	"os"
+	"time"
 )
 
 const (
@@ -27,7 +28,9 @@ func checkPerm(_, refuse fs.FileMode) error {
 	return nil
 }
 
-// A host that tells no owner keeps none, and says what it refuses when written to
+// A host that tells no owner keeps none, tells no time an inode changed, and
+// says what it refuses when written to
 func owner(os.FileInfo) (uid, gid uint32, ok bool) { return 0, 0, false }
+func changedAt(os.FileInfo) time.Time              { return time.Time{} }
 func keepOwner(*os.File, os.FileInfo) error        { return nil }
 func dirWritable(string) error                     { return nil }
