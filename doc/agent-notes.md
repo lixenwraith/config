@@ -78,9 +78,34 @@ What earlier agents learned that neither `AGENTS.md` nor the docs state.
   through `encoding.BinaryUnmarshaler` and `fmt.Stringer`, which the linker keeps
   for a program that has the type. Check with `go tool nm` on the probes.
 - An item's `currentValue` is set by whatever writes the item (`put`, `set`,
-  `register`, `merge`, a struct's staging, `Reset`, `alone`), and `rank` sets all
-  after a change of precedence: a new writer that skips it publishes a stale
-  value. A state's `tables` and `marks` are copied on a candidate's first write.
+  `register`, `merge`, a struct's staging, `Reset`, `alone`, `setMark`), and
+  `rank` sets all after a change of precedence: a new writer that skips it
+  publishes a stale value, and one that takes `item.first` alone publishes a
+  table marked overlay as its top source's keys (`effective`, `rank` and
+  `admission.replace` lay it over). A state's `tables` and `marks` are copied on
+  a candidate's first write.
+- `admitValue`, `typedValue` and `converted` are the state's because they read
+  the path's marks: a judgment that decodes a held value by another route
+  refuses a marked path's one value. A typed read wraps by `oneList` first.
+  `GetTyped`'s decode of what is no scalar asks `Config.marked`, an atomic that
+  mirrors the state's single marks, so its scalar read pays nothing: a new
+  writer of marks goes through `candidate.mark`, or the flag misses it.
+- A place travels up from the decoder as `inside` (a key or an index), never
+  as text; `keyError` spells it into `KeyError.Key` and keeps the chain, which
+  Upgrade reads for an open table's key and for `Change.Err`, whose text must
+  not move. A read's error is the chain's own text. A KeyError a load makes
+  itself gets its line in place; a validator's is copied, since a validator may
+  return one value from every call and callers match it with `errors.Is`.
+- What a func value is handed is the heap's: escape analysis does not follow an
+  indirect call, and results by value are heavy at the call. An option's code
+  that needs working state gets one struct that only its own branch allocates.
+  Config stands at the edge of its allocation class: one field more anywhere
+  moves the bytes of every Build by 32, so a new field needs a byte freed.
+- A row of a few tens of nanoseconds moves with the layout alone: the same
+  source shifted by 32, 64 and 96 bytes of padding functions read
+  Read/GetTyped/duration 73 to 79 ns. A move inside that band is no finding:
+  compare the means of shifted builds, or read the function's code
+  (`go tool objdump -s`).
 - A load's own tree is held uncopied (`admitValue` with copies false), so no
   reader may hand a held container out and nothing may write one; a held text
   keeps the block of up to 1 KB toml cut it from.
@@ -94,4 +119,7 @@ What earlier agents learned that neither `AGENTS.md` nor the docs state.
   every result and error text must agree; mutations of the new copy prove it
   sees. It found what the tests did not: a struct copied as one block carrying
   its `toml:"-"` fields. Run as root it must keep generated file names inside
-  its own directory: a climbing name once wrote under `/etc`.
+  its own directory: a climbing name once wrote under `/etc`. Since refusals
+  name elements and lines, its texts are compared as v0.8.1 worded them (an
+  element back as `index n: ` and `key: `, lines off), and a declaration a
+  version adds must be let through its pin of the exported names.

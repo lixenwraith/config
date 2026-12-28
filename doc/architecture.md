@@ -4,9 +4,10 @@
 
 A Config's state is its items (per path a default, the sources' values and the
 effective value picked by precedence), the tables the paths lie in, the marks of
-the few paths that are required or have a variable of their own, the load
+the few paths that are required, have a variable of their own, take one value
+for a list or are laid over their default, the load
 options, the file source's store, document and fingerprint, the template with
-the keys it sets, and the unknown-key lists. It is published whole and copied on
+the keys it sets, the upgrade options, and the unknown-key lists. It is published whole and copied on
 write: a published items map, and each item's array of source values, is never
 written again.
 
@@ -68,6 +69,8 @@ subscriber or per reload.
 Document edits (Upgrade, Persist, Save) go through toml's Document, which
 reparses the text per edit: an edit budget bounds the work. An upgrade of a
 document that already holds every key the template sets cuts and fills nothing.
+A refusal's line is asked only when the error is built: the document's bytes
+are parsed again as a toml Document then, so a load that passes parses once.
 The codec owns syntax and layout; config owns sources, precedence, publication
 and stores. File discovery is a step of Build, before the reads.
 
@@ -85,7 +88,8 @@ pay, and the rule that replaced each:
   typed validator decode from the items directly.
 - A load walked its document several times and copied the tree it had parsed.
   It now reads the file in one sized read, walks the tree once and keeps it.
-- Code only an option needs (discovery, a flag set, a template) was linked into
+- Code only an option needs (discovery, a flag set, a template, an upgrade's
+  renames and kept keys) was linked into
   every program. `Build` reaches it through a func value the option sets, so the
   linker drops it where the option is not used; `net/url` is told by its type's
   name and read by its own methods, and is not imported.

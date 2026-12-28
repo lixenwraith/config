@@ -11,7 +11,8 @@ then `Set` and `Persist` for what the program changes.
 ## Template
 
 `SetTemplate(doc)`, Builder `WithTemplate(doc)`: a TOML document the program
-ships. Each value becomes its path's default, of the path's TOML type; a key no
+ships. Each value becomes its path's default, of the path's TOML type (one value
+at a path marked [single](access.md#marks) the list of that one); a key no
 registration takes is an error, being the program's own mistake. The document is
 kept: a file not there yet starts as it, and Upgrade fills missing keys from it,
 comments included. An empty doc takes the template away, the defaults staying.
@@ -37,8 +38,9 @@ nothing and changes no source.
   the template has it, with its comments. A table held by one registered path (a
   map) is the document's whole value and is not filled, but an open table's; an
   array of tables never is.
-- Changes are ordered dropped, reset, added. The result loads, and upgrading it
-  again changes nothing. A document that does not parse is `ErrDecode`.
+- Changes are ordered renamed, kept, dropped, reset, added. The result loads,
+  and upgrading it again changes nothing but to tell the same keys kept. A
+  document that does not parse is `ErrDecode`.
 - The keys a round drops or resets go in one edit, two parses of the text
   whatever their number; a round resets what the types refuse, the first in
   path order, then what the validators name. Past the edit budget below Upgrade
@@ -51,10 +53,45 @@ nothing; with no change, or a store that holds nothing, nothing is stored, thoug
 a `FileStore`'s directory is made for its lock. A watcher reloads a file as
 written, never upgraded.
 
+### Upgrade options
+
+`SetUpgradeOptions(opts)`, Builder `WithUpgradeOptions(opts)`: what Upgrade,
+WriteUpgrade and LoadUpgraded do beside. The zero value is none of it, a later
+call replaces the options whole, and a clone keeps them.
+
+- `KeepUnknown`: a key no registration takes stays where it is, with its
+  comments, and is told as `ChangeKept`, in `UnknownKeys`' order; a load of
+  the result lists it there. A value its path refuses is still reset, and a
+  key that goes with a list or a map reset whole is not told kept. Beside
+  `StrictKeys` it contradicts itself: whichever is set second is refused
+  (`ErrNotConfigured`).
+- `Renames` maps a key the document may still hold to the registered path
+  that took its place. A document that sets the key and not the path has the
+  key renamed where it stands, its value's spelling and its comments kept:
+  `ChangeRenamed`, `Path` the path and `From` the key. This comes before the
+  drop, the judgment and the fill, so the value is judged as the path's and
+  may be reset. A value where the path's table belongs is reset first.
+  - A document that sets both keeps the path, and the key is one no
+    registration takes: dropped, or kept under `KeepUnknown`, where it takes
+    the path's place in the same Upgrade if the path's own value is reset.
+  - A key that moves out of a table leaves the table standing, which is then
+    dropped, or kept, as any key no path takes.
+  - A `[table]` bound for a table the document writes inline is not renamed:
+    toml adds no header there. The key is then one no registration takes, and
+    the change that tells what became of it carries the reason in `Err`.
+- A rename is checked when the options are set, at Build too: its path is
+  registered (`ErrPathNotRegistered`); its key is a path that is not
+  registered, lies under none, holds none and is renamed to no other
+  (`ErrInvalidPath`). One refused sets nothing.
+- A rename is charged, of the edit budget, two parses of the text and one for
+  each key under the renamed key.
+
 ### Open tables
 
 `WithOpenTable(path, key)` marks a map an open table, upgraded key by key. Its
-effective value stays the document's whole table.
+effective value stays the document's whole table. A table also marked
+[overlay](access.md#marks) is laid over its default by its keys as spelled: the
+key function is not asked there.
 
 - `key(k)` names the key the spelling k stands for, so two spellings are one, and
   returns false for a key the table does not take; nil takes each as spelled. A
@@ -79,8 +116,14 @@ effective value stays the document's whole table.
   the store's document gets each owed path set to its runtime value, a value that
   already reads the same left as written. A store that holds nothing starts as
   the template, else as the values alone.
+- A table marked [overlay](access.md#marks) is written as the document's own
+  keys with the runtime's laid over them, never the default's, so a start from
+  the store reads the same table.
+- One value the file wrote at a path marked [single](access.md#marks) stays as
+  written while it reads the same; a value that must be written is a list.
 - The document's values over the defaults must pass the types and the validators,
-  or nothing is stored and the error returns. Persist therefore fails over a file
+  or nothing is stored and the error returns, a refusal telling the line the
+  store's own document writes its key on. Persist therefore fails over a file
   whose own values are refused, until the file is mended (`WriteUpgrade`).
 - On success each written path whose runtime value did not move meanwhile is no
   longer owed; on failure all stay owed, and the next call retries them whole.

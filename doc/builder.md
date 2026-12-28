@@ -5,13 +5,17 @@ Use it from one goroutine; a second Build on one builder is an error.
 
 - Schema
   - `WithTarget(&value)`: the struct Build fills and `AsStruct` copies; its values
-    are the defaults
+    are the defaults. A field's tags `single:"true"` and `overlay:"true"`
+    [mark](access.md#marks) its path; on a type that takes none the struct is
+    refused
   - `WithDefaults(value)`: defaults in place of the target's values, of the same
     struct type
   - `WithPrefix("section")`: puts the registered paths, and the target's section,
     under a prefix
   - `WithTemplate(doc)`: a TOML [template](document.md) whose values replace the
     struct's defaults
+  - `WithUpgradeOptions(opts)`: what an Upgrade keeps and renames
+    ([documents](document.md#upgrade-options)), set once the schema is registered
   - `WithOpenTable(path, key)`: a map, registered now or later, that `Upgrade`
     judges and fills [key by key](document.md#open-tables); another type at the
     path is a Build or registration error

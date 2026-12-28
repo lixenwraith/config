@@ -39,10 +39,41 @@ state kept ([validation](validator.md)).
   recompute every value; a name that is no source is an error. `NewWithOptions`,
   having no error to return, panics on one.
 - `Register`, `RegisterStruct`, `RegisterRequired`, `RegisterWithEnv`,
-  `Unregister`: the schema. A path registered after a load does not receive what
-  that load held until the next one.
+  `Unregister`, `SetSingle`, `SetOverlay`: the schema and its [marks](#marks). A
+  path registered after a load does not receive what that load held until the
+  next one.
 - An accepted runtime value is owed to the store until `Persist` writes it.
   `Clone()` copies paths, values, options and validators, and owes nothing.
+
+## Marks
+
+A mark changes how one registered path takes or gives its value. A struct
+field's tag sets it, or the call for a path registered without a struct. Both
+refuse a type that does not take the mark (`ErrTypeMismatch`), the call a path
+that is not registered too (`ErrPathNotRegistered`), and mark nothing where one
+is refused. A mark stays until a registration gives its path a type that does
+not take it; `RegisterStruct` over a path sets its marks to the field's tags.
+
+- `single:"true"`, `SetSingle(paths...)`, on a list (a slice or an array, not a
+  `net.IP`) or a map of lists: one value reads as the list of that one, in a
+  file, a template and a store's document as in a `Set`, at the path or at a
+  key of the map. `copy = "ctrl+c"` reads as `copy = ["ctrl+c"]`.
+  - A source keeps the value as written, which `Get`, `GetSource` and
+    `GetSources` give. `Scan`, `ScanSource`, `AsStruct`, a typed validator and
+    `GetTyped` of a type that is no scalar give the list, `ExportEnv` its text.
+    A default is the path's type: one value given for it is held as the list.
+  - A table is no value there (`copy: takes a list`), and a path not marked
+    refuses one value as before.
+- `overlay:"true"`, `SetOverlay(paths...)`, on a map with string keys: the
+  effective value is the default's keys with each source's laid over them, the
+  lowest in precedence first, a key's value taken whole. A map not marked is
+  its highest source's alone.
+  - Every reader of the effective value sees that table (`Get`, `GetTyped`,
+    `Scan`, `AsStruct`, the validators, `Dump`, `Save`). `GetSource` and
+    `GetSources` give each source its own keys, `SourceOf` the highest source
+    that holds any.
+  - No source takes a key away: an empty value is the program's to read as none.
+- Both on a map of lists: each key's value is one value or a list.
 
 ## Conversion
 

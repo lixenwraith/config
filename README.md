@@ -53,7 +53,9 @@ port = 8080
 ## Rules
 
 - Sources: a path's value comes from the first source that holds one, by default
-  runtime > command line > environment > file > default. `Set` writes the runtime
+  runtime > command line > environment > file > default; a map marked `overlay`
+  is its default's keys with each source's laid over them
+  ([marks](doc/access.md#marks)). `Set` writes the runtime
   source, which no load replaces. `LoadFile`, `LoadEnv` and `LoadCLI` replace
   their whole source: a key, variable or flag that is gone takes its override away.
 - Publication: every change is checked whole before readers see it, each value
@@ -74,8 +76,9 @@ port = 8080
 - Only TOML documents and `toml` tags. Paths are dot-separated TOML bare keys, at
   most 128 deep; a numeric segment and overlapping registrations (`server` beside
   `server.port`) are refused. Embedded fields are not promoted. `RegisterStruct`
-  refuses a tag holding a dot, a type that contains itself, and a field whose
-  struct type has no exported field unless it is tagged `toml:"-"`.
+  refuses a tag holding a dot, a type that contains itself, a `single` or
+  `overlay` tag on a type that takes none, and a field whose struct type has no
+  exported field unless it is tagged `toml:"-"`.
 - A value converts to its path's default type or is refused at its path:
   overflow, negative unsigned input, fractional integers, non-finite floats and
   integer-to-float precision loss fail, while float64 to float32 may round within
@@ -84,7 +87,8 @@ port = 8080
 - Strings take decimal numbers, booleans, durations, RFC 3339 times, IP addresses,
   CIDR networks and URLs. For a list path, environment and command-line text
   splits at commas, a string from `Set` or `ScanMap` is one element, and a file's
-  string is refused: a file writes a list. There are no decode hooks and no
+  string is refused: a file writes a list, unless the path is marked `single`,
+  where one value is the list of that one. There are no decode hooks and no
   `encoding.TextUnmarshaler` calls.
 - A conversion error names the path, never the value; a text an error does echo
   is quoted, its control runes escaped. Untyped nil defaults leave the type open;
@@ -135,12 +139,23 @@ Set                      2.2 us      5,352         7
 a Config at rest                    14,513
 ```
 
-A stripped binary grows by 553 KB over one that decodes the file by toml alone,
-by 336 KB where the program links `net`, `flag`, `regexp` and `context` anyway.
-Nothing of config's own runs before `main`.
+A stripped binary grows by 594 KB over one that decodes the file by toml alone,
+by 381 KB where the program links `net`, `flag`, `regexp` and `context` anyway.
+Nothing of config's own runs before `main`. A watcher's poll of a file at rest
+is one stat.
 
 ## Moving from v0.8.1
 
+- A refusal names what it refuses and where: `KeyError` gains `Key`, the
+  element as `UnknownKeys` spells one, and `Line`, and `UnknownKeysError` gains
+  `Lines`. A document's refusal reads `config file "app.toml": hosts[1].name,
+  line 9: takes text`, where v0.8.1 read `hosts: index 1: name: takes text`.
+  `KeyError.Path` is the registered path as before: match by kind and by
+  `Path`, never by text.
+- The watcher tells a change by the file's stat by default (`CheckStat`): a file
+  at rest is not read. `WatchOptions.Check = CheckContent` reads and
+  fingerprints it at every poll, as v0.8.1 did
+  ([live reconfiguration](doc/reconfiguration.md)).
 - An upgrade of a document that already holds every key the template sets cuts
   and fills nothing: a template toml cannot cut no longer fails such an upgrade,
   and an open table's key function is not called there for the template's keys.
@@ -150,7 +165,13 @@ Nothing of config's own runs before `main`.
   where v0.8.1 named any.
 - A document is told changed by a 128-bit fingerprint keyed per process, no
   longer by its SHA-256.
-- toml v0.14.0.
+- A store call asks the system who it runs as once, where each check asked.
+- New: the marks `single` and `overlay` (`SetSingle`, `SetOverlay` and the field
+  tags of those names, [marks](doc/access.md#marks)); `UpgradeOptions`, by
+  which an upgrade keeps the keys it does not know and renames an old key to
+  the path that took its place ([documents](doc/document.md#upgrade-options)),
+  with `ChangeKept`, `ChangeRenamed` and `Change.From`; `WatchCheck`.
+- toml v0.15.0.
 
 ## Moving from v0.5.0
 

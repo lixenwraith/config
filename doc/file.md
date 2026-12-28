@@ -9,7 +9,8 @@ The file source is one TOML document, held by a `Store`. `LoadFile(path)` is
   an unknown key under strict keys, a required path or a validator's refusal, and
   a failed read all leave the prior values, document and store.
 - Only registered paths are applied; a registered map takes a whole table, less
-  the keys an [open table](document.md#open-tables) does not take. A value
+  the keys an [open table](document.md#open-tables) does not take, which lies
+  over its default where the map is marked [overlay](access.md#marks). A value
   where registered paths need a table is refused at that key (`server: takes a
   table`). A key the document lacks takes the file's value away, exposing the next
   source.
@@ -112,6 +113,11 @@ reader and writer.
   the system's advisory directory lock on Linux, macOS and the BSDs: it holds
   between processes that update through config. Elsewhere, and on a file system
   without it, an update goes on unlocked, guarded within the process alone.
+- A call asks the system who it runs as once, at its first check of an owner,
+  and judges every directory, link and file of that call as that user. Nothing
+  is kept for the next call: a program that drops privileges is judged as what
+  it has become. An `Update` is three such calls: its lock, its load and its
+  store.
 
 ## Security options
 

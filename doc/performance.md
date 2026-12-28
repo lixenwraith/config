@@ -15,7 +15,12 @@ compare v0.9.0 on toml v0.14.0 with v0.8.1 on toml v0.13.0.
   at rest.
 - The readings below are of linux/amd64 and Go 1.27 on one pinned core: medians
   of five rounds rotated among v0.8.1, a second copy of v0.8.1 and v0.9.0. The
-  two copies of v0.8.1 read 0.5% apart at the median, 1.8% at most.
+  two copies of v0.8.1 read 0.5% apart at the median, 1.8% at most. The times
+  were taken before the release's last additions (the marks, a refusal's place,
+  the upgrade options, the watcher's check); taken again on the final tree in
+  eight rounds on a noisier machine, the bytes and allocations are those below
+  and each time, set against v0.8.1's in the same rounds, is within 4% of the
+  table's ratio or under it.
 
 ## Time, bytes and allocations
 
@@ -32,7 +37,7 @@ Build/terminal/env            223 us     90,224     953     36.8 us     16,216  
 Build/terminal/args           182 us     64,288     676     21.6 us     11,384     147
 Build/paths=10/none          32.2 us     18,384     199      6.2 us      4,376      48
 Build/paths=10/file          65.9 us     30,832     425     20.8 us     10,102      95
-Build/paths=10/env           51.9 us     30,104     326     18.5 us      9,976      78
+Build/paths=10/env           51.9 us     30,104     326     18.5 us      9,336      78
 Build/paths=10/args          38.5 us     20,928     254      8.5 us      5,384      63
 Build/paths=40/none           162 us     70,536     619     18.1 us     11,320     141
 Build/paths=40/file           280 us    114,560   1,419     56.5 us     25,772     268
@@ -61,15 +66,17 @@ Set                           5.8 us      6,488      20      2.2 us      5,352  
 LoadFile/1KB                  138 us     57,312     927     46.5 us     21,880     143
 LoadFile/64KB                2.98 ms  1,294,909  26,720      822 us    396,784   1,528
 LoadFile/1MiB                51.9 ms 20,264,686 408,501     14.4 ms  5,967,380  21,907
-Document/Upgrade              875 us    418,752   6,158      335 us    195,881   1,203
+Document/Upgrade              875 us    418,752   6,158      335 us    195,802   1,193
 Document/UpgradeClean         460 us    209,224   3,229     53.3 us     34,480     143
-Document/WriteUpgrade         886 us    422,080   6,161      338 us    199,211   1,206
+Document/WriteUpgrade         886 us    422,080   6,161      338 us    199,132   1,196
 Document/Persist              253 us    127,424   1,720     82.9 us     56,328     289
 Document/Save                 937 us    189,901   3,089      579 us     63,874     554
 Poll                          8.0 us      3,556      22      5.7 us      2,252      16
+PollStat                           -          -       -      730 ns        272       2
 ```
 
-`Take` is a start with no Builder: `New`, `RegisterStruct`, `LoadStore`, a `Scan`
+`Poll` is a poll that reads (`CheckContent`), `PollStat` the default poll of a
+file at rest. `Take` is a start with no Builder: `New`, `RegisterStruct`, `LoadStore`, a `Scan`
 into a map and `UnknownKeys`. `LoadUpgraded` is a Build with a template and a
 typed validator, then `LoadUpgraded` of a document that needs nothing and
 `AsStruct`. `Document/Save` is two syncs to disk, which no cut touches.
@@ -112,21 +119,23 @@ Stripped, bytes, the probes of `internal/bench/probe`:
 ```
                                           v0.8.1      v0.9.0
 a program that reads the file          1,597,600   1,597,600
-and decodes it by toml                 1,781,920   1,790,112
-and builds a Config of it              2,568,352   2,343,072
-config over toml                         786,432     552,960
+and decodes it by toml                 1,781,920   1,794,208
+and builds a Config of it              2,568,352   2,388,128
+config over toml                         786,432     593,920
 config over toml, in a program that
-links net, flag, regexp and context      561,152     335,872
+links net, flag, regexp and context      561,152     380,928
 ```
 
-What the 553 KB are: 217 KB is `net`, `flag` and `context`, which the last row's
+What the 594 KB are: 213 KB is `net`, `flag` and `context`, which the last row's
 program links anyway and config's exported names bind it to ([to do](todo.md)).
-Of the rest, by the symbols the linker keeps: config's own code 123 KB (104 KB in
-v0.8.1: the typed paths that make a read allocate nothing), and what it reaches
-of `time`, `runtime`, `slices`, `reflect` and the linker's type data. SHA-256
-and the packages under it (152 KB) and `net/url` (20 KB) are no longer linked;
+Of the rest, by the symbols the linker keeps: config's own code (the typed paths
+that make a read allocate nothing, and 8 KB for the marks, which a struct's
+tags reach), toml's Document, which a refusal's line parses (37 KB, linked by
+every program that loads a file, [to do](todo.md)), and what config reaches of
+`time`, `runtime`, `slices`, `reflect` and the linker's type data. SHA-256 and
+the packages under it (152 KB) and `net/url` (20 KB) are no longer linked;
 discovery, a flag set's code and the template's (78 KB with what only they
-reached) are linked only by a program that uses them.
+reached) and an upgrade's options are linked only by a program that uses them.
 
 ## Before main
 
@@ -148,12 +157,14 @@ a DNS table: 46 allocations), `flag` (2) and `context` (1). `regexp`, which the
 ```
                      v0.8.1   v0.9.0
 LoadFile, LoadStore       9        7    a sized read and one for its end, where four were made
-FileStore.Store          34       34
-Persist, Save            64       62
+FileStore.Store          34       31
+Persist, Save            64       56
 ```
 
-A `Store` asks the effective user four times and a `Persist` eight, once per
-check of an owner; the lock, the pinned directory, the temporary file, the two
+A store call asks the system who it runs as once: v0.8.1 asked at every check
+of an owner, once a name on the path for root and twice for another user (4
+times a `Store` and 8 a `Persist` here, 20 and 40 as another user on a path
+nine names deep). The lock, the pinned directory, the temporary file, the two
 syncs and the rename are the rest.
 
 ## The watcher at rest
@@ -162,36 +173,31 @@ A minute of the default one-second poll over an untouched 1 KB file, beside a
 process that does nothing:
 
 ```
-                 CPU       wake-ups   bytes read      calls to read
-v0.8.1       13.5 ms          267       61,255            294
-v0.9.0       12.7 ms          268       61,284            182
-idle          0.1 ms            4           97              3
+                        CPU     wake-ups   bytes read   calls to read
+v0.8.1              13.5 ms        267        61,255         294
+v0.9.0, by content  12.7 ms        268        61,284         182
+v0.9.0, by stat      6.0 ms        191         3,259          47
+idle                 0.1 ms          4            97           3
 ```
 
-A poll is a stat, an open, two fstats, a read of the whole file and one for its
-end, a close and a fingerprint of the bytes: 5.7 us and 16 allocations (v0.8.1:
-8.0 us and 22).
-Three ways would make a poll cost next to nothing while the file is untouched.
-None is built: each changes what the watcher sees.
-
-- A stat that gates the read: no open, read or fingerprint while the file's
-  device, inode, size, mode and times are as at the last read. It no longer
-  sees an edit that keeps the size and lands within the file system's
-  timestamp grain of the last read, nor one whose writer restores the times; a
-  full read every so many polls bounds the miss.
-- The system's change notifications: no wake-up at rest. They are not sent on
-  network and some overlay file systems, a replacement by rename needs the
-  directory watched, and each host has its own interface and limits, so a
-  slower poll stays beneath them.
-- An interval that backs off while nothing changes: everything is seen, later,
-  by up to the longest interval.
+A poll by content (`CheckContent`) is a stat, an open, two fstats, a read of the
+whole file and one for its end, a close and a fingerprint of the bytes: 5.7 us
+and 16 allocations (v0.8.1: 8.0 us and 22). A poll by stat (`CheckStat`, the
+default) of a file at rest is the stat alone: 0.7 us and the two allocations
+`os.Stat` makes. The watcher reads a file it has not yet seen stand for two
+seconds, which is the 3 KB above: three reads after its start. What is left of
+the CPU is the sixty wake-ups themselves, which only the system's change
+notifications would spare ([to do](todo.md)); what a poll by stat no longer sees
+is in [live reconfiguration](reconfiguration.md).
 
 ## Each cut and the rows it moved
 
-One commit a cut, in order. Of twenty rows, those a cut moved by more than 7% in
-time or 5% in allocations: time, bytes and allocations before, then after.
-Medians of three rounds rotated among the commits on one pinned core. `binary`
-is config's probe over toml's, stripped.
+One commit a cut, in order, up to the last of them: what the release adds after
+(the marks, a refusal's place, the upgrade options, the watcher's check) is in
+the sections above. Of twenty rows, those a cut moved by more than 7% in time or
+5% in allocations: time, bytes and allocations before, then after. Medians of
+three rounds rotated among the commits on one pinned core. `binary` is config's
+probe over toml's, stripped.
 
 ```
 file: a document's fingerprint keyed in process, no crypto linked
@@ -331,14 +337,15 @@ built on v0.8.1 and on v0.9.0, medians of 400 starts:
 
 ```
                                                    before config    v0.8.1    v0.9.0
-a nested terminal, exec to first frame, 14 keys         3.79 ms    4.29 ms   3.88 ms
-  a file of every key                                   5.10 ms    6.01 ms   4.91 ms
-  its settings read alone, 14 keys                       124 us     368 us    161 us
-  its stripped binary, bytes                          5,161,120  5,996,704  5,853,344
-a file manager, exec to exit, a check of its file                  14.04 ms  12.27 ms
-  a file refused at the end of the read                             6.40 ms   5.30 ms
-  its stripped binary, bytes                                     27,054,240 27,115,680
+a nested terminal, exec to first frame, 14 keys         3.74 ms    4.22 ms   3.88 ms
+  a file of every key                                   4.19 ms    4.80 ms   4.22 ms
+  its settings read alone, 14 keys                       124 us     365 us    144 us
+  its stripped binary, bytes                          5,161,120  5,996,704  5,890,208
+a file manager, exec to exit, a check of its file                  14.45 ms  12.77 ms
+  a file refused at the end of the read                             6.78 ms   5.66 ms
+  its stripped binary, bytes                                     27,054,240 27,164,832
 ```
 
-The second program links SHA-256, `net/url` and the rest whatever config
-imports, so it gains no bytes and carries config's larger typed paths.
+The second program links SHA-256, `net/url` and toml's Document whatever config
+imports, so it gains no bytes and carries config's larger typed paths. Both
+pin refusal texts in tests of their own, which a refusal's line now moves.
