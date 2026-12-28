@@ -1,7 +1,7 @@
 # Performance
 
 What config costs a program, and what is left of each cost and why. The figures
-compare v0.9.0 on toml v0.14.0 with v0.8.1 on toml v0.13.0.
+compare v0.9.1 on toml v0.16.0 with v0.8.1 on toml v0.13.0.
 
 ## How it is measured
 
@@ -14,7 +14,7 @@ compare v0.9.0 on toml v0.14.0 with v0.8.1 on toml v0.13.0.
   what runs before `main`, a start, a store's system calls and a watcher's minute
   at rest.
 - The readings below are of linux/amd64 and Go 1.27 on one pinned core: medians
-  of five rounds rotated among v0.8.1, a second copy of v0.8.1 and v0.9.0. The
+  of five rounds rotated among v0.8.1, a second copy of v0.8.1 and v0.9.1. The
   two copies of v0.8.1 read 0.5% apart at the median, 1.8% at most. The times
   were taken before the release's last additions (the marks, a refusal's place,
   the upgrade options, the watcher's check); taken again on the final tree in
@@ -25,7 +25,7 @@ compare v0.9.0 on toml v0.14.0 with v0.8.1 on toml v0.13.0.
 ## Time, bytes and allocations
 
 ```
-                              v0.8.1      bytes  allocs      v0.9.0      bytes  allocs
+                              v0.8.1      bytes  allocs      v0.9.1      bytes  allocs
 Toml/terminal                32.8 us     10,168     202     23.5 us     10,024     105
 Toml/paths=10                10.7 us      3,728      48      8.6 us      3,712      33
 Toml/paths=40                30.0 us     10,072     162     21.9 us      9,944      98
@@ -117,22 +117,23 @@ collector's write barrier 9%.
 Stripped, bytes, the probes of `internal/bench/probe`:
 
 ```
-                                          v0.8.1      v0.9.0
+                                          v0.8.1      v0.9.1
 a program that reads the file          1,597,600   1,597,600
 and decodes it by toml                 1,781,920   1,794,208
-and builds a Config of it              2,568,352   2,388,128
-config over toml                         786,432     593,920
+and builds a Config of it              2,568,352   2,379,936
+config over toml                         786,432     585,728
 config over toml, in a program that
-links net, flag, regexp and context      561,152     380,928
+links net, flag, regexp and context      561,152     372,736
 ```
 
-What the 594 KB are: 213 KB is `net`, `flag` and `context`, which the last row's
+What the 586 KB are: 213 KB is `net`, `flag` and `context`, which the last row's
 program links anyway and config's exported names bind it to ([to do](todo.md)).
 Of the rest, by the symbols the linker keeps: config's own code (the typed paths
-that make a read allocate nothing, and 8 KB for the marks, which a struct's
-tags reach), toml's Document, which a refusal's line parses (37 KB, linked by
-every program that loads a file, [to do](todo.md)), and what config reaches of
-`time`, `runtime`, `slices`, `reflect` and the linker's type data. SHA-256 and
+that make a read allocate nothing; 8 KB for the marks, which a struct's tags
+reach; 24 KB for a refusal's element and line, toml's line finder with it, which
+lexes a document's bytes only when an error is built and needs none of toml's
+Document), and what config reaches of `time`, `runtime`, `slices`, `reflect`
+and the linker's type data. SHA-256 and
 the packages under it (152 KB) and `net/url` (20 KB) are no longer linked;
 discovery, a flag set's code and the template's (78 KB with what only they
 reached) and an upgrade's options are linked only by a program that uses them.
@@ -140,7 +141,7 @@ reached) and an upgrade's options are linked only by a program that uses them.
 ## Before main
 
 ```
-                                  v0.8.1              v0.9.0
+                                  v0.8.1              v0.9.1
 packages initialized                  38                  25      (toml's probe: 15)
 allocations, bytes          110   10,584 B       74   8,008 B     (toml's probe: 23, 4,952 B)
 config's own                 20    1,136 B        0       0 B
@@ -155,7 +156,7 @@ a DNS table: 46 allocations), `flag` (2) and `context` (1). `regexp`, which the
 ## A store's system calls
 
 ```
-                     v0.8.1   v0.9.0
+                     v0.8.1   v0.9.1
 LoadFile, LoadStore       9        7    a sized read and one for its end, where four were made
 FileStore.Store          34       31
 Persist, Save            64       56
@@ -175,8 +176,8 @@ process that does nothing:
 ```
                         CPU     wake-ups   bytes read   calls to read
 v0.8.1              13.5 ms        267        61,255         294
-v0.9.0, by content  12.7 ms        268        61,284         182
-v0.9.0, by stat      6.0 ms        191         3,259          47
+v0.9.1, by content  12.7 ms        268        61,284         182
+v0.9.1, by stat      6.0 ms        191         3,259          47
 idle                 0.1 ms          4            97           3
 ```
 
@@ -333,17 +334,17 @@ value: a URL told by name, read by its methods: no net/url linked
 ## Two programs
 
 Read-only checks of two programs that take their settings through config,
-built on v0.8.1 and on v0.9.0, medians of 400 starts:
+built on v0.8.1 and on v0.9.1, medians of 400 starts:
 
 ```
-                                                   before config    v0.8.1    v0.9.0
+                                                   before config    v0.8.1    v0.9.1
 a nested terminal, exec to first frame, 14 keys         3.74 ms    4.22 ms   3.88 ms
   a file of every key                                   4.19 ms    4.80 ms   4.22 ms
   its settings read alone, 14 keys                       124 us     365 us    144 us
   its stripped binary, bytes                          5,161,120  5,996,704  5,890,208
 a file manager, exec to exit, a check of its file                  14.45 ms  12.77 ms
   a file refused at the end of the read                             6.78 ms   5.66 ms
-  its stripped binary, bytes                                     27,054,240 27,164,832
+  its stripped binary, bytes                                     27,054,240 27,160,736
 ```
 
 The second program links SHA-256, `net/url` and toml's Document whatever config

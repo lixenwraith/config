@@ -76,6 +76,8 @@ call replaces the options whole, and a clone keeps them.
     the path's place in the same Upgrade if the path's own value is reset.
   - A key that moves out of a table leaves the table standing, which is then
     dropped, or kept, as any key no path takes.
+  - Where LoadUpgraded's publication refuses the renamed value, the refusal
+    tells the line the store writes the old key on.
   - A `[table]` bound for a table the document writes inline is not renamed:
     toml adds no header there. The key is then one no registration takes, and
     the change that tells what became of it carries the reason in `Err`.
