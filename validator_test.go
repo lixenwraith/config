@@ -89,11 +89,6 @@ func TestRangeValidator(t *testing.T) {
 	})
 }
 
-func TestPatternValidator(t *testing.T) {
-	checkValidator(t, Pattern(`^[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}$`),
-		[]string{"test@example.com", "user.name+alias@domain.co.uk"}, []string{"not-an-email", "test@example"})
-}
-
 func TestNonEmptyValidator(t *testing.T) {
 	checkValidator(t, NonEmpty, []string{"hello", " a "}, []string{"", " ", "  \t\n  "})
 }

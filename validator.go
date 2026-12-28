@@ -5,7 +5,6 @@ import (
 	"math"
 	"net"
 	"reflect"
-	"regexp"
 	"slices"
 	"strings"
 )
@@ -101,17 +100,6 @@ func Range[T ~int64 | ~float64](min, max T) func(T) error {
 	return func(val T) error {
 		if min > max || math.IsNaN(float64(min)) || math.IsNaN(float64(max)) || math.IsNaN(float64(val)) || math.IsInf(float64(val), 0) || val < min || val > max {
 			return wrapError(ErrValidation, fmt.Errorf("must be %v-%v, got %v", min, max, val))
-		}
-		return nil
-	}
-}
-
-// Pattern creates a regex validator
-func Pattern(pattern string) func(string) error {
-	re := regexp.MustCompile(pattern)
-	return func(s string) error {
-		if !re.MatchString(s) {
-			return wrapError(ErrValidation, fmt.Errorf("must match pattern %s", pattern))
 		}
 		return nil
 	}
