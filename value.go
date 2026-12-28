@@ -4,7 +4,6 @@ import (
 	"fmt"
 	"maps"
 	"math"
-	"net"
 	"reflect"
 	"strings"
 	"sync"
@@ -17,8 +16,6 @@ const maxValueDepth = 128
 var (
 	timeType     = reflect.TypeFor[time.Time]()
 	durationType = reflect.TypeFor[time.Duration]()
-	ipType       = reflect.TypeFor[net.IP]()
-	ipNetType    = reflect.TypeFor[net.IPNet]()
 )
 
 // urlNamed reports net/url's struct type of that name, URL or Userinfo. It is
@@ -34,7 +31,17 @@ func atomicType(t reflect.Type) bool {
 		t = t.Elem()
 		kind = t.Kind()
 	}
-	return t == timeType || t == ipType || t == ipNetType || kind == reflect.Struct && urlNamed(t, "URL")
+	switch kind {
+	case reflect.Slice:
+		return netNamed(t, "IP")
+	case reflect.Struct:
+		if t == timeType {
+			return true
+		}
+		pkg := t.PkgPath() // read once: every struct a decode fills is asked
+		return pkg == "net/url" && t.Name() == "URL" || pkg == "net" && t.Name() == "IPNet"
+	}
+	return false
 }
 
 // scalarKind reports a kind whose values never change, so one is its own copy
@@ -52,6 +59,7 @@ type shape struct {
 	bare     bool           // no exported field: a table of no setting
 	private  bool           // fields, and none exported: state no copy could carry
 	whole    bool           // every field is a setting, down through the structs it holds by value: a copy starts as one block
+	network  bool           // net's IPNet, whose address and mask a copy judges together
 	staged   sync.Pool      // zeroed values of the type by pointer, which a decode stages its target in
 }
 
@@ -76,7 +84,7 @@ func shapeOf(t reflect.Type) *shape {
 	if s, ok := shapes.Load(t); ok {
 		return s.(*shape)
 	}
-	s := &shape{bare: true, whole: true, distinct: -1}
+	s := &shape{bare: true, whole: true, distinct: -1, network: netNamed(t, "IPNet")}
 	if t.NumField() > 8 {
 		s.byKey = make(map[string]int, t.NumField())
 	}
@@ -463,20 +471,14 @@ func copyInto(dst, v reflect.Value, depth int) error {
 	if nativeType(t) {
 		return copyNative(dst, v, depth)
 	}
-	switch t {
-	case ipType:
-		if v.Len() != 0 && net.IP(v.Bytes()).To16() == nil {
-			return fmt.Errorf("invalid IP value")
-		}
-	case ipNetType:
-		n := v.Interface().(net.IPNet)
-		_, bits := n.Mask.Size()
-		if (len(n.IP) != 0 || len(n.Mask) != 0) && (n.IP.To16() == nil || bits == 0 || bits == 32 && n.IP.To4() == nil) {
-			return fmt.Errorf("invalid CIDR value")
-		}
-	case timeType:
+	switch {
+	case t == timeType:
 		if _, err := v.Interface().(time.Time).MarshalText(); err != nil {
 			return err
+		}
+	case kind == reflect.Slice && netNamed(t, "IP"):
+		if !ipValue(v.Bytes()) {
+			return fmt.Errorf("invalid IP value")
 		}
 	}
 	switch kind {
@@ -566,6 +568,9 @@ func copyInto(dst, v reflect.Value, depth int) error {
 		}
 		if s.private {
 			return fmt.Errorf("unsupported private state in %s", t)
+		}
+		if s.network && !netValue(v.Field(0).Bytes(), v.Field(1).Bytes()) {
+			return fmt.Errorf("invalid CIDR value")
 		}
 		if len(s.fields) > 0 && depth+1 > maxValueDepth {
 			return errNesting() // as its first field would, were it not skipped

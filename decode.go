@@ -6,7 +6,6 @@ import (
 	"fmt"
 	"iter"
 	"math"
-	"net"
 	"reflect"
 	"strconv"
 	"strings"
@@ -439,25 +438,28 @@ func decodeValue(src, dst reflect.Value, depth int, strict bool) error {
 			}
 			dst.Set(reflect.ValueOf(v))
 			return nil
-		case ipType:
+		}
+		switch {
+		case dst.Kind() == reflect.Slice && netNamed(dt, "IP"):
 			if len(s) > MaxIPv6Length {
 				return fmt.Errorf("invalid IP length: %d", len(s))
 			}
-			v := net.ParseIP(s)
-			if v == nil {
+			ip, _, ok := parseIP(s)
+			if !ok {
 				return errIP
 			}
-			dst.Set(reflect.ValueOf(v))
+			dst.SetBytes(ip[:])
 			return nil
-		case ipNetType:
+		case dst.Kind() == reflect.Struct && netNamed(dt, "IPNet"):
 			if len(s) > MaxCIDRLength {
 				return fmt.Errorf("invalid CIDR length: %d", len(s))
 			}
-			_, v, err := net.ParseCIDR(s)
-			if err != nil {
+			ip, mask, ok := parseCIDR(s)
+			if !ok {
 				return errCIDR
 			}
-			dst.Set(reflect.ValueOf(*v))
+			dst.Field(0).SetBytes(ip)
+			dst.Field(1).SetBytes(mask)
 			return nil
 		}
 		if urlNamed(dt, "URL") {
@@ -843,12 +845,13 @@ func takes(t reflect.Type) error {
 		return errDuration
 	case timeType:
 		return errTime
-	case ipType:
-		return errIP
-	case ipNetType:
-		return errCIDR
 	}
-	if urlNamed(t, "URL") {
+	switch {
+	case netNamed(t, "IP"):
+		return errIP
+	case netNamed(t, "IPNet"):
+		return errCIDR
+	case urlNamed(t, "URL"):
 		return errURL
 	}
 	var what string
@@ -879,7 +882,7 @@ func takes(t reflect.Type) error {
 
 // listType reports a type that takes a list: an IP address takes text
 func listType(t reflect.Type) bool {
-	return (t.Kind() == reflect.Slice || t.Kind() == reflect.Array) && t != ipType
+	return (t.Kind() == reflect.Slice || t.Kind() == reflect.Array) && !netNamed(t, "IP")
 }
 
 // tableType reports a map with string keys, which takes a table
@@ -987,7 +990,7 @@ func (c *Config) listed(path string, raw any) any {
 func textList(defaultValue, value any) any {
 	s, ok := value.(string)
 	t := reflect.TypeOf(defaultValue)
-	if !ok || t == nil || t == ipType || t.Kind() != reflect.Slice && t.Kind() != reflect.Array {
+	if !ok || t == nil || t.Kind() != reflect.Slice && t.Kind() != reflect.Array || netNamed(t, "IP") {
 		return value
 	}
 	parts := []any{}

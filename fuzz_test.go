@@ -50,6 +50,14 @@ func FuzzLoadCLI(f *testing.F) {
 	})
 }
 
+// An address's and a network's text is read as net reads it
+func FuzzNetText(f *testing.F) {
+	for _, s := range netTexts {
+		f.Add(s)
+	}
+	f.Fuzz(func(t *testing.T, s string) { checkNetText(t, s) })
+}
+
 // File contents never panic the loader, what LoadFile accepts decodes, and its
 // save over the file, unless a comment can hide text, loads back as the same
 // values with every key no field takes still there

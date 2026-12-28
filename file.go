@@ -12,7 +12,6 @@ import (
 	"maps"
 	"math"
 	"math/rand/v2"
-	"net"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -2827,21 +2826,13 @@ func fileValue(v reflect.Value, depth int) (any, error) {
 		return time.Duration(v.Int()).String(), nil
 	case timeType:
 		return v.Interface().(time.Time).Format(time.RFC3339Nano), nil
-	case ipType:
-		ip := v.Interface().(net.IP)
-		if len(ip) == 0 {
+	}
+	if t := v.Type(); atomicType(t) {
+		// No address has no TOML form: String's "<nil>" is none a load takes
+		if v.Kind() == reflect.Slice && v.Len() == 0 || netNamed(t, "IPNet") && v.Field(0).Len() == 0 {
 			return nil, nil
 		}
-		return ip.String(), nil
-	case ipNetType:
-		network := v.Interface().(net.IPNet)
-		if len(network.IP) == 0 {
-			return nil, nil // String's "<nil>" is no CIDR a load takes
-		}
-		return network.String(), nil
-	}
-	if urlNamed(v.Type(), "URL") {
-		u := reflect.New(v.Type()) // its String is the pointer's
+		u := reflect.New(t) // a URL's and a network's String is the pointer's
 		u.Elem().Set(v)
 		return u.Interface().(fmt.Stringer).String(), nil
 	}
