@@ -44,6 +44,4 @@
 - `GetTyped` of a scalar type at a path marked single gives the one value a source holds, where a `Scan` into a field of that type is refused as a list is. One rule, without a branch before the scalar read.
 - A watcher that polls by stat still wakes at every interval. The system's change notifications under the poll would leave a file at rest no wake-up; they are not sent on network and some overlay file systems, so the poll stays beneath them.
 - After a chown fails, `keepOwner` asks the system for the user again to tell whose file it is. Ask the temporary file for its owner.
-- A refusal's line links toml's Document into every program that loads a file, 37 KB, though it parses one only when an error is built. A `Line` in toml that lexes the bytes without a Document.
-- LoadUpgraded tells no line for a key a rename moved: the store's document writes it under its old name. The renames of the options, read backwards, would find it.
 - A `[table]` bound for a table written inline is not renamed (toml adds no header there): the key is dropped or kept, with the reason. toml moving the table's keys into the inline one would close it.

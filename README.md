@@ -139,8 +139,8 @@ Set                      2.2 us      5,352         7
 a Config at rest                    14,513
 ```
 
-A stripped binary grows by 594 KB over one that decodes the file by toml alone,
-by 381 KB where the program links `net`, `flag`, `regexp` and `context` anyway.
+A stripped binary grows by 586 KB over one that decodes the file by toml alone,
+by 373 KB where the program links `net`, `flag`, `regexp` and `context` anyway.
 Nothing of config's own runs before `main`. A watcher's poll of a file at rest
 is one stat.
 
@@ -171,7 +171,7 @@ is one stat.
   which an upgrade keeps the keys it does not know and renames an old key to
   the path that took its place ([documents](doc/document.md#upgrade-options)),
   with `ChangeKept`, `ChangeRenamed` and `Change.From`; `WatchCheck`.
-- toml v0.15.0.
+- toml v0.16.0.
 
 ## Moving from v0.5.0
 

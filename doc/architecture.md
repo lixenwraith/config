@@ -69,8 +69,9 @@ subscriber or per reload.
 Document edits (Upgrade, Persist, Save) go through toml's Document, which
 reparses the text per edit: an edit budget bounds the work. An upgrade of a
 document that already holds every key the template sets cuts and fills nothing.
-A refusal's line is asked only when the error is built: the document's bytes
-are parsed again as a toml Document then, so a load that passes parses once.
+A refusal's line is asked only when the error is built: toml lexes the
+document's bytes again then, so a load that passes parses once and a program
+that edits no document links no Document.
 The codec owns syntax and layout; config owns sources, precedence, publication
 and stores. File discovery is a step of Build, before the reads.
 
