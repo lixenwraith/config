@@ -18,10 +18,10 @@ const systemDirs = true
 // A store's walk reads each link on its way itself, to judge who may have chosen it
 const walkLinks = true
 
-func checkFileOwner(info os.FileInfo) error {
+func checkFileOwner(info os.FileInfo, who *writer) error {
 	uid, _, ok := owner(info)
 	// Root's file is as trusted as the user's own: root can rewrite either
-	if !ok || uid != 0 && uid != uint32(os.Geteuid()) {
+	if !ok || uid != 0 && int(uid) != who.euid() {
 		return ErrFileOwner
 	}
 	return checkFileMode(info.Mode())

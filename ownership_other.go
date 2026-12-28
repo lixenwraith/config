@@ -16,8 +16,8 @@ const (
 
 var errNoOwners = wrapError(ErrFileAccess, errors.New("file ownership cannot be checked on this platform"))
 
-func checkFileOwner(os.FileInfo) error { return errNoOwners }
-func checkFileMode(fs.FileMode) error  { return errNoOwners }
+func checkFileOwner(os.FileInfo, *writer) error { return errNoOwners }
+func checkFileMode(fs.FileMode) error           { return errNoOwners }
 
 // checkPerm fails where asked: a mode here says nothing of other users
 func checkPerm(_, refuse fs.FileMode) error {

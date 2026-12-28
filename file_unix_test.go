@@ -83,10 +83,10 @@ func TestOwnershipRefusesOtherOwnersAndWriters(t *testing.T) {
 	mustNoError(t, c.LoadFile(path))
 	info, err := os.Stat(path)
 	mustNoError(t, err)
-	if err := checkFileOwner(ownedBy{info, uint32(os.Geteuid()) + 1, 0}); err != ErrFileOwner || !errors.Is(err, ErrFileAccess) {
+	if err := checkFileOwner(ownedBy{info, uint32(os.Geteuid()) + 1, 0}, new(writer)); err != ErrFileOwner || !errors.Is(err, ErrFileAccess) {
 		t.Fatalf("another user's file: %v", err)
 	}
-	mustNoError(t, checkFileOwner(ownedBy{info, 0, 0}))
+	mustNoError(t, checkFileOwner(ownedBy{info, 0, 0}, new(writer)))
 }
 
 // RefusePerm refuses a file holding one of its group's or others' bits, saying who
@@ -269,14 +269,19 @@ func TestStoreKeepsToOneOwner(t *testing.T) {
 		"another's file":          {FileStore{}, me + 1, theirs},
 		"a file others may write": {FileStore{Security: SecurityOptions{EnforceFileOwnership: true}}, me, ErrFileMode},
 	} {
-		if err := tc.store.refuses(filepath.Dir(path), ownedBy{info, tc.file, 0}); !errors.Is(err, tc.want) || err == nil != (tc.want == nil) {
+		if err := tc.store.refuses(filepath.Dir(path), ownedBy{info, tc.file, 0}, new(writer)); !errors.Is(err, tc.want) || err == nil != (tc.want == nil) {
 			t.Errorf("%s: refused as %v, want %v", name, err, tc.want)
 		}
 	}
-	group := uint32(os.Getegid())
-	for gid, want := range map[uint32]bool{group: me != 0, group + 1: false} { // info, mode 0664, stands for a directory
-		if holds(ownedBy{info, me, gid}, nil) != want {
-			t.Errorf("the writer's directory its group %d may write held: %v", gid, !want)
+	// info, mode 0664, stands for a directory: a writer is judged as the user it holds, whoever runs the test
+	for _, tc := range []struct {
+		uid, gid int
+		group    uint32
+		want     bool
+	}{{1000, 100, 100, true}, {1000, 100, 101, false}, {0, 0, 0, false}} {
+		who := &writer{uid: tc.uid, gid: tc.gid, hasUser: true, hasGroup: true}
+		if who.holds(ownedBy{info, uint32(tc.uid), tc.group}, nil) != tc.want {
+			t.Errorf("the directory of writer %d its group %d may write held: %v", tc.uid, tc.group, !tc.want)
 		}
 	}
 	dir, err := filepath.EvalSymlinks(t.TempDir()) // the walk names the path as walked
@@ -395,7 +400,7 @@ func TestStoreWritesOnlyOverTheFileItChecked(t *testing.T) {
 		t.Errorf("the file moved in holds %q; the directory%s", got, listed(t, dir))
 	}
 	mustNoError(t, FileStore{}.replace(&place{dirAt: at, file: "checked.toml", held: held}, []byte("a = 3\n")))
-	if up, err := at.up(); err != nil || up.root == nil {
+	if up, err := at.up(new(writer)); err != nil || up.root == nil {
 		t.Errorf("a climb from a directory held went by its path: %v", err)
 	} else {
 		up.close()

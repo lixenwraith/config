@@ -209,7 +209,7 @@ func (f FileStore) load(ctx context.Context) ([]byte, os.FileInfo, error) {
 		return nil, nil, wrapError(ErrFileAccess, errRegular)
 	}
 	if f.Security.EnforceFileOwnership {
-		if err := checkFileOwner(info); err != nil {
+		if err := checkFileOwner(info, new(writer)); err != nil {
 			return nil, nil, err
 		}
 	}
@@ -281,11 +281,34 @@ func linkError(path string, why error) error {
 	return wrapError(ErrFileOwner, &fs.PathError{Op: "follow", Path: path, Err: why})
 }
 
+// writer is the user a store call runs as: the first of its checks to need the
+// user asks the system, and the first to need the group, and the call holds
+// each answer, so that all of it judges one user. Every call has its own: a
+// program may change its user between two.
+type writer struct {
+	uid, gid          int
+	hasUser, hasGroup bool
+}
+
+func (w *writer) euid() int {
+	if !w.hasUser {
+		w.uid, w.hasUser = os.Geteuid(), true
+	}
+	return w.uid
+}
+
+func (w *writer) egid() int {
+	if !w.hasGroup {
+		w.gid, w.hasGroup = os.Getegid(), true
+	}
+	return w.gid
+}
+
 // trusted is an owner a store takes at its word: root, the writer, or none the
 // host tells
-func trusted(info fs.FileInfo) bool {
+func (w *writer) trusted(info fs.FileInfo) bool {
 	uid, _, ok := owner(info)
-	return !ok || uid == 0 || int(uid) == os.Geteuid()
+	return !ok || uid == 0 || int(uid) == w.euid()
 }
 
 // holds says no user but root and the writer can change what a name in dir
@@ -293,22 +316,22 @@ func trusted(info fs.FileInfo) bool {
 // may write it, or it is sticky and the name theirs and no link, which another
 // name may share. A group's write is another user's but for a writer, not root,
 // whose own group the directory's is: that group is often its alone.
-func holds(dir, info fs.FileInfo) bool {
+func (w *writer) holds(dir, info fs.FileInfo) bool {
 	_, gid, ok := owner(dir)
 	if !ok {
 		return true
 	}
 	others := fs.FileMode(0o022)
-	if os.Geteuid() != 0 && int(gid) == os.Getegid() {
+	if w.euid() != 0 && int(gid) == w.egid() {
 		others = 0o002
 	}
 	switch {
-	case !trusted(dir):
+	case !w.trusted(dir):
 		return false
 	case dir.Mode()&others == 0:
 		return true
 	}
-	return dir.Mode()&fs.ModeSticky != 0 && info != nil && trusted(info) && info.Mode()&fs.ModeSymlink == 0
+	return dir.Mode()&fs.ModeSticky != 0 && info != nil && w.trusted(info) && info.Mode()&fs.ModeSymlink == 0
 }
 
 // dirAt is a directory a store's walk reached: by its path while each directory
@@ -345,13 +368,13 @@ func begin(path string) (dirAt, error) {
 // where the system climbs. Climbing above where the walk began, one another user
 // may move d out of is held open at once, and so is any above a directory held,
 // whose text goes through what did not hold; one byPath passes is not.
-func (d dirAt) up() (dirAt, error) {
+func (d dirAt) up(who *writer) (dirAt, error) {
 	up, err := begin(filepath.Join(d.path, ".."))
-	if err != nil || filepath.Base(up.path) != ".." || d.root == nil && holds(up.info, d.info) {
+	if err != nil || filepath.Base(up.path) != ".." || d.root == nil && who.holds(up.info, d.info) {
 		return up, err
 	}
 	held, err := up.at()
-	if byPath(err) {
+	if who.byPath(err) {
 		return up, nil
 	}
 	return held, err
@@ -359,7 +382,7 @@ func (d dirAt) up() (dirAt, error) {
 
 // byPath says the walk goes on by the path through a directory it may not open:
 // never root's, whose write a swap there could send anywhere
-func byPath(err error) bool { return errors.Is(err, fs.ErrPermission) && os.Geteuid() != 0 }
+func (w *writer) byPath(err error) bool { return errors.Is(err, fs.ErrPermission) && w.euid() != 0 }
 
 func (d dirAt) join(name string) string { return filepath.Join(d.path, name) }
 
@@ -481,7 +504,7 @@ func names(path string) (from string, list []string) {
 // else holding each directory open in the one before; each link judged where it
 // stands and against what it names. Directories it lacks are made when make asks,
 // else it stops at the first; on Unix a ".." after one is refused, as the system does.
-func (f FileStore) target(make bool) (*place, error) {
+func (f FileStore) target(make bool, who *writer) (*place, error) {
 	if err := f.climbs(); err != nil {
 		return nil, err
 	}
@@ -535,7 +558,7 @@ func (f FileStore) target(make bool) (*place, error) {
 			d.close()
 			walked = walked[:len(walked)-1]
 		case name == "..":
-			up, err := d.up()
+			up, err := d.up(who)
 			if err != nil {
 				return nil, err
 			}
@@ -543,9 +566,9 @@ func (f FileStore) target(make bool) (*place, error) {
 			walked[0] = up
 		default:
 			info, err := d.lstat(name, last)
-			if d.root == nil && !holds(d.info, info) {
+			if d.root == nil && !who.holds(d.info, info) {
 				// Another user may change the name: from here each directory is held open
-				if held, err := d.at(); !byPath(err) {
+				if held, err := d.at(); !who.byPath(err) {
 					if walked[0] = held; err != nil {
 						return nil, err
 					}
@@ -563,7 +586,7 @@ func (f FileStore) target(make bool) (*place, error) {
 					walked = walked[:len(walked)-1]
 					return &place{dirAt: d, file: end}, nil
 				}
-				if err := f.refuses(d.path, nil); err != nil {
+				if err := f.refuses(d.path, nil, who); err != nil {
 					return nil, err
 				}
 				if err := d.mkdir(name, f.DirMode); err != nil && !errors.Is(err, fs.ErrExist) {
@@ -585,12 +608,12 @@ func (f FileStore) target(make bool) (*place, error) {
 				by, _, _ := owner(info)
 				of, _, _ := owner(d.info)
 				var why error
-				if !trusted(info) {
+				if !who.trusted(info) {
 					why = errLinkOwner
-				} else if !trusted(d.info) && d.info.Mode()&0o022 == 0 {
+				} else if !who.trusted(d.info) && d.info.Mode()&0o022 == 0 {
 					by, why = of, errLinkPlaced
 				}
-				if !holds(d.info, info) && (why == nil || !trusted(d.info) && by != of) {
+				if !who.holds(d.info, info) && (why == nil || !who.trusted(d.info) && by != of) {
 					return nil, linkError(d.join(name), errLinkPlaced)
 				}
 				text, err := d.readlink(name)
@@ -634,7 +657,7 @@ func (f FileStore) target(make bool) (*place, error) {
 				walked[0] = dirAt{path: d.join(name), info: info}
 			default:
 				sub, err := d.open(name, info)
-				if byPath(err) {
+				if who.byPath(err) {
 					release()
 					sub, walked = dirAt{path: d.join(name), info: info}, nil
 				} else if err != nil {
@@ -656,7 +679,7 @@ var errOwnerLost error = &failure{kind: ErrFileOwner, err: errors.New("the file 
 // held is nil: what is no regular file, a file no one may write, another user's
 // the writer cannot leave theirs, what Load refuses, of the new file Mode makes
 // too, and a directory the writer may not write
-func (f FileStore) refuses(dir string, held fs.FileInfo) error {
+func (f FileStore) refuses(dir string, held fs.FileInfo, who *writer) error {
 	var err error
 	mode := f.Mode // what the file has once stored
 	if held == nil {
@@ -670,10 +693,10 @@ func (f FileStore) refuses(dir string, held fs.FileInfo) error {
 			err = wrapError(ErrFileAccess, errRegular)
 		case held.Mode().Perm()&0o222 == 0:
 			err = wrapError(ErrFileAccess, errors.New("the file is read-only"))
-		case owned && int(uid) != os.Geteuid() && os.Geteuid() != 0:
+		case owned && int(uid) != who.euid() && who.euid() != 0:
 			err = errOwnerLost
 		case f.Security.EnforceFileOwnership:
-			err = checkFileOwner(held)
+			err = checkFileOwner(held, who)
 		}
 	}
 	if err == nil {
@@ -689,9 +712,10 @@ func (f FileStore) refuses(dir string, held fs.FileInfo) error {
 
 // destination is target under every refusal Store makes before it writes
 func (f FileStore) destination(make bool) (*place, error) {
-	p, err := f.target(make)
+	who := new(writer)
+	p, err := f.target(make, who)
 	if err == nil {
-		err = f.refuses(p.path, p.held)
+		err = f.refuses(p.path, p.held, who)
 	}
 	if err != nil {
 		p.close()
