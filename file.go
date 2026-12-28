@@ -1028,32 +1028,13 @@ func (n *candidate) apply(root map[string]any, data []byte, sum digest, s Store)
 	return nil
 }
 
-// lines tells where a document writes a key, parsing its text when first asked:
-// only a refusal asks
-type lines struct {
-	text []byte
-	doc  *toml.Document
-}
-
-// of is the line the document writes the key of steps on, from 1, 0 for none
-func (l *lines) of(steps []any) int {
-	if l.doc == nil && l.text != nil {
-		l.doc, _ = toml.ParseDocument(l.text)
-		l.text = nil
-	}
-	if l.doc == nil {
-		return 0
-	}
-	return l.doc.Line(steps...)
-}
-
 // keyLines is, for each of keys, spelled as UnknownKeys spells one, the line
 // the document text writes it on, 0 for none
 func keyLines(keys []string, text []byte) []int {
-	l, at := lines{text: text}, make([]int, len(keys))
+	at := make([]int, len(keys))
 	for i, key := range keys {
 		if steps, ok := keySteps(key); ok {
-			at[i] = l.of(steps)
+			at[i] = toml.Line(text, steps...)
 		}
 	}
 	return at
@@ -1087,7 +1068,6 @@ func (s *state) located(err error, text []byte) error {
 	if !ok || f.kind != ErrValidation || f.text != "" {
 		return err
 	}
-	l := lines{text: text}
 	var place func(err error) error
 	place = func(err error) error {
 		switch e := err.(type) {
@@ -1100,7 +1080,7 @@ func (s *state) located(err error, text []byte) error {
 				told.Key = e.Path
 			}
 			if steps, ok := keySteps(told.Key); ok && s.supplied(steps) {
-				told.Line = l.of(steps)
+				told.Line = toml.Line(text, steps...)
 			}
 			return &told
 		case interface{ Unwrap() []error }:
