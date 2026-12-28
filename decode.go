@@ -10,9 +10,7 @@ import (
 	"reflect"
 	"strconv"
 	"strings"
-	"sync"
 	"time"
-	"unicode/utf8"
 
 	"github.com/lixenwraith/toml"
 )
@@ -26,9 +24,9 @@ func (c *Config) unmarshal(source Source, target any, basePath ...string) error 
 		path = strings.TrimSuffix(basePath[0], ".")
 	}
 	c.mutex.RLock()
-	held := sourceTables{items: c.items, source: source}
+	held := sourceTables{items: c.items, tables: c.tables, source: source}
 	c.mutex.RUnlock()
-	value, at, table := held.find(path, reflect.TypeOf(target))
+	value, at, table := held.find(path)
 	if table {
 		return held.fill(at, target)
 	}
@@ -41,11 +39,10 @@ func (c *Config) unmarshal(source Source, target any, basePath ...string) error 
 	return decodeConfig(value, target)
 }
 
-// decodeAt is decodeConfig of what navigateToPath finds at path in the tree of
-// the effective values, without the tree
+// decodeAt decodes the effective values under path into target, as a Scan does
 func (s *state) decodeAt(path string, target any) error {
-	held := sourceTables{items: s.items}
-	value, at, table := held.find(path, reflect.TypeOf(target))
+	held := sourceTables{items: s.items, tables: s.tables}
+	value, at, table := held.find(path)
 	if table {
 		return held.fill(at, target)
 	}
@@ -57,13 +54,9 @@ func (s *state) decodeAt(path string, target any) error {
 // never overlap, so a path holds a value or lies above some, never both.
 type sourceTables struct {
 	items  map[string]configItem
+	tables map[string]bool // every table a path lies in
 	source Source
-	above  map[string]bool // each path a held setting lies under, made when first asked
-}
-
-// nested is the tree of what source holds, "" naming the effective values
-func (s *state) nested(source Source) map[string]any {
-	return (&sourceTables{items: s.items, source: source}).tree("")
+	above  map[string]bool // each table a setting the source holds lies in, made when first asked
 }
 
 // below yields each held setting under at, "" for all, by its path from there
@@ -155,10 +148,10 @@ func setNestedValue(nested map[string]any, path string, value any) {
 	}
 }
 
-// find is what the tables hold at path, as navigateToPath finds it in their tree:
-// a setting's value, or what its tables hold further down the path, else whether
-// at, the path without its last dot, is a table. like is the type it would fill.
-func (t *sourceTables) find(path string, like reflect.Type) (value any, at string, table bool) {
+// find is what the tables hold at path: a setting's value, or what its tables
+// hold further down the path, else whether at, the path without its last dot, is
+// a table
+func (t *sourceTables) find(path string) (value any, at string, table bool) {
 	if path == "" {
 		return nil, "", true
 	}
@@ -174,36 +167,23 @@ func (t *sourceTables) find(path string, like reflect.Type) (value any, at strin
 			return value, at, false
 		}
 	}
-	return nil, at, t.under([]byte(at), like)
+	return nil, at, t.under([]byte(at))
 }
 
-// under reports whether a held setting lies under at. A table that fills a
-// struct mostly holds one of its fields, so those are asked before every path.
-func (t *sourceTables) under(at []byte, like reflect.Type) bool {
-	for like != nil && like.Kind() == reflect.Pointer {
-		like = like.Elem()
-	}
-	if n := len(at); like != nil && like.Kind() == reflect.Struct {
-		for _, f := range fieldsOf(like).list {
-			at = append(append(at[:n], '.'), f.key...)
-			if item, registered := t.items[string(at)]; registered {
-				if _, held := sourceValue(item, t.source); held {
-					return true
-				}
-			}
-		}
-		at = at[:n]
+// under reports whether a setting the source holds lies under at: every path
+// holds an effective value and a default
+func (t *sourceTables) under(at []byte) bool {
+	if t.source == "" || t.source == SourceDefault || !t.tables[string(at)] {
+		return t.tables[string(at)]
 	}
 	if t.above == nil {
 		t.above = make(map[string]bool)
 		for path, item := range t.items {
-			if _, held := sourceValue(item, t.source); !held {
+			if _, held := item.held(t.source); !held {
 				continue
 			}
-			for i := strings.IndexByte(path, '.'); i >= 0 && i < len(path); i++ {
-				if path[i] == '.' {
-					t.above[path[:i]] = true
-				}
+			for i := strings.LastIndexByte(path, '.'); i >= 0 && !t.above[path[:i]]; i = strings.LastIndexByte(path[:i], '.') {
+				t.above[path[:i]] = true
 			}
 		}
 	}
@@ -257,9 +237,10 @@ func (t *sourceTables) decode(at []byte, dst reflect.Value, depth int) error {
 	if dst.Kind() != reflect.Struct || atomicType(dst.Type()) {
 		return decodeValue(reflect.ValueOf(t.tree(string(at))), dst, depth, false)
 	}
-	fields := fieldsOf(dst.Type())
+	fields := shapeOf(dst.Type())
 	n := len(at)
-	for _, f := range fields.list {
+	for i := range fields.distinct {
+		f := &fields.fields[i]
 		if strings.Contains(f.key, ".") {
 			continue // a key of one table: no path's segment is it
 		}
@@ -274,8 +255,8 @@ func (t *sourceTables) decode(at []byte, dst reflect.Value, depth int) error {
 				continue
 			}
 			err = decodeValue(reflect.ValueOf(value), dst.Field(f.index), depth+1, false)
-		} else if field := dst.Field(f.index); t.under(at, field.Type()) {
-			err = t.decode(at, field, depth+1)
+		} else if t.under(at) {
+			err = t.decode(at, dst.Field(f.index), depth+1)
 		}
 		if err != nil {
 			return fmt.Errorf("%s: %w", toml.Key{f.key}, err)
@@ -314,53 +295,6 @@ func (t *sourceTables) decodePlain(at string, dst reflect.Value, depth int) erro
 	}
 	dst.Set(reflect.ValueOf(next))
 	return nil
-}
-
-// fieldTable is a struct type's fields that are settings, in order, up to the
-// first whose key repeats one: a decode fills them, then refuses that key
-type fieldTable struct {
-	list   []tableField
-	dup    string
-	staged sync.Pool // zeroed values of the type by pointer, which a decode stages its target in
-}
-
-type tableField struct {
-	key   string
-	index int
-}
-
-func (s *fieldTable) repeated() error {
-	if s.dup == "" {
-		return nil
-	}
-	return fmt.Errorf("duplicate TOML field %q", s.dup)
-}
-
-var fieldTables sync.Map // reflect.Type to *fieldTable: a type's tags never change
-
-func fieldsOf(t reflect.Type) *fieldTable {
-	if s, ok := fieldTables.Load(t); ok {
-		return s.(*fieldTable)
-	}
-	s, seen := &fieldTable{}, make(map[string]bool, t.NumField())
-	for i := range t.NumField() {
-		f := t.Field(i)
-		if !f.IsExported() {
-			continue
-		}
-		key := fieldKey(f)
-		if key == "-" {
-			continue
-		}
-		if seen[key] {
-			s.dup = key
-			break
-		}
-		seen[key] = true
-		s.list = append(s.list, tableField{key: key, index: i})
-	}
-	held, _ := fieldTables.LoadOrStore(t, s)
-	return held.(*fieldTable)
 }
 
 // decodeConfig stages writes and retains missing struct fields. It never mutates
@@ -406,7 +340,7 @@ func stageTarget(target any) (dst, live reflect.Value, err error) {
 	switch dst = rv.Elem(); dst.Kind() {
 	case reflect.Struct:
 		live = dst
-		if held := fieldsOf(dst.Type()).staged.Get(); held != nil {
+		if held := shapeOf(dst.Type()).staged.Get(); held != nil {
 			dst = reflect.ValueOf(held).Elem()
 		} else {
 			dst = reflect.New(dst.Type()).Elem()
@@ -428,7 +362,7 @@ func commitTarget(dst, live reflect.Value, err error) error {
 	if live.IsValid() {
 		if live.Set(dst); dst.Kind() == reflect.Struct {
 			dst.SetZero()
-			fieldsOf(dst.Type()).staged.Put(dst.Addr().Interface())
+			shapeOf(dst.Type()).staged.Put(dst.Addr().Interface())
 		}
 	}
 	return nil
@@ -540,13 +474,9 @@ func decodeValue(src, dst reflect.Value, depth int, strict bool) error {
 	}
 	switch dst.Kind() {
 	case reflect.Interface:
-		v := src
-		if held, plain := plainCopy(src.Interface(), depth+1); plain {
-			v = reflect.ValueOf(held)
-		} else if c, err := copyReflect(src, depth+1); err != nil {
+		v, err := copyReflect(src, depth+1)
+		if err != nil {
 			return err
-		} else {
-			v = c
 		}
 		if !v.Type().AssignableTo(dt) {
 			return fmt.Errorf("cannot assign %s to %s", v.Type(), dt)
@@ -557,8 +487,9 @@ func decodeValue(src, dst reflect.Value, depth int, strict bool) error {
 			return takes(dt)
 		}
 		m, _ := normalizeMap(src.Interface())
-		fields := fieldsOf(dt)
-		for _, f := range fields.list {
+		fields := shapeOf(dt)
+		for i := range fields.distinct {
+			f := &fields.fields[i]
 			if v, ok := m[f.key]; ok {
 				if err := decodeValue(reflect.ValueOf(v), dst.Field(f.index), depth+1, strict); err != nil {
 					return fmt.Errorf("%s: %w", toml.Key{f.key}, err)
@@ -837,103 +768,21 @@ func numberOf(src reflect.Value, bits int) (float64, bool) {
 	return f, !math.IsNaN(f) && !math.IsInf(f, 0)
 }
 
-// plainCopy is the copy copyReflect makes of value at depth where value is plain,
-// a scalar or a list or table of plain values as a document holds them, and
-// false where it is not or copyReflect refuses it. A scalar is its own copy:
-// nothing writes it.
-func plainCopy(value any, depth int) (any, bool) {
-	if depth > maxValueDepth {
-		return nil, false
-	}
-	switch v := value.(type) {
-	case string:
-		return value, len(v) <= MaxValueSize && utf8.ValidString(v)
-	case bool, int64, int:
-		return value, true
-	case float64:
-		return value, !math.IsNaN(v) && !math.IsInf(v, 0)
-	case []any:
-		if v == nil {
-			return value, true
-		}
-		out := make([]any, len(v))
-		for i, e := range v {
-			var ok bool
-			if out[i], ok = plainElem(e, depth); !ok {
-				return nil, false
-			}
-		}
-		return out, true
-	case map[string]any:
-		if v == nil {
-			return value, true
-		}
-		out := make(map[string]any, len(v))
-		for k, e := range v {
-			held, ok := plainElem(e, depth)
-			if !ok || !utf8.ValidString(k) {
-				return nil, false
-			}
-			out[k] = held
-		}
-		return out, true
-	case []map[string]any: // a document's list of tables
-		if v == nil {
-			return value, true
-		}
-		out := make([]map[string]any, len(v))
-		for i, m := range v {
-			held, ok := plainCopy(m, depth+1)
-			if !ok {
-				return nil, false
-			}
-			out[i] = held.(map[string]any)
-		}
-		return out, true
-	}
-	switch v := reflect.ValueOf(value); v.Kind() {
-	case reflect.Bool, reflect.Int, reflect.Int8, reflect.Int16, reflect.Int32, reflect.Int64,
-		reflect.Uint, reflect.Uint8, reflect.Uint16, reflect.Uint32, reflect.Uint64:
-		return value, true
-	case reflect.Float32, reflect.Float64:
-		return value, !math.IsNaN(v.Float()) && !math.IsInf(v.Float(), 0)
-	case reflect.String:
-		return value, v.Len() <= MaxValueSize && utf8.ValidString(v.String())
-	}
-	return nil, false
-}
-
-// plainElem is plainCopy of e, held by a list or a table copied at depth: the
-// interface that holds it lies one level down, and what it holds one more
-func plainElem(e any, depth int) (any, bool) {
-	if e == nil {
-		return nil, depth+1 <= maxValueDepth
-	}
-	return plainCopy(e, depth+2)
-}
-
-// elemCopy is the copy copyReflect makes of e, held by a table copied at depth
+// elemCopy is the copy copyReflect makes of e, held by a table copied at depth:
+// the interface that holds it lies one level down, and what it holds one more
 func elemCopy(e any, depth int) (any, error) {
-	if held, plain := plainElem(e, depth); plain {
-		return held, nil
-	}
 	if e == nil {
 		return nil, tooDeep(depth + 1)
 	}
-	v, err := copyReflect(reflect.ValueOf(e), depth+2)
-	if err != nil {
-		return nil, err
-	}
-	return v.Interface(), nil
+	return detach(e, depth+2, true)
 }
 
 // tooDeep is copyReflect's refusal of a value at depth, nil within the limit
 func tooDeep(depth int) error {
-	if depth <= maxValueDepth {
-		return nil
+	if depth > maxValueDepth {
+		return errNesting()
 	}
-	_, err := copyReflect(reflect.ValueOf(false), depth)
-	return err
+	return nil
 }
 
 // keyRefusal is a map's refusal of the value at key, which its text spells as a
@@ -1013,14 +862,6 @@ func textList(defaultValue, value any) any {
 	return parts
 }
 
-func fieldKey(f reflect.StructField) string {
-	key, _, _ := strings.Cut(f.Tag.Get("toml"), ",")
-	if key == "" {
-		key = f.Name
-	}
-	return key
-}
-
 func normalizeMap(data any) (map[string]any, error) {
 	if data == nil {
 		return map[string]any{}, nil
@@ -1038,13 +879,6 @@ func normalizeMap(data any) (map[string]any, error) {
 		m[it.Key().String()] = it.Value().Interface()
 	}
 	return m, nil
-}
-
-func navigateToPath(nested map[string]any, path string) any {
-	if path == "" {
-		return nested
-	}
-	return followPath(nested, strings.TrimSuffix(path, "."))
 }
 
 // followPath follows path's keys down the tables value holds, to nil where a key is

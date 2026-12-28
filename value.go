@@ -7,6 +7,7 @@ import (
 	"net"
 	"net/url"
 	"reflect"
+	"strings"
 	"sync"
 	"time"
 	"unicode/utf8"
@@ -35,12 +36,17 @@ func scalarKind(k reflect.Kind) bool {
 	return k >= reflect.Bool && k <= reflect.Uint64 || k == reflect.Float32 || k == reflect.Float64 || k == reflect.String
 }
 
-// shape is a struct type as config reads it, made once per type
+// shape is a struct type as config reads it, made once per type: a type's
+// tags never change
 type shape struct {
-	fields  []shapeField // the exported fields a document names, in declaration order
-	bare    bool         // no exported field: a table of no setting
-	private bool         // fields, and none exported: state no copy could carry
-	whole   bool         // every field is a setting, down through the structs it holds by value: a copy starts as one block
+	fields   []shapeField   // the exported fields a document names, in declaration order
+	byKey    map[string]int // past a few fields, the first field of each key
+	distinct int            // the fields before the first whose key repeats one: what a decode fills
+	dup      string         // that key, which a decode then refuses
+	bare     bool           // no exported field: a table of no setting
+	private  bool           // fields, and none exported: state no copy could carry
+	whole    bool           // every field is a setting, down through the structs it holds by value: a copy starts as one block
+	staged   sync.Pool      // zeroed values of the type by pointer, which a decode stages its target in
 }
 
 // shapeField is a struct field that is a setting, or a table of them
@@ -50,7 +56,9 @@ type shapeField struct {
 	key      string // as a document names it
 	env      string
 	required bool
-	inert    bool         // a bool or an integer: nothing to judge, nothing to detach
+	valid    bool // key is a path's segment
+	inert    bool // a bool or an integer: nothing to judge, nothing to detach
+	typ      reflect.Type
 	table    reflect.Type // the struct whose fields are paths under key, nil for a value
 }
 
@@ -60,7 +68,10 @@ func shapeOf(t reflect.Type) *shape {
 	if s, ok := shapes.Load(t); ok {
 		return s.(*shape)
 	}
-	s := &shape{bare: true, whole: true}
+	s := &shape{bare: true, whole: true, distinct: -1}
+	if t.NumField() > 8 {
+		s.byKey = make(map[string]int, t.NumField())
+	}
 	for i := range t.NumField() {
 		f := t.Field(i)
 		key := fieldKey(f)
@@ -69,8 +80,15 @@ func shapeOf(t reflect.Type) *shape {
 			s.whole = false
 			continue
 		}
-		x := shapeField{index: i, name: f.Name, key: key, env: f.Tag.Get("env"), required: f.Tag.Get("required") == "true"}
-		x.inert = f.Type.Kind() >= reflect.Bool && f.Type.Kind() <= reflect.Uint64
+		if s.field(key) != nil {
+			if s.distinct < 0 {
+				s.distinct, s.dup = len(s.fields), key
+			}
+		} else if s.byKey != nil {
+			s.byKey[key] = len(s.fields)
+		}
+		x := shapeField{index: i, name: f.Name, key: key, env: f.Tag.Get("env"), required: f.Tag.Get("required") == "true", typ: f.Type}
+		x.valid, x.inert = isValidKeySegment(key), f.Type.Kind() >= reflect.Bool && f.Type.Kind() <= reflect.Uint64
 		s.whole = s.whole && wholeType(f.Type)
 		// A struct is a table of paths, unless its type is one atomic value
 		if inner := f.Type; !atomicType(inner) {
@@ -83,9 +101,57 @@ func shapeOf(t reflect.Type) *shape {
 		}
 		s.fields = append(s.fields, x)
 	}
+	if s.distinct < 0 {
+		s.distinct = len(s.fields)
+	}
 	s.private = s.bare && t.NumField() != 0
 	actual, _ := shapes.LoadOrStore(t, s)
 	return actual.(*shape)
+}
+
+// field is the first field named key, nil for none
+func (s *shape) field(key string) *shapeField {
+	if s.byKey != nil {
+		if i, ok := s.byKey[key]; ok {
+			return &s.fields[i]
+		}
+		return nil
+	}
+	for i := range s.fields {
+		if s.fields[i].key == key {
+			return &s.fields[i]
+		}
+	}
+	return nil
+}
+
+// repeated refuses a struct two of whose fields share a key, once the fields
+// before the second are filled
+func (s *shape) repeated() error {
+	if s.dup == "" {
+		return nil
+	}
+	return fmt.Errorf("duplicate TOML field %q", s.dup)
+}
+
+// keyType is the type of the value t, a struct or a map, takes at key, nil when
+// it takes none there
+func keyType(t reflect.Type, key string) reflect.Type {
+	if t.Kind() == reflect.Map {
+		return t.Elem()
+	}
+	if f := shapeOf(t).field(key); f != nil {
+		return f.typ
+	}
+	return nil
+}
+
+func fieldKey(f reflect.StructField) string {
+	key, _, _ := strings.Cut(f.Tag.Get("toml"), ",")
+	if key == "" {
+		key = f.Name
+	}
+	return key
 }
 
 // wholeType reports a type whose values hold, by value, no field that is no setting
@@ -324,18 +390,47 @@ func copyReflect(v reflect.Value, depth int) (reflect.Value, error) {
 	return out, nil
 }
 
-// copyAs is copyInto of a container detach copies, read and written in place:
-// no header is boxed
-func copyAs[T any](dst, v reflect.Value, depth int, detached func(T, int, bool) (T, error)) error {
-	var in T
-	if v.CanAddr() {
-		in = *v.Addr().Interface().(*T)
-	} else {
-		in = v.Interface().(T)
+// copyNative is copyInto of a container detach copies, read and written in place
+// where it has an address: no header is boxed
+func copyNative(dst, v reflect.Value, depth int) (err error) {
+	copies := dst.IsValid()
+	if !v.CanAddr() {
+		out, err := detach(v.Interface(), depth, copies)
+		if err == nil && copies {
+			dst.Set(reflect.ValueOf(out))
+		}
+		return err
 	}
-	out, err := detached(in, depth, dst.IsValid())
-	if err == nil && dst.IsValid() {
-		*dst.Addr().Interface().(*T) = out
+	var to any
+	if copies {
+		to = dst.Addr().Interface()
+	}
+	switch in := v.Addr().Interface().(type) {
+	case *[]any:
+		var out []any
+		if out, err = copyAnys(*in, depth, copies); copies && err == nil {
+			*to.(*[]any) = out
+		}
+	case *map[string]any:
+		var out map[string]any
+		if out, err = copyTable(*in, depth, copies); copies && err == nil {
+			*to.(*map[string]any) = out
+		}
+	case *[]map[string]any:
+		var out []map[string]any
+		if out, err = copyTables(*in, depth, copies); copies && err == nil {
+			*to.(*[]map[string]any) = out
+		}
+	case *[]string:
+		var out []string
+		if out, err = copyStrings(*in, depth, copies); copies && err == nil {
+			*to.(*[]string) = out
+		}
+	case *map[string]string:
+		var out map[string]string
+		if out, err = copyTexts(*in, depth, copies); copies && err == nil {
+			*to.(*map[string]string) = out
+		}
 	}
 	return err
 }
@@ -356,17 +451,10 @@ func copyInto(dst, v reflect.Value, depth int) error {
 		}
 		return nil
 	}
+	if nativeType(t) {
+		return copyNative(dst, v, depth)
+	}
 	switch t {
-	case reflect.TypeFor[[]any]():
-		return copyAs(dst, v, depth, copyAnys)
-	case reflect.TypeFor[map[string]any]():
-		return copyAs(dst, v, depth, copyTable)
-	case reflect.TypeFor[[]map[string]any]():
-		return copyAs(dst, v, depth, copyTables)
-	case reflect.TypeFor[[]string]():
-		return copyAs(dst, v, depth, copyStrings)
-	case reflect.TypeFor[map[string]string]():
-		return copyAs(dst, v, depth, copyTexts)
 	case ipType:
 		if v.Len() != 0 && net.IP(v.Bytes()).To16() == nil {
 			return fmt.Errorf("invalid IP value")

@@ -845,13 +845,8 @@ func tomlName(path string) error {
 }
 
 // pathText makes a quoted path read as the user wrote it, a Windows separator
-// and a quote included: only what hides stays escaped
-var pathText unquoted
-
-type unquoted struct{}
-
-// Replace takes the backslash off each escaped backslash and quote of s
-func (unquoted) Replace(s string) string {
+// and a quote included, taking the backslash off each: only what hides stays escaped
+func pathText(s string) string {
 	i := strings.IndexByte(s, '\\')
 	if i < 0 {
 		return s
@@ -993,10 +988,12 @@ func (n *candidate) applyFile(root map[string]any, data []byte, sum digest, s St
 // registration takes are listed, and refused under StrictKeys; a refusal is
 // worded as LoadStore's.
 func (n *candidate) apply(root map[string]any, data []byte, sum digest, s Store) error {
-	read := n.fileKeys(root)
+	// Each value goes from the walk to its admission: no map of them between
+	load := admission{n: n, source: SourceFile, accepted: make([]admitted, 0, len(n.items))}
+	read := n.readKeys(root, &load)
 	err := read.refusal(n.options.StrictKeys)
 	if err == nil {
-		err = n.replaceSource(SourceFile, read.values)
+		err = load.replace()
 	}
 	if err != nil {
 		return storeError(s, err)
@@ -1008,7 +1005,7 @@ func (n *candidate) apply(root map[string]any, data []byte, sum digest, s Store)
 
 // keysRead is a document's tree read beside the registered paths
 type keysRead struct {
-	values  map[string]any // by path, the value the document holds for it
+	values  map[string]any // by path, the value the document holds for it; nil where an admission took them
 	unknown []string       // the keys no registration takes, table by table, named as a document writes them
 	strays  []toml.Key     // each of those as Delete takes it, a list's index left out
 	scalars []string       // the keys holding a value where registered paths need a table
@@ -1031,14 +1028,21 @@ func (r keysRead) refusal(strict bool) error {
 
 // fileKeys reads root beside the registered paths in one pass; what it lists
 // comes table by table, in the tables' key order
-func (s *state) fileKeys(root map[string]any) keysRead {
+func (s *state) fileKeys(root map[string]any) keysRead { return s.readKeys(root, nil) }
+
+// readKeys is fileKeys, each registered path's value handed to load when there
+// is one, and listed by path otherwise
+func (s *state) readKeys(root map[string]any, load *admission) keysRead {
 	var room struct { // the walk's buffers in one block, each growing past it
 		path  [64]byte
 		trail [8]step
 		due   [16]string
 	}
-	read := keysRead{values: make(map[string]any, len(s.items))}
-	w := keyWalk{keysRead: &read, items: s.items, open: s.open, path: room.path[:0], trail: room.trail[:0], due: room.due[:0]}
+	var read keysRead
+	if load == nil {
+		read.values = make(map[string]any, len(s.items))
+	}
+	w := keyWalk{keysRead: &read, load: load, items: s.items, open: s.open, tables: s.tables, path: room.path[:0], trail: room.trail[:0], due: room.due[:0]}
 	w.table(root)
 	return read
 }
@@ -1047,12 +1051,13 @@ func (s *state) fileKeys(root map[string]any) keysRead {
 // that may add to a list is read in its table's key order, and named when it does.
 type keyWalk struct {
 	*keysRead
-	items map[string]configItem
-	open  map[string]keyNames
-	above map[string]bool // the tables a registered path lies in, once lies needs them
-	path  []byte          // the table read, as a path with its dot, none at the root
-	trail []step          // the keys and indexes from the root to the value read
-	due   []string        // the keys still to read in order, the tables above's first
+	load   *admission // takes each registered path's value, in place of values
+	items  map[string]configItem
+	open   map[string]keyNames
+	tables map[string]bool // every table a registered path lies in
+	path   []byte          // the table read, as a path with its dot, none at the root
+	trail  []step          // the keys and indexes from the root to the value read
+	due    []string        // the keys still to read in order, the tables above's first
 }
 
 // step is a key on the way to a value, or the nth element of a list from 1
@@ -1066,14 +1071,12 @@ func (w *keyWalk) table(table map[string]any) {
 	base, first := len(w.path), len(w.due)
 	for k, v := range table {
 		w.path = append(w.path[:base], k...)
-		if item, registered := w.items[string(w.path)]; !registered || strings.Contains(k, ".") || w.opens(v) || strays(reflect.TypeOf(item.defaultValue)) {
+		item, registered := w.items[string(w.path)]
+		if !registered || strings.Contains(k, ".") || w.opens(v) || strays(reflect.TypeOf(item.defaultValue)) {
 			w.due = append(w.due, k)
 			continue
 		}
-		if base > 0 {
-			k = string(w.path)
-		}
-		w.values[k] = v
+		w.take(item, v)
 	}
 	slices.Sort(w.due[first:])
 	for i := first; i < len(w.due); i++ {
@@ -1082,12 +1085,11 @@ func (w *keyWalk) table(table map[string]any) {
 		item, registered := w.items[string(w.path)]
 		sub, isTable := table[k].(map[string]any)
 		switch {
-		case strings.Contains(k, "."), !registered && !w.lies(sub): // no registered segment holds a dot
+		case strings.Contains(k, "."), !registered && !w.tables[string(w.path)]: // no registered segment holds a dot
 			w.stray()
 		case registered:
-			path := string(w.path)
-			value := w.taken(table[k], w.open[path])
-			w.values[path] = value
+			value := w.taken(table[k], w.open[item.path])
+			w.take(item, value)
 			w.untaken(value, reflect.TypeOf(item.defaultValue), 0)
 		case isTable:
 			w.path = append(w.path, '.')
@@ -1100,29 +1102,13 @@ func (w *keyWalk) table(table map[string]any) {
 	w.due = w.due[:first]
 }
 
-// lies reports that a registered path lies in the table at the path read, which
-// holds sub in the document: one key of sub that is a path tells, and spares
-// most walks the set of every such table
-func (w *keyWalk) lies(sub map[string]any) bool {
-	n := len(w.path)
-	for k := range sub {
-		w.path = append(append(w.path, '.'), k...)
-		_, registered := w.items[string(w.path)]
-		if w.path = w.path[:n]; registered && n > 0 {
-			return true
-		}
-		break
+// take keeps v as the value the document holds for item's path
+func (w *keyWalk) take(item configItem, v any) {
+	if w.load != nil {
+		w.load.take(item, v)
+	} else {
+		w.values[item.path] = v
 	}
-	if w.above == nil {
-		w.above = make(map[string]bool)
-		for path := range w.items {
-			// A table already there has those above it too
-			for i := strings.LastIndexByte(path, '.'); i > 0 && !w.above[path[:i]]; i = strings.LastIndexByte(path[:i], '.') {
-				w.above[path[:i]] = true
-			}
-		}
-	}
-	return w.above[string(w.path)]
 }
 
 // opens reports that v, the value at the path read, is an open table's, whose
@@ -1247,30 +1233,6 @@ func strays(t reflect.Type) bool {
 	return false
 }
 
-// fieldTypes holds, by struct type, the type each of its keys takes
-var fieldTypes sync.Map
-
-// keyType is the type of the value t, a struct or a map, takes at key, nil when
-// it takes none there
-func keyType(t reflect.Type, key string) reflect.Type {
-	if t.Kind() == reflect.Map {
-		return t.Elem()
-	}
-	fields, ok := fieldTypes.Load(t)
-	if !ok {
-		byKey := make(map[string]reflect.Type, t.NumField())
-		for i := range t.NumField() {
-			f := t.Field(i)
-			// The first field of a key holds it, and none is named "-"
-			if k := fieldKey(f); f.IsExported() && k != "-" && byKey[k] == nil {
-				byKey[k] = f.Type
-			}
-		}
-		fields, _ = fieldTypes.LoadOrStore(t, byKey)
-	}
-	return fields.(map[string]reflect.Type)[key]
-}
-
 // judge is what a Config of base's paths and defaults alone makes of read, the
 // keys of the document data: its types' refusal, starting with the file s
 // names, else the validators'. Required paths are not judged: another source
@@ -1284,16 +1246,16 @@ func (c *Config) judge(base state, read keysRead, data []byte, s Store) error {
 func (s state) alone() state {
 	items := make(map[string]configItem, len(s.items))
 	for path, item := range s.items {
-		item.values = nil
+		item.values, item.currentValue = nil, item.defaultValue
 		items[path] = item
 	}
-	s.items, s.store, s.unknown, s.args, s.built = items, nil, nil, nil, false
+	s.items, s.store, s.unknown, s.args, s.built, s.held = items, nil, nil, nil, false, 0
 	return s
 }
 
 // judged is judge over alone, a state of defaults alone, whose items map it writes
 func (c *Config) judged(alone state, read keysRead, data []byte, s Store) error {
-	next := &candidate{state: alone, owned: make(map[string]bool), all: true}
+	next := &candidate{state: alone}
 	err := read.refusal(false)
 	if err == nil {
 		err = next.replaceSource(SourceFile, read.values)
@@ -1316,10 +1278,12 @@ func (c *Config) SetTemplate(doc []byte) error {
 	if err != nil {
 		return placed("template", err)
 	}
+	doc = slices.Clone(doc)
 	return c.publish(func(next *candidate) error { return next.setTemplate(root, doc) })
 }
 
-// setTemplate makes root, the tree doc parsed to, the defaults, and doc the template
+// setTemplate makes root, the tree doc parsed to, the defaults, and doc, the
+// candidate's own from here, the template
 func (n *candidate) setTemplate(root map[string]any, doc []byte) error {
 	read := n.fileKeys(root)
 	err := read.refusal(false)
@@ -1328,7 +1292,7 @@ func (n *candidate) setTemplate(root map[string]any, doc []byte) error {
 	}
 	for _, path := range slices.Sorted(maps.Keys(read.values)) {
 		if err == nil { // a value keeps its TOML type, as a file's does
-			if _, err = admitValue(path, n.items[path], SourceFile, read.values[path]); err == nil {
+			if _, err = admitValue(path, n.items[path], SourceFile, read.values[path], false); err == nil {
 				err = n.set(SourceDefault, path, read.values[path])
 			}
 		}
@@ -1337,7 +1301,7 @@ func (n *candidate) setTemplate(root map[string]any, doc []byte) error {
 		return placed("template", err)
 	}
 	if n.template = nil; len(doc) > 0 {
-		n.template = slices.Clone(doc)
+		n.template = doc
 	}
 	return nil
 }
@@ -1643,7 +1607,7 @@ func (s *state) fillSource(held keysRead, left *budget) (*toml.Document, error) 
 		table, isTable := shipped.values[path].(map[string]any)
 		mine, both := held.values[path].(map[string]any)
 		_, open := s.open[path]
-		switch _, err := admitValue(path, s.items[path], SourceFile, shipped.values[path]); {
+		switch _, err := admitValue(path, s.items[path], SourceFile, shipped.values[path], false); {
 		case err != nil, isTable && both && !open:
 			cut = append(cut, strings.Split(path, "."))
 		case isTable && both:
@@ -2410,21 +2374,18 @@ func fileValue(v reflect.Value, depth int) (any, error) {
 	}
 	switch v.Kind() {
 	case reflect.Struct:
-		out := make(map[string]any)
-		for i := 0; i < v.NumField(); i++ {
-			f := v.Type().Field(i)
-			if !f.IsExported() || fieldKey(f) == "-" {
-				continue
-			}
-			value, err := fileValue(v.Field(i), depth+1)
+		s := shapeOf(v.Type())
+		out := make(map[string]any, len(s.fields))
+		for i := range s.fields {
+			f := &s.fields[i]
+			value, err := fileValue(v.Field(f.index), depth+1)
 			if err != nil {
 				return nil, err
 			}
-			key := fieldKey(f)
-			if _, exists := out[key]; exists {
-				return nil, fmt.Errorf("duplicate TOML field %q", key)
+			if i == s.distinct {
+				return nil, s.repeated()
 			}
-			out[key] = value
+			out[f.key] = value
 		}
 		return out, nil
 	case reflect.Map:

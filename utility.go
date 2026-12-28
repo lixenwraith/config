@@ -150,11 +150,9 @@ func (c *Config) Validate(required ...string) error {
 func (s *state) missing(required ...string) error {
 	var missing []string
 	if len(required) == 0 {
-		for path, item := range s.items {
-			if item.required {
-				if _, set := s.supplier(item); !set {
-					missing = append(missing, path)
-				}
+		for path, m := range s.marks {
+			if _, set := s.supplier(s.items[path]); m.required && !set {
+				missing = append(missing, path)
 			}
 		}
 		slices.Sort(missing)
@@ -207,7 +205,7 @@ func debugText(v any) string {
 }
 
 // nameText is a name as an error shows it, escaped as a file's name is
-func nameText(name string) string { return pathText.Replace(debugText(name)) }
+func nameText(name string) string { return pathText(debugText(name)) }
 
 // Dump writes the effective values to stdout as TOML
 func (c *Config) Dump() error {
@@ -255,20 +253,21 @@ func GetTyped[T any](c *Config, path string) (T, error) {
 	var zero T
 	c.mutex.RLock()
 	item, exists := c.items[path]
+	raw := item.currentValue
 	c.mutex.RUnlock()
 	if !exists {
 		return zero, wrapError(ErrPathNotFound, fmt.Errorf("path %q not found", path))
 	}
 	// Straight from the held value: a decode shares nothing with what it reads
 	var scalar T
-	if done, err := decodeScalarConfig(item.currentValue, &scalar); done {
+	if done, err := decodeScalarConfig(raw, &scalar); done {
 		if err != nil {
 			return zero, err
 		}
 		return scalar, nil
 	}
 	var target T
-	if err := decodeConfig(item.currentValue, &target); err != nil {
+	if err := decodeConfig(raw, &target); err != nil {
 		return zero, err
 	}
 	return target, nil
@@ -280,8 +279,8 @@ func GetTyped[T any](c *Config, path string) (T, error) {
 func GetTypedWithDefault[T any](c *Config, path string, defaultValue T) (T, error) {
 	c.mutex.RLock()
 	item, exists := c.items[path]
-	c.mutex.RUnlock()
 	raw := item.currentValue
+	c.mutex.RUnlock()
 	if !exists {
 		owned, err := admitDefault(path, defaultValue)
 		if err == nil {

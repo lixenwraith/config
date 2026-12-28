@@ -15,11 +15,16 @@ import (
 )
 
 type configItem struct {
-	required     bool
-	envName      string // the variable LoadEnv reads, in place of the transform's name
+	path         string // as registered: what a load keys its value by
 	defaultValue any
 	values       *[len(slots)]any // what each of slots holds, nil for none; never written once made
 	currentValue any              // the first value in precedence order
+}
+
+// mark is what few paths have, so no item holds it
+type mark struct {
+	required bool   // a source must set the path
+	env      string // the variable LoadEnv reads, in place of the transform's name
 }
 
 // slots are the sources that hold values of their own, by their place in an item
@@ -55,8 +60,8 @@ type SecurityOptions struct {
 	MaxFileSize          int64       // bytes; zero for DefaultMaxFileSize
 }
 
-// state is what a publication replaces whole. Once published, its items map and
-// each item's values map are never written again: a candidate clones what it changes.
+// state is what a publication replaces whole. Once published, its maps and each
+// item's values are never written again: a candidate clones what it changes.
 type state struct {
 	items    map[string]configItem
 	options  LoadOptions
@@ -64,12 +69,14 @@ type state struct {
 	document []byte              // the file source's text as applied, nil while it holds none
 	template []byte              // the document the defaults came from, which Upgrade fills from and a new file starts as
 	open     map[string]keyNames // the open tables by path, judged and filled key by key (WithOpenTable)
-	tables   map[string]bool     // the tables the paths lie in, nil until a registration reads them; never written once published
+	tables   map[string]bool     // every table a path lies in; never written once published
+	marks    map[string]mark     // by path, what few paths have; never written once published
 	sum      digest              // of what the store held when the file source was last applied
 	unknown  map[Source][]string // by source, what its last load held that no path takes
 	args     []string            // the command line's words that are no flag
 	envVar   string              // discovery's variable, which no environment load lists as unknown
 	built    bool                // Build ran: every publication checks the required paths
+	held     uint8               // a bit per slot: clear, no item holds a value of that source, so no pass looks for one
 }
 
 // Config manages application configuration, read as a dynamic key-value store,
@@ -112,10 +119,8 @@ func NewWithOptions(opts LoadOptions) *Config {
 type candidate struct {
 	state
 	before    map[string]configItem // the published items it started from
-	sole      string                // the first path it changed, its effective value due
-	owned     map[string]bool       // the paths it changed after that one; none kept once all are due
-	all       bool                  // every effective value is due: the precedence moved, or every path is new
 	ownTables bool                  // tables is a map of its own
+	ownMarks  bool                  // and so is marks
 	fileMoved bool                  // the file source was replaced: a staged reload is stale
 	owed      []string              // the paths given a runtime value, which a Persist owes its store
 	guard     func() error          // run under mutex before the swap; an error ends the publication
@@ -168,30 +173,20 @@ func (c *Config) publish(edit func(next *candidate) error) error {
 	return nil
 }
 
-// check is what every publication passes, in order: the effective values, the
-// required paths once Build has run, the typed validators on a struct decoded for
-// them, each validator on a Config of the candidate alone. A validator's refusal
-// reads as the validator worded it.
+// check is what every publication passes, in order: the required paths once
+// Build has run, the typed validators on a struct decoded for them, each
+// validator on a Config of the candidate alone. A validator's refusal reads as
+// the validator worded it.
 func (c *Config) check(next *candidate) error {
-	// A required path the candidate left alone was set when its own state passed
-	var required []string
-	for path, item := range next.due {
-		item.currentValue = next.effective(item)
-		next.items[path] = item
-		if item.required && next.built {
-			required = append(required, path)
-		}
-	}
-	if len(required) > 0 {
-		slices.Sort(required)
-		if err := next.missing(required...); err != nil {
+	if next.built && len(next.marks) > 0 {
+		if err := next.missing(); err != nil {
 			return err
 		}
 	}
 	if len(c.typed) > 0 {
 		// Not AsStruct's snapshot: a validator may write through the pointer
 		target := reflect.New(c.structCache.targetType)
-		if err := decodeConfig(navigateToPath(next.nested(""), c.structCache.prefix), target.Interface()); err != nil {
+		if err := next.decodeAt(c.structCache.prefix, target.Interface()); err != nil {
 			return err
 		}
 		for _, validator := range c.typed {
@@ -210,26 +205,6 @@ func (c *Config) check(next *candidate) error {
 	return nil
 }
 
-// due yields the items whose effective value the candidate may have moved
-func (n *candidate) due(yield func(string, configItem) bool) {
-	if n.all {
-		for path, item := range n.items {
-			if !yield(path, item) {
-				return
-			}
-		}
-		return
-	}
-	if item, registered := n.items[n.sole]; registered && n.sole != "" && !yield(n.sole, item) {
-		return
-	}
-	for path := range n.owned {
-		if item, registered := n.items[path]; registered && !yield(path, item) {
-			return
-		}
-	}
-}
-
 // detached is a Config of s with its own locks and cache, no watcher and no
 // validators: what a validator is given, and where Clone starts
 func (c *Config) detached(s state) *Config {
@@ -240,42 +215,35 @@ func (c *Config) detached(s state) *Config {
 	return d
 }
 
-// own gives path's item, which the candidate puts back changed, and makes its
-// effective value due
-func (n *candidate) own(path string) configItem {
-	switch {
-	case n.all, path == n.sole:
-	case n.sole == "":
-		n.sole = path // most publications change one path: no set made for it
-	default:
-		if n.owned == nil {
-			n.owned = make(map[string]bool)
-		}
-		n.owned[path] = true
-		// Past a quarter of the paths, a pass over all costs less than their set
-		if len(n.owned) > 8 && len(n.owned) > len(n.items)/4 {
-			n.all, n.owned = true, nil
-		}
-	}
-	return n.items[path]
-}
-
-// put gives path's item value in source, nil taking it away
+// put gives path's item value in source, nil taking it away, and the effective
+// value that leaves it: every writer of an item sets that, so no pass does
 func (n *candidate) put(path string, source Source, value any) {
-	item := n.own(path)
+	item, slot := n.items[path], slices.Index(slots[:], source)
 	values := new([len(slots)]any)
 	if item.values != nil {
 		*values = *item.values
 	}
-	values[slices.Index(slots[:], source)] = value
+	values[slot] = value
 	item.values = values
-	n.items[path] = item
+	item.currentValue = n.effective(item)
+	if n.items[path] = item; value != nil {
+		n.held |= 1 << slot
+	}
+}
+
+// rank gives every item its effective value again, once the precedence moved
+func (n *candidate) rank() {
+	order, ranked := n.ranked()
+	for path, item := range n.items {
+		item.currentValue = item.first(order[:ranked])
+		n.items[path] = item
+	}
 }
 
 // changed lists, in path order, the paths whose effective value the candidate moved
 func (n *candidate) changed() []string {
 	var paths []string
-	for path, item := range n.due {
+	for path, item := range n.items {
 		if !reflect.DeepEqual(n.before[path].currentValue, item.currentValue) {
 			paths = append(paths, path)
 		}
@@ -293,7 +261,8 @@ func (c *Config) SetLoadOptions(opts LoadOptions) error {
 		return err
 	}
 	return c.publish(func(next *candidate) error {
-		next.options, next.all = opts, true
+		next.options = opts
+		next.rank()
 		return nil
 	})
 }
@@ -312,7 +281,8 @@ func (c *Config) SetPrecedence(sources ...Source) error {
 			return errDropped
 		}
 		done = next
-		next.options.Sources, next.all = sources, true
+		next.options.Sources = sources
+		next.rank()
 		return nil
 	})
 	if err != nil {
@@ -453,7 +423,7 @@ func (n *candidate) set(source Source, path string, value any) error {
 		return nil
 	}
 	if source != SourceDefault {
-		value, err := admitValue(path, item, source, value)
+		value, err := admitValue(path, item, source, value, true)
 		if err != nil {
 			return err
 		}
@@ -473,8 +443,8 @@ func (n *candidate) set(source Source, path string, value any) error {
 	if err != nil {
 		return refused(path, err)
 	}
-	item = n.own(path)
 	item.defaultValue = typed
+	item.currentValue = n.effective(item)
 	n.items[path] = item
 	return nil
 }
@@ -516,12 +486,11 @@ func (c *Config) Reset() error {
 	return c.publish(func(next *candidate) error {
 		for path, item := range next.items {
 			if item.values != nil {
-				item = next.own(path)
-				item.values = nil
+				item.values, item.currentValue = nil, item.defaultValue
 				next.items[path] = item
 			}
 		}
-		next.unknown, next.args, next.document, next.fileMoved = nil, nil, nil, true
+		next.held, next.unknown, next.args, next.document, next.fileMoved = 0, nil, nil, nil, true
 		return nil
 	})
 }
@@ -532,6 +501,9 @@ func (c *Config) ResetSource(source Source) error {
 			if _, held := item.held(source); held {
 				next.put(path, source, nil)
 			}
+		}
+		if slot := slices.Index(slots[:], source); slot >= 0 {
+			next.held &^= 1 << slot
 		}
 		next.setUnknown(source, nil)
 		switch source {
@@ -557,7 +529,7 @@ func (c *Config) AsStruct() (any, error) {
 	version := c.version.Load()
 	if !cache.populated || cache.version != version {
 		next := reflect.New(cache.targetType)
-		if err := decodeConfig(navigateToPath(c.nested(""), cache.prefix), next.Interface()); err != nil {
+		if err := c.decodeAt(cache.prefix, next.Interface()); err != nil {
 			return nil, err
 		}
 		cache.snapshot = next.Interface()
@@ -604,18 +576,30 @@ func (n *candidate) setUnknown(source Source, keys []string) {
 	}
 }
 
-// supplier is the first source in precedence order that holds a value for item,
-// SourceDefault and false when none does
-func (s *state) supplier(item configItem) (Source, bool) {
-	if item.values == nil {
-		return SourceDefault, false
-	}
+// ranked is the slots in precedence order, those after the default left out:
+// a source listed there never applies
+func (s *state) ranked() (order [len(slots)]int, n int) {
 	for _, source := range s.options.Sources {
 		if source == SourceDefault {
 			break
 		}
-		if _, held := item.held(source); held {
-			return source, true
+		if slot := slices.Index(slots[:], source); slot >= 0 && !slices.Contains(order[:n], slot) {
+			order[n] = slot
+			n++
+		}
+	}
+	return order, n
+}
+
+// supplier is the first source in precedence order that holds a value for item,
+// SourceDefault and false when none does
+func (s *state) supplier(item configItem) (Source, bool) {
+	if item.values != nil {
+		order, n := s.ranked()
+		for _, slot := range order[:n] {
+			if item.values[slot] != nil {
+				return slots[slot], true
+			}
 		}
 	}
 	return SourceDefault, false
@@ -623,9 +607,18 @@ func (s *state) supplier(item configItem) (Source, bool) {
 
 // effective is item's value from the source that supplies it, else its default
 func (s *state) effective(item configItem) any {
-	if source, held := s.supplier(item); held {
-		value, _ := item.held(source)
-		return value
+	order, n := s.ranked()
+	return item.first(order[:n])
+}
+
+// first is item's value in the first of order's slots that holds one, else its default
+func (item configItem) first(order []int) any {
+	if item.values != nil {
+		for _, slot := range order {
+			if value := item.values[slot]; value != nil {
+				return value
+			}
+		}
 	}
 	return item.defaultValue
 }

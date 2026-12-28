@@ -7,6 +7,7 @@ import (
 	"reflect"
 	"slices"
 	"strings"
+	"unicode"
 	"unicode/utf8"
 )
 
@@ -85,7 +86,7 @@ func sourceOrder(sources []Source) ([]Source, error) {
 }
 
 func validSource(source Source) bool {
-	return slices.Contains(DefaultLoadOptions().Sources, source)
+	return source == SourceDefault || slices.Contains(slots[:], source)
 }
 
 // LoadEnv replaces the environment source with the variables set now and keeps
@@ -94,9 +95,9 @@ func validSource(source Source) bool {
 // and, but for a required path's or a validator's refusal, name the variable or
 // the whitelist's path.
 func (c *Config) LoadEnv(prefix string) error {
-	opts, items := c.envOptions(prefix)
+	opts, published := c.envOptions(prefix)
 	opts.EnvPrefix = prefix // none is a prefix too: this load reads by it, and keeps it
-	env, err := readEnv(opts, items)
+	env, err := readEnv(opts, published)
 	if err == nil {
 		err = c.publish(func(next *candidate) error {
 			next.options.EnvPrefix = prefix
@@ -107,27 +108,27 @@ func (c *Config) LoadEnv(prefix string) error {
 }
 
 // envOptions gives the options an environment call reads by, under prefix when
-// it names one and under the Config's own otherwise, and the published paths
-func (c *Config) envOptions(prefix string) (LoadOptions, map[string]configItem) {
+// it names one and under the Config's own otherwise, and the published state
+func (c *Config) envOptions(prefix string) (LoadOptions, state) {
 	c.mutex.RLock()
 	defer c.mutex.RUnlock()
 	opts := c.options
 	if prefix != "" {
 		opts.EnvPrefix = prefix
 	}
-	return opts, c.items
+	return opts, c.state
 }
 
 // DiscoverEnv maps each path whose variable is set to the variable's name, read
 // under prefix, else under the prefix the Config keeps
 func (c *Config) DiscoverEnv(prefix string) map[string]string {
-	opts, items := c.envOptions(prefix)
+	opts, published := c.envOptions(prefix)
 	discovered := make(map[string]string)
-	for path, name := range envNames(opts, items) {
+	published.variables(opts, func(path, name string) {
 		if _, set := lookupEnv(name); set {
 			discovered[path] = name
 		}
-	}
+	})
 	return discovered
 }
 
@@ -136,15 +137,15 @@ func (c *Config) DiscoverEnv(prefix string) map[string]string {
 // reads back; a value without one, as a table, is left out, as is a variable two
 // paths share, which LoadEnv refuses
 func (c *Config) ExportEnv(prefix string) map[string]string {
-	opts, items := c.envOptions(prefix)
-	names := envNames(opts, items)
-	readers := make(map[string]int, len(names))
-	for _, name := range names {
+	opts, published := c.envOptions(prefix)
+	names, readers := make(map[string]string), make(map[string]int)
+	published.variables(opts, func(path, name string) {
+		names[path] = name
 		readers[name]++
-	}
+	})
 	exports := make(map[string]string)
 	for path, name := range names {
-		if text, ok := envText(items[path]); ok && readers[name] == 1 {
+		if text, ok := envText(published.items[path]); ok && readers[name] == 1 {
 			exports[name] = text
 		}
 	}
@@ -200,30 +201,32 @@ func (n *candidate) loadEnv(env envRead) error {
 	return nil
 }
 
-// readEnv reads the variable of each path in items. A variable unset since the
-// last load is not among the values, so the load takes its value away. With no
-// prefix, transform or variable of a path's own it reads, and makes, nothing.
-func readEnv(opts LoadOptions, items map[string]configItem) (envRead, error) {
+// readEnv reads the variable of each path of s, a state published or staged,
+// whose maps nothing writes. A variable unset since the last load is not among
+// the values, so the load takes its value away. With no prefix, transform or
+// variable of a path's own it reads, and makes, nothing.
+func readEnv(opts LoadOptions, s state) (envRead, error) {
 	var env envRead
-	var set []string // the paths whose variable is set
-	for path, item := range items {
-		if name, read := envVariable(opts, path, item); read {
-			if value, ok := lookupEnv(name); ok {
-				if set = append(set, path); env.values == nil {
-					env.values, env.names = make(map[string]any), make(map[string]string)
-				}
-				env.values[path], env.names[path] = value, name
+	s.variables(opts, func(path, name string) {
+		if value, ok := lookupEnv(name); ok {
+			if env.values == nil {
+				env.values, env.names = make(map[string]any), make(map[string]string)
 			}
+			env.values[path], env.names[path] = value, name
 		}
-	}
+	})
 	if len(opts.EnvWhitelist) > 0 {
 		for _, path := range slices.Sorted(maps.Keys(opts.EnvWhitelist)) {
-			if _, registered := items[path]; opts.EnvWhitelist[path] && !registered {
+			if _, registered := s.items[path]; opts.EnvWhitelist[path] && !registered {
 				return env, wrapError(ErrPathNotRegistered, fmt.Errorf("EnvWhitelist: path %q is not registered", path))
 			}
 		}
 	}
 	// In path order, so of two paths that share a variable the same one is named first
+	set := make([]string, 0, len(env.names)) // the paths whose variable is set
+	for path := range env.names {
+		set = append(set, path)
+	}
 	slices.Sort(set)
 	byVar := make(map[string]string, len(set)) // each variable set, to the path that reads it
 	for _, path := range set {
@@ -245,37 +248,34 @@ func readEnv(opts LoadOptions, items map[string]configItem) (envRead, error) {
 	return env, nil
 }
 
-// envVariable names the variable path reads, when the whitelist admits it: its
-// own, else the custom transform's, else EnvName's under a prefix; without any
-// the path is not read
-func envVariable(opts LoadOptions, path string, item configItem) (name string, read bool) {
-	if opts.EnvWhitelist != nil && !opts.EnvWhitelist[path] {
-		return "", false
-	}
-	switch {
-	case item.envName != "":
-		return item.envName, true
-	case opts.EnvTransform != nil:
-		return opts.EnvTransform(path), true
-	case opts.EnvPrefix != "":
-		return EnvName(opts.EnvPrefix, path), true
-	}
-	return "", false
-}
-
-// envNames maps each path the environment reads to its variable. items is a
-// published map, read under no lock, since a transform may read the Config.
-func envNames(opts LoadOptions, items map[string]configItem) map[string]string {
-	var names map[string]string
-	for path, item := range items {
-		if name, read := envVariable(opts, path, item); read {
-			if names == nil {
-				names = make(map[string]string, len(items))
+// variables gives each path the environment reads, where the whitelist admits it,
+// with its variable: its own, else the custom transform's, else EnvName's under a
+// prefix; without any a path is not read. s is read under no lock, since a
+// transform may read the Config.
+func (s state) variables(opts LoadOptions, each func(path, name string)) {
+	admits := func(path string) bool { return opts.EnvWhitelist == nil || opts.EnvWhitelist[path] }
+	if opts.EnvTransform == nil && opts.EnvPrefix == "" {
+		for path, m := range s.marks {
+			if m.env != "" && admits(path) {
+				each(path, m.env)
 			}
-			names[path] = name
 		}
+		return
 	}
-	return names
+	for path := range s.items {
+		if !admits(path) {
+			continue
+		}
+		name := s.marks[path].env
+		switch {
+		case name != "":
+		case opts.EnvTransform != nil:
+			name = opts.EnvTransform(path)
+		default:
+			name = EnvName(opts.EnvPrefix, path)
+		}
+		each(path, name)
+	}
 }
 
 // EnvName is the variable the default rule reads path from under prefix:
@@ -294,7 +294,12 @@ func EnvName(prefix, path string) string {
 			b.WriteByte(c)
 		default:
 			// Beyond ASCII a letter's capital may be longer than the letter
-			return prefix + strings.ToUpper(strings.NewReplacer(".", "_", "-", "_").Replace(path))
+			return prefix + strings.Map(func(r rune) rune {
+				if r == '.' || r == '-' {
+					return '_'
+				}
+				return unicode.ToUpper(r)
+			}, path)
 		}
 	}
 	return b.String()
@@ -340,41 +345,80 @@ func (n *candidate) commandLine(values map[string]any, unknown, words []string) 
 	return nil
 }
 
-// replaceSource makes values the whole of source: a path they lack loses its
-// value. Of several refused values the first in path order is reported, every
-// run, and a refusal leaves the candidate as it was.
+// replaceSource makes values, which no one else holds, the whole of source, kept
+// as they are: a path they lack loses its value. Of several refused values the
+// first in path order is reported, every run, and a refusal leaves the candidate
+// as it was.
 func (n *candidate) replaceSource(source Source, values map[string]any) error {
-	type admitted struct {
-		path  string
-		value any
-	}
-	var refusal error
-	var at string // the path refused, the first in path order so far
-	accepted := make([]admitted, 0, len(values))
+	load := admission{n: n, source: source, accepted: make([]admitted, 0, len(values))}
 	for path, value := range values {
-		item, ok := n.items[path]
-		if !ok {
-			continue // unregistered since the source was read
-		}
-		owned, err := admitValue(path, item, source, value)
-		if err == nil {
-			accepted = append(accepted, admitted{path, owned})
-		} else if refusal == nil || path < at {
-			refusal, at = err, path
+		if item, ok := n.items[path]; ok { // else unregistered since the source was read
+			load.take(item, value)
 		}
 	}
-	if refusal != nil {
-		return refusal
+	return load.replace()
+}
+
+// admission is a source's replacement under way: the values admitted so far and
+// the refusal that stands, the candidate untouched until replace
+type admission struct {
+	n        *candidate
+	source   Source
+	accepted []admitted
+	refusal  error
+	at       string // the path refused, the first in path order so far
+}
+
+type admitted struct {
+	path  string
+	value any
+}
+
+// take admits value, the load's own, for item's path
+func (a *admission) take(item configItem, value any) {
+	owned, err := admitValue(item.path, item, a.source, value, false)
+	if err == nil {
+		a.accepted = append(a.accepted, admitted{item.path, owned})
+	} else if a.refusal == nil || item.path < a.at {
+		a.refusal, a.at = err, item.path
 	}
-	for path, item := range n.items {
-		if _, held := item.held(source); held {
-			if _, set := values[path]; !set {
-				n.put(path, source, nil)
+}
+
+// replace makes what was taken the whole of the source, or returns the refusal
+func (a *admission) replace() error {
+	if a.refusal != nil {
+		return a.refusal
+	}
+	n, slot := a.n, slices.Index(slots[:], a.source)
+	if n.held&(1<<slot) != 0 {
+		set := make(map[string]bool, len(a.accepted))
+		for _, taken := range a.accepted {
+			set[taken.path] = true
+		}
+		for path, item := range n.items {
+			if _, held := item.held(a.source); held && !set[path] {
+				n.put(path, a.source, nil)
 			}
 		}
 	}
-	for _, a := range accepted {
-		n.put(a.path, source, a.value)
+	// As put, the arrays made eight at a time: a size the allocator rounds no further
+	var block [][len(slots)]any
+	order, ranked := n.ranked()
+	for i, taken := range a.accepted {
+		if len(block) == 0 {
+			block = make([][len(slots)]any, min(8, len(a.accepted)-i))
+		}
+		item, values := n.items[taken.path], &block[0]
+		if block = block[1:]; item.values != nil {
+			*values = *item.values
+		}
+		values[slot] = taken.value
+		item.values = values
+		item.currentValue = item.first(order[:ranked])
+		n.items[taken.path] = item
+	}
+	if n.held &^= 1 << slot; len(a.accepted) > 0 {
+		n.held |= 1 << slot
 	}
 	return nil
 }

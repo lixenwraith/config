@@ -29,6 +29,13 @@ type Builder struct {
 	validators      []ValidatorFunc
 	typedValidators []reflect.Value
 	open            map[string]keyNames
+
+	// What a template, discovery and a flag set alone need is reached through
+	// these, so a program that asks for none links none of it
+	setTemplate func(*candidate, map[string]any, []byte) error
+	discover    func(*Builder, []string, *flagsRead) (string, []string, error)
+	readFlags   func(*flag.FlagSet) flagsRead
+	bindFlags   func(*candidate, *flagsRead, map[string]string) (func(string) string, error)
 }
 
 // ValidatorFunc judges a state before it is published: c answers for that state
@@ -78,7 +85,7 @@ func (b *Builder) Build() (*Config, error) {
 	} else if len(b.typedValidators) > 0 {
 		return nil, wrapError(ErrNotConfigured, errors.New("WithTypedValidator needs WithTarget: it validates the target's type"))
 	}
-	var staged map[string]configItem
+	var staged state
 	if schema != nil {
 		var err error
 		if staged, err = stageStruct(b.prefix, schema); err != nil {
@@ -99,13 +106,14 @@ func (b *Builder) Build() (*Config, error) {
 	case store == nil && b.file != "":
 		store = cfg.fileStore(b.file)
 	}
-	var flags flagsRead
+	var flags *flagsRead // made only for a flag set: a func value's argument is the heap's
 	if b.flags != nil {
-		flags = readFlags(b.flags)
+		read := b.readFlags(b.flags)
+		flags = &read
 	}
 	if b.discovery != nil {
 		var path string
-		if path, args, err = b.discover(args, &flags); err != nil {
+		if path, args, err = b.discover(b, args, flags); err != nil {
 			return nil, err
 		} else if path != "" {
 			store = cfg.fileStore(path)
@@ -133,6 +141,8 @@ func (b *Builder) Build() (*Config, error) {
 			missing, found = err, false
 		} else if err != nil {
 			return nil, err
+		} else if data == nil || !fresh(store) {
+			data = append([]byte{}, data...) // the Config's own, and never nil
 		}
 	}
 	if reads(SourceEnv) {
@@ -141,7 +151,7 @@ func (b *Builder) Build() (*Config, error) {
 
 	err = cfg.publish(func(next *candidate) error {
 		// The store is kept even when its document is missing, so a watcher finds the file later
-		next.options, next.all, next.built, next.store = opts, true, true, store
+		next.options, next.built, next.store = opts, true, store
 		if b.discovery != nil {
 			next.envVar = b.discovery.EnvVar
 		}
@@ -150,12 +160,12 @@ func (b *Builder) Build() (*Config, error) {
 			return err
 		}
 		if b.template != nil {
-			if err := next.setTemplate(shipped, b.template); err != nil {
+			if err := b.setTemplate(next, shipped, b.template); err != nil {
 				return err
 			}
 		}
 		if found {
-			if err := next.applyFile(root, data, digestOf(data), store); err != nil {
+			if err := next.apply(root, data, digestOf(data), store); err != nil {
 				return err
 			}
 		}
@@ -166,7 +176,7 @@ func (b *Builder) Build() (*Config, error) {
 		switch {
 		case !reads(SourceCLI):
 		case b.flags != nil:
-			name, cliErr = flags.name, next.bindFlags(&flags, b.flagNames)
+			name, cliErr = b.bindFlags(next, flags, b.flagNames)
 		default:
 			cliErr = next.loadCLI(args)
 		}
@@ -238,7 +248,7 @@ func (b *Builder) WithFile(path string) *Builder {
 // WithTemplate makes doc the template, as SetTemplate does, once the defaults
 // are registered: its values replace theirs
 func (b *Builder) WithTemplate(doc []byte) *Builder {
-	b.template = append([]byte{}, doc...)
+	b.template, b.setTemplate = append([]byte{}, doc...), (*candidate).setTemplate
 	return b
 }
 
@@ -266,7 +276,10 @@ func (b *Builder) WithFlags(fs *flag.FlagSet, names map[string]string) *Builder 
 		b.err = errNoFlags
 		return b
 	}
-	b.flags, b.flagNames = fs, maps.Clone(names)
+	b.flags, b.flagNames, b.readFlags = fs, maps.Clone(names), readFlags
+	b.bindFlags = func(next *candidate, flags *flagsRead, names map[string]string) (func(string) string, error) {
+		return flags.name, next.bindFlags(flags, names)
+	}
 	return b
 }
 
@@ -343,13 +356,13 @@ type keyNames func(string) (string, bool)
 // found leaves WithFile's or WithStore's. A flag without a value fails Build.
 func (b *Builder) WithFileDiscovery(opts FileDiscoveryOptions) *Builder {
 	opts.Extensions, opts.Paths = slices.Clone(opts.Extensions), slices.Clone(opts.Paths)
-	b.discovery = &opts
+	b.discovery, b.discover = &opts, discover
 	return b
 }
 
-// discover returns the path discovery picks, "" for none, and the arguments
+// discover returns the path b's discovery picks, "" for none, and the arguments
 // without its flag, which it takes out of flags when a flag set is the command line
-func (b *Builder) discover(args []string, flags *flagsRead) (path string, rest []string, err error) {
+func discover(b *Builder, args []string, flags *flagsRead) (path string, rest []string, err error) {
 	opts := b.discovery
 	if name := strings.TrimLeft(opts.CLIFlag, "-"); name != "" {
 		place, given := "flag -"+name, false
