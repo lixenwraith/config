@@ -1088,6 +1088,30 @@ func TestUpgradeRenamesAKeyToThePathThatTookItsPlace(t *testing.T) {
 	}
 }
 
+// A validator's refusal of a key an upgrade renamed tells the line the store
+// writes it on, where it still has its old name. The upgrade's own judgment,
+// of the document over the defaults, passes: the runtime's value refuses.
+func TestARenamedKeysRefusalTellsItsOldLine(t *testing.T) {
+	slow := &KeyError{Path: "limits.rate", Err: errors.New("at most 5 where all listen")}
+	valid := func(c *Config) error {
+		rate, _ := GetTyped[int](c, "limits.rate")
+		if listen, _ := GetTyped[string](c, "listen"); rate > 5 && listen == "all" {
+			return slow
+		}
+		return nil
+	}
+	c, err := NewBuilder().WithTarget(&upgradeSettings{}).WithArgs(nil).WithUpgradeOptions(UpgradeOptions{Renames: upgradeRenames}).WithValidator(valid).Build()
+	mustNoError(t, err)
+	mustNoError(t, c.Set("listen", "all"))
+	m := &Memory{}
+	mustNoError(t, m.Store([]byte("# where\nbind = \"a\"\n\n# how fast\nrate = 9\n")))
+	_, err = c.LoadUpgraded(m)
+	told, ok := errors.AsType[*KeyError](err)
+	if !ok || !errors.Is(err, slow) || told.Key != "limits.rate" || told.Line != 5 {
+		t.Fatalf("LoadUpgraded: %v, told %+v; want limits.rate refused at line 5, where the store writes rate", err, told)
+	}
+}
+
 // A rename is checked where the options are set, in Build too: its path is
 // registered, its key a path that is not, lies under none, holds none and is
 // renamed to no other. One refused sets nothing: the options stay as they were.

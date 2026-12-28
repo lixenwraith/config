@@ -1056,14 +1056,15 @@ func lined(err error, text []byte) error {
 
 // inDocument is err, the validators' refusal of the state n's document made,
 // with the line that document writes each key they name on
-func inDocument(n *candidate, err error) error { return n.located(err, n.document) }
+func inDocument(n *candidate, err error) error { return n.located(err, n.document, false) }
 
 // located is err, the validators' refusal of a state the document text made,
 // with each KeyError they returned, alone or joined, in a copy that still
 // matches it and tells its Key, the Path where it names none, and the line
 // text writes that on where the file source supplies its path. A KeyError
-// they wrapped otherwise, or gave a line, stays theirs.
-func (s *state) located(err error, text []byte) error {
+// they wrapped otherwise, or gave a line, stays theirs. Where text is a
+// store's own, before its upgrade, a renamed key is found by its old name.
+func (s *state) located(err error, text []byte, upgraded bool) error {
 	f, ok := err.(*failure)
 	if !ok || f.kind != ErrValidation || f.text != "" {
 		return err
@@ -1080,7 +1081,9 @@ func (s *state) located(err error, text []byte) error {
 				told.Key = e.Path
 			}
 			if steps, ok := keySteps(told.Key); ok && s.supplied(steps) {
-				told.Line = toml.Line(text, steps...)
+				if told.Line = toml.Line(text, steps...); told.Line == 0 && upgraded && s.upgrades != nil && s.upgrades.named != nil {
+					told.Line = toml.Line(text, s.upgrades.named(s.upgrades.renames, steps)...)
+				}
 			}
 			return &told
 		case interface{ Unwrap() []error }:
@@ -1432,7 +1435,7 @@ func (c *Config) judged(alone state, read keysRead, data, held []byte, s Store) 
 	next.setUnknown(SourceFile, read.unknown)
 	next.document = data
 	if err = c.check(next); err != nil && held != nil {
-		err = next.located(err, held)
+		err = next.located(err, held, false)
 	}
 	return err
 }
@@ -1519,7 +1522,8 @@ type upgrading struct {
 	renames   [][2]string // each a key and the path that took its place, in the paths' order
 	kept      func(unknown []string) []Change
 	rename    func(*renaming) error
-	unrenamed func(run *renaming, changes ...[]Change) // set with rename
+	unrenamed func(run *renaming, changes ...[]Change)     // set with rename
+	named     func(renames [][2]string, steps []any) []any // set with rename
 }
 
 // renaming is what the renames of one Upgrade work on and leave. What a func
@@ -1572,7 +1576,7 @@ func (n *candidate) setUpgradeOptions(opts UpgradeOptions) error {
 		if err := n.overlap(from, n.holder(from)); err != nil {
 			return refuse(ErrInvalidPath, "%w", errors.Unwrap(err))
 		}
-		next.renames, next.rename, next.unrenamed = append(next.renames, [2]string{from, to}), renameKeys, unrenamed
+		next.renames, next.rename, next.unrenamed, next.named = append(next.renames, [2]string{from, to}), renameKeys, unrenamed, oldName
 	}
 	slices.SortFunc(next.renames, func(a, b [2]string) int { return cmp.Or(strings.Compare(a[1], b[1]), strings.Compare(a[0], b[0])) })
 	for i := 1; i < len(next.renames); i++ {
@@ -1625,6 +1629,19 @@ func renameKeys(run *renaming) error {
 	}
 	slices.SortFunc(run.renamed, func(a, b Change) int { return strings.Compare(a.Path, b.Path) })
 	return nil
+}
+
+// oldName is steps with the path a rename gave its key put back to that key,
+// steps as they are where none did: a store's own text still writes the key
+func oldName(renames [][2]string, steps []any) []any {
+	for _, r := range renames {
+		from, _ := keySteps(r[0])
+		to, ok := keySteps(r[1])
+		if ok && len(to) <= len(steps) && slices.Equal(steps[:len(to)], to) {
+			return slices.Concat(from, steps[len(to):])
+		}
+	}
+	return steps
 }
 
 // unrenamed gives the change that tells what became of each key toml would not
@@ -1828,7 +1845,7 @@ func (c *Config) upgraded(base state, data []byte) (*toml.Document, []Change, er
 			}
 		}
 		if len(gone) == 0 {
-			return nil, nil, base.located(refusal, nil) // what is refused still is no key the document writes
+			return nil, nil, base.located(refusal, nil, false) // what is refused still is no key the document writes
 		}
 	}
 	var keys []toml.Key // what the fill added
@@ -1874,7 +1891,7 @@ func (c *Config) upgraded(base state, data []byte) (*toml.Document, []Change, er
 		case len(final.scalars) > 0:
 			err = wrapError(ErrFileFormat, fmt.Errorf("the key %s could not be removed", final.scalars[0]))
 		case !reflect.DeepEqual(final.values, read.values):
-			err = base.located(judge(final), nil)
+			err = base.located(judge(final), nil, false)
 		}
 		if err != nil {
 			return nil, nil, err
@@ -2120,7 +2137,7 @@ func (c *Config) LoadUpgraded(s Store) ([]Change, error) {
 			return err
 		})
 		if err != nil && applied != nil {
-			err = applied.located(err, data)
+			err = applied.located(err, data, true)
 		}
 	}
 	if err != nil {
