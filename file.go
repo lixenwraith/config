@@ -1315,7 +1315,7 @@ func (n *candidate) setTemplate(root map[string]any, doc []byte) error {
 	}
 	for _, path := range slices.Sorted(maps.Keys(read.values)) {
 		if err == nil { // a value keeps its TOML type, as a file's does
-			if _, err = admitValue(path, n.items[path], SourceFile, read.values[path], false); err == nil {
+			if _, err = n.admitValue(path, n.items[path], SourceFile, read.values[path], false); err == nil {
 				err = n.set(SourceDefault, path, read.values[path])
 			}
 		}
@@ -1633,7 +1633,7 @@ func (s *state) fillSource(held keysRead, left *budget) (*toml.Document, error) 
 		table, isTable := shipped.values[path].(map[string]any)
 		mine, both := held.values[path].(map[string]any)
 		_, open := s.open[path]
-		switch _, err := admitValue(path, s.items[path], SourceFile, shipped.values[path], false); {
+		switch _, err := s.admitValue(path, s.items[path], SourceFile, shipped.values[path], false); {
 		case err != nil, isTable && both && !open:
 			cut = append(cut, strings.Split(path, "."))
 		case isTable && both:
@@ -1812,7 +1812,7 @@ func (c *Config) Persist(s Store) error {
 	}
 	values := make(map[string]any, len(owed))
 	for _, path := range slices.Sorted(maps.Keys(owed)) {
-		value, err := fileForm(path, base.items[path], owed[path])
+		value, err := base.fileForm(path, owed[path])
 		if err != nil {
 			return storeError(s, err)
 		}
@@ -1820,7 +1820,7 @@ func (c *Config) Persist(s Store) error {
 	}
 	// The document must load as a Config of the defaults alone takes it, or it is not stored
 	err := amend(s, func(old []byte) ([]byte, error) {
-		data, root, err := base.edit(old, base.template, values)
+		data, root, err := base.edit(old, base.template, values, true)
 		if err != nil || old != nil && bytes.Equal(old, data) {
 			return data, documentError(s, err)
 		}
@@ -1851,13 +1851,14 @@ func (c *Config) Persist(s Store) error {
 // text reads otherwise. Keys no path takes stay, but in a held list's table none
 // pairs with, and a nil value, one with no TOML form, leaves its key as it is.
 func (s *state) edited(old, start []byte, values map[string]any) ([]byte, error) {
-	data, _, err := s.edit(old, start, values)
+	data, _, err := s.edit(old, start, values, false)
 	return data, err
 }
 
 // edit is edited, with the tree its text parses to where a document was
-// edited, nil where the values alone were written
-func (s *state) edit(old, start []byte, values map[string]any) ([]byte, map[string]any, error) {
+// edited, nil where the values alone were written. over lays a table marked
+// overlay over the document's own keys, as Persist writes what the program set.
+func (s *state) edit(old, start []byte, values map[string]any, over bool) ([]byte, map[string]any, error) {
 	text := old
 	if old == nil {
 		text = slices.Clone(start) // a store is never handed the Config's own bytes
@@ -1882,10 +1883,17 @@ func (s *state) edit(old, start []byte, values map[string]any) ([]byte, map[stri
 	cost := work{size: int64(len(text))}
 	for _, path := range slices.Sorted(maps.Keys(values)) {
 		have, held := heldAt(doc.Tree(), path)
-		if values[path] == nil || held && reads(s.items[path], have, values[path]) {
+		want := values[path]
+		if over && overlaid(s.marks, path) {
+			want = laidOver(have, want)
+		}
+		if want == nil || held && s.reads(s.items[path], have, want) {
 			continue
 		}
-		value := keeping(values[path], have, reflect.TypeOf(s.items[path].defaultValue), 0)
+		value := keeping(want, have, reflect.TypeOf(s.items[path].defaultValue), 0)
+		if single(s.marks, path) {
+			value = s.asWritten(s.items[path], have, value)
+		}
 		differ, write = append(differ, path), append(write, value)
 		// Set finds the key twice, and parses a table's text again before it starts
 		was := cost.spent
@@ -2283,13 +2291,48 @@ func heldAt(tree map[string]any, path string) (any, bool) {
 
 // reads reports that have, a value a document holds, reads as want in item's
 // type: 0 on a float path reads as 0.0, and is not written again
-func reads(item configItem, have, want any) bool {
-	a, err := typedValue(item, have, false)
+func (s *state) reads(item configItem, have, want any) bool {
+	a, err := s.typedValue(item, have, false)
 	if err != nil {
 		return false
 	}
-	b, err := typedValue(item, want, false)
+	b, err := s.typedValue(item, want, false)
 	return err == nil && reflect.DeepEqual(a, b)
+}
+
+// laidOver is want, a table to write, over the keys of have, the table a
+// document holds: a key want lacks, or holds no value for, stays the document's
+func laidOver(have, want any) any {
+	was, held := have.(map[string]any)
+	now, table := want.(map[string]any)
+	if !held || !table {
+		return want
+	}
+	out := maps.Clone(was)
+	for k, v := range now {
+		if v != nil {
+			out[k] = v
+		}
+	}
+	return out
+}
+
+// asWritten is want, a table to write at item's path, marked single, with each
+// key's value as have, the table a document holds, wrote it where that reads
+// the same: one value is not written again as a list
+func (s *state) asWritten(item configItem, have, want any) any {
+	was, held := have.(map[string]any)
+	now, table := want.(map[string]any)
+	if !held || !table {
+		return want
+	}
+	out := maps.Clone(now)
+	for k, v := range was {
+		if w, set := now[k]; set && s.reads(item, map[string]any{k: v}, map[string]any{k: w}) {
+			out[k] = v
+		}
+	}
+	return out
 }
 
 // Save sets each registered path's effective value, in its default's type, in
@@ -2344,7 +2387,7 @@ func (s *state) saved(source Source) (map[string]any, error) {
 	saved := make(map[string]any, len(s.items))
 	for _, path := range slices.Sorted(maps.Keys(s.items)) {
 		value, _ := sourceValue(s.items[path], source)
-		value, err := fileForm(path, s.items[path], value)
+		value, err := s.fileForm(path, value)
 		if err != nil {
 			return nil, err
 		}
@@ -2353,14 +2396,14 @@ func (s *state) saved(source Source) (map[string]any, error) {
 	return saved, nil
 }
 
-// fileForm is value as a file holds it, in item's type, so the text "9090"
-// saves as 9090; nil for one with no TOML form. A value no file can hold is a
-// KeyError at path.
-func fileForm(path string, item configItem, value any) (any, error) {
+// fileForm is value as a file holds it, in the type of path's item, so the text
+// "9090" saves as 9090; nil for one with no TOML form. A value no file can hold
+// is a KeyError at path.
+func (s *state) fileForm(path string, value any) (any, error) {
 	if value == nil {
 		return nil, nil
 	}
-	value, err := typedValue(item, value, false)
+	value, err := s.typedValue(s.items[path], value, false)
 	if err == nil {
 		value, err = fileValue(reflect.ValueOf(value), 0)
 	}

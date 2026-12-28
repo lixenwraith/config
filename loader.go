@@ -145,7 +145,7 @@ func (c *Config) ExportEnv(prefix string) map[string]string {
 	})
 	exports := make(map[string]string)
 	for path, name := range names {
-		if text, ok := envText(published.items[path]); ok && readers[name] == 1 {
+		if text, ok := published.envText(published.items[path]); ok && readers[name] == 1 {
 			exports[name] = text
 		}
 	}
@@ -155,8 +155,8 @@ func (c *Config) ExportEnv(prefix string) map[string]string {
 // envText is the text LoadEnv reads back as item's effective value when that
 // differs from the default: a scalar, or a list's scalars joined by commas, which
 // none may hold. Empty text reads as unset, and a variable holds no NUL.
-func envText(item configItem) (string, bool) {
-	value, err := typedValue(item, item.currentValue, false)
+func (s *state) envText(item configItem) (string, bool) {
+	value, err := s.typedValue(item, item.currentValue, false)
 	if err != nil || reflect.DeepEqual(value, item.defaultValue) {
 		return "", false
 	}
@@ -376,7 +376,7 @@ type admitted struct {
 
 // take admits value, the load's own, for item's path
 func (a *admission) take(item configItem, value any) {
-	owned, err := admitValue(item.path, item, a.source, value, false)
+	owned, err := a.n.admitValue(item.path, item, a.source, value, false)
 	if err == nil {
 		a.accepted = append(a.accepted, admitted{item.path, owned})
 	} else if a.refusal == nil || item.path < a.at {
@@ -414,7 +414,9 @@ func (a *admission) replace() error {
 		}
 		values[slot] = taken.value
 		item.values = values
-		item.currentValue = item.first(order[:ranked])
+		if item.currentValue = item.first(order[:ranked]); overlaid(n.marks, taken.path) {
+			item.currentValue = item.laid(order[:ranked])
+		}
 		n.items[taken.path] = item
 	}
 	if n.held &^= 1 << slot; len(a.accepted) > 0 {

@@ -151,7 +151,10 @@ func (s *state) missing(required ...string) error {
 	var missing []string
 	if len(required) == 0 {
 		for path, m := range s.marks {
-			if _, set := s.supplier(s.items[path]); m.required && !set {
+			if !m.required {
+				continue
+			}
+			if _, set := s.supplier(s.items[path]); !set {
 				missing = append(missing, path)
 			}
 		}
@@ -267,7 +270,7 @@ func GetTyped[T any](c *Config, path string) (T, error) {
 		return scalar, nil
 	}
 	var target T
-	if err := decodeConfig(raw, &target); err != nil {
+	if err := decodeConfig(c.listed(path, raw), &target); err != nil {
 		return zero, err
 	}
 	return target, nil
@@ -302,7 +305,7 @@ func GetTypedWithDefault[T any](c *Config, path string, defaultValue T) (T, erro
 		return scalar, err
 	}
 	var result T
-	err := decodeConfig(raw, &result)
+	err := decodeConfig(c.listed(path, raw), &result)
 	return result, err
 }
 

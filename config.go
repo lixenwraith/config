@@ -24,8 +24,14 @@ type configItem struct {
 // mark is what few paths have, so no item holds it
 type mark struct {
 	required bool   // a source must set the path
+	single   bool   // one value is the list of that one, where the path's type takes a list
+	overlay  bool   // each source's table lies over the default's, key by key
 	env      string // the variable LoadEnv reads, in place of the transform's name
 }
+
+// single and overlaid report path's marks of that name; most Configs have none
+func single(marks map[string]mark, path string) bool   { return len(marks) > 0 && marks[path].single }
+func overlaid(marks map[string]mark, path string) bool { return len(marks) > 0 && marks[path].overlay }
 
 // slots are the sources that hold values of their own, by their place in an item
 var slots = [...]Source{SourceFile, SourceEnv, SourceCLI, SourceRuntime}
@@ -77,6 +83,7 @@ type state struct {
 	args     []string            // the command line's words that are no flag
 	envVar   string              // discovery's variable, which no environment load lists as unknown
 	built    bool                // Build ran: every publication checks the required paths
+	singles  bool                // a path is, or was, marked single
 	held     uint8               // a bit per slot: clear, no item holds a value of that source, so no pass looks for one
 }
 
@@ -94,6 +101,7 @@ type Config struct {
 	pending        map[string]bool // the paths given a runtime value no Persist has stored; one may hold none by now
 	writing        sync.Mutex      // one Persist or Save at a time, from the values it takes to its store
 	version        atomic.Int64
+	marked         atomic.Bool // the state's singles, for a typed read to ask under no lock
 	structCache    *structCache
 	watcher        *watcher
 	validators     []ValidatorFunc // Build installs both, and nothing writes them after
@@ -170,6 +178,9 @@ func (c *Config) publish(edit func(next *candidate) error) error {
 		c.pending[path] = true
 	}
 	c.state = next.state
+	if next.singles && !c.marked.Load() {
+		c.marked.Store(true)
+	}
 	c.version.Add(1)
 	return nil
 }
@@ -210,6 +221,9 @@ func (c *Config) check(next *candidate) error {
 // validators: what a validator is given, and where Clone starts
 func (c *Config) detached(s state) *Config {
 	d := &Config{state: s}
+	if s.singles {
+		d.marked.Store(true)
+	}
 	if c.structCache != nil {
 		d.structCache = &structCache{targetType: c.structCache.targetType, prefix: c.structCache.prefix}
 	}
@@ -236,7 +250,9 @@ func (n *candidate) put(path string, source Source, value any) {
 func (n *candidate) rank() {
 	order, ranked := n.ranked()
 	for path, item := range n.items {
-		item.currentValue = item.first(order[:ranked])
+		if item.currentValue = item.first(order[:ranked]); overlaid(n.marks, path) {
+			item.currentValue = item.laid(order[:ranked])
+		}
 		n.items[path] = item
 	}
 }
@@ -424,7 +440,7 @@ func (n *candidate) set(source Source, path string, value any) error {
 		return nil
 	}
 	if source != SourceDefault {
-		value, err := admitValue(path, item, source, value, true)
+		value, err := n.admitValue(path, item, source, value, true)
 		if err != nil {
 			return err
 		}
@@ -435,7 +451,7 @@ func (n *candidate) set(source Source, path string, value any) error {
 	}
 	// Judged as a source's value is, then kept as the path's type, which a nil
 	// default leaves open
-	typed, err := typedValue(item, value, false)
+	typed, err := n.typedValue(item, value, false)
 	if err == nil && item.defaultValue == nil {
 		typed, err = copyValue(value)
 	} else if err == nil {
@@ -606,9 +622,13 @@ func (s *state) supplier(item configItem) (Source, bool) {
 	return SourceDefault, false
 }
 
-// effective is item's value from the source that supplies it, else its default
+// effective is item's value from the source that supplies it, else its default;
+// a table marked overlay is its sources' laid over that
 func (s *state) effective(item configItem) any {
 	order, n := s.ranked()
+	if overlaid(s.marks, item.path) {
+		return item.laid(order[:n])
+	}
 	return item.first(order[:n])
 }
 
@@ -622,4 +642,40 @@ func (item configItem) first(order []int) any {
 		}
 	}
 	return item.defaultValue
+}
+
+// laid is the effective value of a table marked overlay: the default's keys with
+// those of each source that holds a table over them, the last of order first, a
+// key's value whole and as its source holds it; the default where none holds one
+func (item configItem) laid(order []int) any {
+	if item.values == nil {
+		return item.defaultValue
+	}
+	var out map[string]any
+	for i := len(order) - 1; i >= 0; i-- {
+		if value := item.values[order[i]]; value != nil {
+			if out == nil {
+				out = make(map[string]any)
+				lay(out, item.defaultValue)
+			}
+			lay(out, value)
+		}
+	}
+	if out == nil {
+		return item.defaultValue
+	}
+	return out
+}
+
+// lay sets each key of table, a map with string keys, in out
+func lay(out map[string]any, table any) {
+	v, _, _ := reach(reflect.ValueOf(table), 0)
+	if !v.IsValid() || !tableType(v.Type()) {
+		return
+	}
+	for key, value := range entries(v) {
+		if out[key] = nil; value.IsValid() {
+			out[key] = value.Interface()
+		}
+	}
 }

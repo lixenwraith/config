@@ -30,6 +30,8 @@ type fuzzTarget struct {
 		Name string `toml:"name"`
 		N    int64  `toml:"n"`
 	} `toml:"items"`
+	Hosts []string            `toml:"hosts" single:"true"`
+	Keys  map[string][]string `toml:"keys" single:"true" overlay:"true"`
 }
 
 // Arguments never panic the parser, and what a load accepts decodes
@@ -100,7 +102,8 @@ var fuzzDocuments = []string{"name = \"x\"\nport = 1", "tags = \"a,b\"\n[sub]\nl
 	"# first\n[[items]]\nname = \"a\" # a\nn = 1\n\n[[items]]\nname = \"b\"\nextra = true\n",
 	"# keep\nname = \"x\"\n# stale\nold = 1\nsub = { level = \"a\", gone = 2 }\n\n[retired]\nk = 1\n\"a.b\" = 3\n",
 	"name = \"info\"\nport = 70000 # high\nratio = 2\ntags = [\"a\", \"b\", \"c\", \"d\"]\nsub = 5\n[meta]\nbad = \"x\"\n",
-	"items = [{ name = \"a\", n = -1, more = [{ x = 1 }] }]\nmeta = { k = \"v\", q = { r = 1 } }\n[sub]\n# level\nlevel = \"x\"\nlevle = 1\n"}
+	"items = [{ name = \"a\", n = -1, more = [{ x = 1 }] }]\nmeta = { k = \"v\", q = { r = 1 } }\n[sub]\n# level\nlevel = \"x\"\nlevle = 1\n",
+	"hosts = \"a\" # one\n[keys]\ncopy = \"x\"\npaste = [\"y\", \"z\"]\nquit = 5\n", "hosts = 1\nkeys = { a = \"b\", c = { d = 1 } }\n"}
 
 // fuzzTemplate ships fuzzTarget's defaults, and fuzzRules refuses, each at its
 // key: a port out of range, a ratio above 1, a name that is the level, more

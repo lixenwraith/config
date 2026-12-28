@@ -62,6 +62,8 @@ type shapeField struct {
 	key      string // as a document names it
 	env      string
 	required bool
+	single   bool // tagged so: one value is the list of that one
+	overlay  bool // tagged so: a table laid over its default
 	valid    bool // key is a path's segment
 	inert    bool // a bool or an integer: nothing to judge, nothing to detach
 	typ      reflect.Type
@@ -94,6 +96,7 @@ func shapeOf(t reflect.Type) *shape {
 			s.byKey[key] = len(s.fields)
 		}
 		x := shapeField{index: i, name: f.Name, key: key, env: f.Tag.Get("env"), required: f.Tag.Get("required") == "true", typ: f.Type}
+		x.single, x.overlay = f.Tag.Get("single") == "true", f.Tag.Get("overlay") == "true"
 		x.valid, x.inert = isValidKeySegment(key), f.Type.Kind() >= reflect.Bool && f.Type.Kind() <= reflect.Uint64
 		s.whole = s.whole && wholeType(f.Type)
 		// A struct is a table of paths, unless its type is one atomic value
@@ -623,13 +626,22 @@ func copyList(dst, v reflect.Value, depth int) error {
 	return nil
 }
 
-// cloneOwned is used only on values already accepted by copyValue.
+// cloneOwned is used only on values already accepted by copyValue, and on a
+// table laid over of such values
 func cloneOwned(v any) any {
 	if v == nil || scalarKind(reflect.TypeOf(v).Kind()) {
 		return v
 	}
 	out, err := copyValue(v)
 	if err != nil {
+		// A table laid over holds a typed table's value one level deeper than accepted
+		if table, laid := v.(map[string]any); laid {
+			out := make(map[string]any, len(table))
+			for key, value := range table {
+				out[key] = cloneOwned(value)
+			}
+			return out
+		}
 		panic("config: invalid internal value: " + err.Error())
 	}
 	return out

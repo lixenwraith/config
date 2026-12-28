@@ -1385,3 +1385,288 @@ func TestUpgradeKeepsWhatItShould(t *testing.T) {
 		}
 	}
 }
+
+// Persist and Save leave a marked path's one value as the file wrote it while
+// it reads the same, at a key of a table of lists too, and write a value they
+// must write as a list; Upgrade resets no such value; and a template's is its
+// path's default, as the list
+func TestDocumentsKeepOneValueAsWritten(t *testing.T) {
+	doc := "# mine\ncopy = \"alt+c\" # one\nports = 80\n\n[keys]\ncopy = \"alt+c\"\nquit = [\"q\", \"ctrl+q\"]\n"
+	c, m := markConfig(t), holding(doc)
+	mustNoError(t, c.LoadStore(m))
+	mustNoError(t, c.SetAll(SourceRuntime, map[string]any{"copy": []string{"alt+c"}, "ports": 80, "keys": map[string][]string{"copy": {"alt+c"}}}))
+	if err := c.Persist(m); err != nil || m.stores != 0 {
+		t.Fatalf("values that read the same were stored, %v:\n%s", err, m.data)
+	}
+	mustNoError(t, c.SetAll(SourceRuntime, map[string]any{"ports": []int{80, 81}, "keys": map[string]any{"copy": "alt+c", "quit": "q", "zoom": "z"}}))
+	mustNoError(t, c.Persist(m))
+	if want := strings.NewReplacer("ports = 80", "ports = [80, 81]", `quit = ["q", "ctrl+q"]`, "quit = [\"q\"]\nzoom = [\"z\"]").Replace(doc); string(m.data) != want {
+		t.Errorf("persisted\n%s\nwant\n%s", m.data, want)
+	}
+	path := filepath.Join(t.TempDir(), "c.toml")
+	writeTestFile(t, path, []byte(doc), 0600)
+	mustNoError(t, c.Set("ports", 80))
+	mustNoError(t, c.Save(path))
+	want := "# mine\ncopy = \"alt+c\" # one\nports = 80\nmeta = { m = \"M\" }\nnames = { a = \"A\", b = \"B\" }\ntags = []\n\n" +
+		"[keys]\ncopy = \"alt+c\"\nquit = [\"q\"]\npaste = [\"ctrl+v\", \"shift+ins\"]\nzoom = [\"z\"]\n"
+	if got, _ := os.ReadFile(path); string(got) != want {
+		t.Errorf("saved\n%s\nwant\n%s", got, want)
+	}
+	old := "copy = \"x\"\nports = 7\ntags = \"y\"\n[keys]\na = \"b\"\n"
+	out, changes, err := c.Upgrade([]byte(old))
+	if err != nil || string(out) != strings.Replace(old, "tags = \"y\"\n", "", 1) || len(changes) != 1 || fmt.Sprint(changes[0]) != "{reset tags takes a list}" {
+		t.Errorf("upgraded, %v, %v:\n%s", changes, err, out)
+	}
+	shipped := markConfig(t, func(b *Builder) *Builder {
+		return b.WithTemplate([]byte("copy = \"alt+c\"\nports = 7\n[keys]\ncopy = \"x\"\n"))
+	})
+	checkEqual(t, shipped.GetRegisteredPathsWithDefaults("")["copy"], any([]string{"alt+c"}))
+	checkEqual(t, shipped.GetRegisteredPathsWithDefaults("")["ports"], any([]int{7}))
+	checkEqual(t, shipped.GetRegisteredPathsWithDefaults("")["keys"], any(map[string][]string{"copy": {"x"}}))
+}
+
+// Persist writes a table marked overlay as the document's own keys with the
+// runtime's laid over them, never the default's, so a start from the store
+// reads the same table; Save writes the effective table; Upgrade judges the
+// table as any, whole, and key by key where it is an open table too
+func TestPersistLaysAnOverlayOverTheDocumentsOwnKeys(t *testing.T) {
+	c, m := markConfig(t), holding("[names]\nb = \"mine\" # kept\nc = \"C\"\n\n[meta]\nold = \"1\"\n")
+	mustNoError(t, c.LoadStore(m))
+	set := map[string]any{"names": map[string]string{"c": "set", "d": "D"}, "meta": map[string]string{"x": "X"}}
+	mustNoError(t, c.SetAll(SourceRuntime, set))
+	mustNoError(t, c.Persist(m))
+	if want := "[names]\nb = \"mine\" # kept\nc = \"set\"\nd = \"D\"\n\n[meta]\nx = \"X\"\n"; string(m.data) != want {
+		t.Errorf("persisted\n%s\nwant\n%s", m.data, want)
+	}
+	next := markConfig(t)
+	mustNoError(t, next.LoadStore(m))
+	was, _ := GetTyped[map[string]string](c, "names")
+	now, _ := GetTyped[map[string]string](next, "names")
+	if want := map[string]string{"a": "A", "b": "mine", "c": "set", "d": "D"}; !maps.Equal(was, want) || !maps.Equal(now, want) {
+		t.Errorf("names read %v, and %v from the store", was, now)
+	}
+	fresh := &memStore{}
+	mustNoError(t, c.SetAll(SourceRuntime, set))
+	mustNoError(t, c.Persist(fresh))
+	if want := "[meta]\nx = \"X\"\n\n[names]\nc = \"set\"\nd = \"D\"\n"; string(fresh.data) != want {
+		t.Errorf("a new store holds %q, want %q", fresh.data, want)
+	}
+	path := filepath.Join(t.TempDir(), "c.toml")
+	mustNoError(t, c.Save(path))
+	if got, _ := os.ReadFile(path); !strings.Contains(string(got), "[names]\na = \"A\"\nb = \"mine\"\nc = \"set\"\nd = \"D\"\n") {
+		t.Errorf("saved\n%s", got)
+	}
+	// A key whose value has no TOML form is not written, and takes none away
+	two, counts := 2, holding("[counts]\nk = 1\n")
+	mustNoError(t, c.Register("counts", map[string]*int{}))
+	mustNoError(t, c.SetOverlay("counts"))
+	mustNoError(t, c.Set("counts", map[string]*int{"k": nil, "j": &two}))
+	if err := c.Persist(counts); err != nil || string(counts.data) != "[counts]\nk = 1\nj = 2\n" {
+		t.Errorf("a key with no value persisted as %q, %v", counts.data, err)
+	}
+	old := "[names]\nb = 5\nc = \"C\"\n"
+	open := markConfig(t, func(b *Builder) *Builder { return b.WithOpenTable("names", nil) })
+	for name, tc := range map[string]struct {
+		c    *Config
+		want string
+	}{
+		"a table":     {c, "[{reset names b: takes text}], <nil>: "},
+		"an open one": {open, "[{dropped names.b takes text}], <nil>: [names]\nc = \"C\"\n"},
+	} {
+		out, changes, err := tc.c.Upgrade([]byte(old))
+		if got := fmt.Sprintf("%v, %v: %s", changes, err, out); got != tc.want {
+			t.Errorf("%s upgrades to %q, want %q", name, got, tc.want)
+		}
+	}
+}
+
+// markKinds are the types a markShape's paths take: text and a whole number,
+// lists of them, tables of them and a table of lists
+var markKinds = []struct {
+	zero        any
+	list, table bool // it takes a list, at each key where it is a table too
+	whole       bool // its elements are whole numbers, else text
+	read        func(c *Config, path string) (any, error)
+}{
+	{"", false, false, false, func(c *Config, path string) (any, error) { return GetTyped[string](c, path) }},
+	{0, false, false, true, func(c *Config, path string) (any, error) { return GetTyped[int](c, path) }},
+	{[]string{}, true, false, false, func(c *Config, path string) (any, error) { return GetTyped[[]string](c, path) }},
+	{[]int{}, true, false, true, func(c *Config, path string) (any, error) { return GetTyped[[]int](c, path) }},
+	{map[string]string{}, false, true, false, func(c *Config, path string) (any, error) { return GetTyped[map[string]string](c, path) }},
+	{map[string]int{}, false, true, true, func(c *Config, path string) (any, error) { return GetTyped[map[string]int](c, path) }},
+	{map[string][]string{}, true, true, false, func(c *Config, path string) (any, error) { return GetTyped[map[string][]string](c, path) }},
+}
+
+// markShape is a random small schema for the properties of the marks: two to
+// six paths, some in one table, each marked as its type allows and a coin says
+type markShape struct {
+	r     *rand.Rand
+	paths []markPath
+}
+
+type markPath struct {
+	name            string
+	kind            int
+	single, overlay bool
+	standard        any // its default, as value gives one
+}
+
+func newMarkShape(r *rand.Rand) *markShape {
+	s := &markShape{r: r}
+	for i := range 2 + r.IntN(5) {
+		p := markPath{name: fmt.Sprintf("p%d", i), kind: r.IntN(len(markKinds))}
+		if r.IntN(3) == 0 {
+			p.name = "g." + p.name
+		}
+		p.single, p.overlay = markKinds[p.kind].list && r.IntN(3) > 0, markKinds[p.kind].table && r.IntN(3) > 0
+		p.standard = s.value(p)
+		s.paths = append(s.paths, p)
+	}
+	return s
+}
+
+// value is a random value for p as a file holds one, a source is given one and
+// a default is set: one value for a list where p is marked single and a coin says
+func (s *markShape) value(p markPath) any {
+	kind, r := markKinds[p.kind], s.r
+	element := func() any {
+		if kind.whole {
+			return int64(r.IntN(10))
+		}
+		return fmt.Sprintf("v%d", r.IntN(10))
+	}
+	one := func() any {
+		if !kind.list || p.single && r.IntN(2) == 0 {
+			return element()
+		}
+		list := make([]any, r.IntN(4))
+		for i := range list {
+			list[i] = element()
+		}
+		return list
+	}
+	if !kind.table {
+		return one()
+	}
+	table := map[string]any{}
+	for range r.IntN(4) {
+		table[string(rune('a'+r.IntN(5)))] = one()
+	}
+	return table
+}
+
+// document is a random document of the shape: each path set or left out
+func (s *markShape) document(t testing.TB) string {
+	values := map[string]any{}
+	for _, p := range s.paths {
+		if s.r.IntN(3) > 0 {
+			values[p.name] = s.value(p)
+		}
+	}
+	doc, err := marshalSaved(values)
+	mustNoError(t, err)
+	return string(doc)
+}
+
+// config is a new Config of the shape: its paths, their marks and defaults
+func (s *markShape) config(t testing.TB) *Config {
+	c := New()
+	for _, p := range s.paths {
+		mustNoError(t, c.Register(p.name, markKinds[p.kind].zero))
+		if p.single {
+			mustNoError(t, c.SetSingle(p.name))
+		}
+		if p.overlay {
+			mustNoError(t, c.SetOverlay(p.name))
+		}
+		mustNoError(t, c.SetSource(SourceDefault, p.name, p.standard))
+	}
+	return c
+}
+
+// differ lists each path that a and b read otherwise, in its type
+func (s *markShape) differ(a, b *Config) (text string) {
+	for _, p := range s.paths {
+		was, err := markKinds[p.kind].read(a, p.name)
+		now, failed := markKinds[p.kind].read(b, p.name)
+		if err != nil || failed != nil || !reflect.DeepEqual(was, now) {
+			text += fmt.Sprintf("%s (single %v, overlay %v) read %#v, %v and reads %#v, %v\n", p.name, p.single, p.overlay, was, err, now, failed)
+		}
+	}
+	return text
+}
+
+// What Persist stored, a start reads back: over random schemas, documents and
+// runtime values, a new Config of the same registration that loads the store
+// reads every path as the one that persisted does
+func TestAStartReadsWhatPersistStored(t *testing.T) {
+	for seed := range uint64(300) {
+		shape := newMarkShape(rand.New(rand.NewPCG(seed, 11)))
+		c, next, m := shape.config(t), shape.config(t), &Memory{}
+		doc := shape.document(t)
+		if mustNoError(t, m.Store([]byte(doc))); doc != "" {
+			mustNoError(t, c.LoadStore(m))
+		}
+		set := map[string]any{}
+		for _, p := range shape.paths {
+			if shape.r.IntN(2) == 0 {
+				set[p.name] = shape.value(p)
+			}
+		}
+		mustNoError(t, c.SetAll(SourceRuntime, set))
+		if err := c.Persist(m); err != nil {
+			t.Fatalf("seed %d: Persist of %v over\n%s%v", seed, set, doc, err)
+		}
+		stored, err := m.Load()
+		if err == nil {
+			err = next.LoadStore(m)
+		} else if errors.Is(err, ErrConfigNotFound) {
+			err = nil
+		}
+		if differ := shape.differ(c, next); err != nil || differ != "" {
+			t.Fatalf("seed %d: %v\n%sover\n%s\nset %v\nstored\n%s", seed, err, differ, doc, set, stored)
+		}
+	}
+}
+
+// What Save wrote loads back the same: over random schemas, values in every
+// source and precedences, into a file that holds a random document or none, a
+// new Config of the same registration that loads the file reads every path as
+// the one that saved does
+func TestASavedDocumentLoadsBackTheSame(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "c.toml")
+	sources := []Source{SourceDefault, SourceFile, SourceEnv, SourceCLI, SourceRuntime}
+	for seed := range uint64(300) {
+		shape := newMarkShape(rand.New(rand.NewPCG(seed, 13)))
+		c, next, r := shape.config(t), shape.config(t), shape.r
+		doc, held := shape.document(t), ""
+		if doc != "" {
+			mustNoError(t, c.LoadStore(holding(doc)))
+		}
+		set := ""
+		for _, source := range slots[1:] {
+			for _, p := range shape.paths {
+				if r.IntN(3) == 0 {
+					value := shape.value(p)
+					set += fmt.Sprintf("%s %s = %#v\n", source, p.name, value)
+					mustNoError(t, c.SetSource(source, p.name, value))
+				}
+			}
+		}
+		r.Shuffle(len(sources), func(i, j int) { sources[i], sources[j] = sources[j], sources[i] })
+		mustNoError(t, c.SetPrecedence(sources[:r.IntN(len(sources)+1)]...))
+		mustNoError(t, os.RemoveAll(path))
+		if r.IntN(3) > 0 {
+			held = shape.document(t)
+			writeTestFile(t, path, []byte(held), 0600)
+		}
+		if err := c.Save(path); err != nil {
+			t.Fatalf("seed %d: Save over\n%s%v", seed, held, err)
+		}
+		saved, _ := os.ReadFile(path)
+		err := next.LoadFile(path)
+		if differ := shape.differ(c, next); err != nil || differ != "" {
+			t.Fatalf("seed %d, under %v: %v\n%sloaded\n%s\n%sover\n%s\nsaved\n%s", seed, c.GetPrecedence(), err, differ, doc, set, held, saved)
+		}
+	}
+}

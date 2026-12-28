@@ -24,7 +24,7 @@ func (c *Config) unmarshal(source Source, target any, basePath ...string) error 
 		path = strings.TrimSuffix(basePath[0], ".")
 	}
 	c.mutex.RLock()
-	held := sourceTables{items: c.items, tables: c.tables, source: source}
+	held := sourceTables{items: c.items, tables: c.tables, marks: c.marks, source: source}
 	c.mutex.RUnlock()
 	value, at, table := held.find(path)
 	if table {
@@ -41,7 +41,7 @@ func (c *Config) unmarshal(source Source, target any, basePath ...string) error 
 
 // decodeAt decodes the effective values under path into target, as a Scan does
 func (s *state) decodeAt(path string, target any) error {
-	held := sourceTables{items: s.items, tables: s.tables}
+	held := sourceTables{items: s.items, tables: s.tables, marks: s.marks}
 	value, at, table := held.find(path)
 	if table {
 		return held.fill(at, target)
@@ -55,6 +55,7 @@ func (s *state) decodeAt(path string, target any) error {
 type sourceTables struct {
 	items  map[string]configItem
 	tables map[string]bool // every table a path lies in
+	marks  map[string]mark // a path marked single is read as oneList gives its value
 	source Source
 	above  map[string]bool // each table a setting the source holds lies in, made when first asked
 }
@@ -67,6 +68,9 @@ func (t *sourceTables) below(at string) iter.Seq2[string, any] {
 	return func(yield func(string, any) bool) {
 		for path, item := range t.items {
 			if value, held := sourceValue(item, t.source); held && strings.HasPrefix(path, at) {
+				if single(t.marks, path) {
+					value = oneList(t.items[path].defaultValue, value)
+				}
 				if !yield(path[len(at):], value) {
 					return
 				}
@@ -161,7 +165,10 @@ func (t *sourceTables) find(path string) (value any, at string, table bool) {
 			continue
 		}
 		if item, registered := t.items[at[:i]]; registered {
-			if value, _ = sourceValue(item, t.source); i < len(at) {
+			if value, _ = sourceValue(item, t.source); single(t.marks, item.path) {
+				value = oneList(item.defaultValue, value)
+			}
+			if i < len(at) {
 				value = followPath(value, at[i+1:])
 			}
 			return value, at, false
@@ -253,6 +260,10 @@ func (t *sourceTables) decode(at []byte, dst reflect.Value, depth int) error {
 			value, held := sourceValue(item, t.source)
 			if !held {
 				continue
+			}
+			// Looked up again: an item kept past the call above is copied for every field
+			if len(t.marks) > 0 && t.marks[string(at)].single {
+				value = oneList(t.items[string(at)].defaultValue, value)
 			}
 			err = decodeValue(reflect.ValueOf(value), dst.Field(f.index), depth+1, false)
 		} else if t.under(at) {
@@ -845,6 +856,86 @@ func takes(t reflect.Type) error {
 		what = "a " + t.String()
 	}
 	return errors.New("takes " + what)
+}
+
+// listType reports a type that takes a list: an IP address takes text
+func listType(t reflect.Type) bool {
+	return (t.Kind() == reflect.Slice || t.Kind() == reflect.Array) && t != ipType
+}
+
+// tableType reports a map with string keys, which takes a table
+func tableType(t reflect.Type) bool {
+	return t.Kind() == reflect.Map && t.Key().Kind() == reflect.String
+}
+
+// takesList reports a type a path marked single may have: a list, or a table of lists
+func takesList(t reflect.Type) bool {
+	return listType(t) || tableType(t) && listType(t.Elem())
+}
+
+// lone reports a value a list holds as one element: no list, table or struct of
+// its own, the single-value time and network types apart
+func lone(v reflect.Value) bool {
+	if v, _, _ = reach(v, 0); !v.IsValid() {
+		return false
+	}
+	switch v.Kind() {
+	case reflect.Slice, reflect.Array, reflect.Map, reflect.Struct:
+		return atomicType(v.Type())
+	}
+	return true
+}
+
+// oneList is value as a path marked single takes it, by its default's type: one
+// value where that takes a list is the list of that one, at the path or at a
+// key of a table of lists. What a decode refuses stays, for the decode to word.
+func oneList(defaultValue, value any) any {
+	t := reflect.TypeOf(defaultValue)
+	if t == nil || !takesList(t) {
+		return value
+	}
+	if listType(t) {
+		if lone(reflect.ValueOf(value)) {
+			return []any{value}
+		}
+		return value
+	}
+	table, _, _ := reach(reflect.ValueOf(value), 0)
+	if !table.IsValid() || !tableType(table.Type()) {
+		return value
+	}
+	var out map[string]any // made at the first key that holds one value
+	for key, held := range entries(table) {
+		if !lone(held) {
+			continue
+		}
+		if out == nil {
+			out = make(map[string]any, table.Len())
+			lay(out, value)
+		}
+		out[key] = []any{held.Interface()}
+	}
+	if out == nil {
+		return value
+	}
+	return out
+}
+
+// listed is raw, the effective value GetTyped read at path, as its decode of
+// what is no scalar takes it: at a path marked single, one value as the list of
+// that one. Only a Config with such a path asks its marks again, under the
+// lock: the scalar read before stays as it was, and another Config loads a flag.
+func (c *Config) listed(path string, raw any) any {
+	if !c.marked.Load() {
+		return raw
+	}
+	c.mutex.RLock()
+	items, marks := c.items, c.marks
+	c.mutex.RUnlock()
+	if single(marks, path) {
+		return oneList(items[path].defaultValue, raw)
+	}
+	return raw
 }
 
 // textList splits a string for a list path at commas: environment and
