@@ -7,6 +7,7 @@ import (
 	"reflect"
 	"slices"
 	"strings"
+	"unicode/utf8"
 )
 
 // Source names where a value comes from; the precedence orders them
@@ -184,7 +185,7 @@ func envText(item configItem) (string, bool) {
 // envRead is what one read of the environment found
 type envRead struct {
 	values  map[string]any    // by path, the text of each variable set
-	names   map[string]string // by path, the variable it reads
+	names   map[string]string // by those paths, the variable each reads
 	unknown []string          // the variables set under the prefix that no path reads
 }
 
@@ -200,24 +201,37 @@ func (n *candidate) loadEnv(env envRead) error {
 }
 
 // readEnv reads the variable of each path in items. A variable unset since the
-// last load is not among the values, so the load takes its value away.
+// last load is not among the values, so the load takes its value away. With no
+// prefix, transform or variable of a path's own it reads, and makes, nothing.
 func readEnv(opts LoadOptions, items map[string]configItem) (envRead, error) {
-	env := envRead{values: make(map[string]any), names: envNames(opts, items)}
-	for _, path := range slices.Sorted(maps.Keys(opts.EnvWhitelist)) {
-		if _, registered := items[path]; opts.EnvWhitelist[path] && !registered {
-			return env, wrapError(ErrPathNotRegistered, fmt.Errorf("EnvWhitelist: path %q is not registered", path))
+	var env envRead
+	var set []string // the paths whose variable is set
+	for path, item := range items {
+		if name, read := envVariable(opts, path, item); read {
+			if value, ok := lookupEnv(name); ok {
+				if set = append(set, path); env.values == nil {
+					env.values, env.names = make(map[string]any), make(map[string]string)
+				}
+				env.values[path], env.names[path] = value, name
+			}
 		}
 	}
-	byVar := make(map[string]string, len(env.names)) // each variable set, to the path that reads it
-	for _, path := range slices.Sorted(maps.Keys(env.names)) {
-		name := env.names[path]
-		if value, set := lookupEnv(name); set {
-			if other, dup := byVar[name]; dup {
-				return env, wrapError(ErrInvalidPath, fmt.Errorf("%s would set both %s and %s", nameText(name), other, path))
+	if len(opts.EnvWhitelist) > 0 {
+		for _, path := range slices.Sorted(maps.Keys(opts.EnvWhitelist)) {
+			if _, registered := items[path]; opts.EnvWhitelist[path] && !registered {
+				return env, wrapError(ErrPathNotRegistered, fmt.Errorf("EnvWhitelist: path %q is not registered", path))
 			}
-			byVar[name] = path
-			env.values[path] = value
 		}
+	}
+	// In path order, so of two paths that share a variable the same one is named first
+	slices.Sort(set)
+	byVar := make(map[string]string, len(set)) // each variable set, to the path that reads it
+	for _, path := range set {
+		name := env.names[path]
+		if other, dup := byVar[name]; dup {
+			return env, wrapError(ErrInvalidPath, fmt.Errorf("%s would set both %s and %s", nameText(name), other, path))
+		}
+		byVar[name] = path
 	}
 	if opts.EnvPrefix != "" {
 		for _, entry := range os.Environ() {
@@ -231,23 +245,34 @@ func readEnv(opts LoadOptions, items map[string]configItem) (envRead, error) {
 	return env, nil
 }
 
-// envNames maps each path the whitelist admits to the variable it reads: its
+// envVariable names the variable path reads, when the whitelist admits it: its
 // own, else the custom transform's, else EnvName's under a prefix; without any
-// the path is not read. items is a published map, read under no lock, since a
-// transform may read the Config.
+// the path is not read
+func envVariable(opts LoadOptions, path string, item configItem) (name string, read bool) {
+	if opts.EnvWhitelist != nil && !opts.EnvWhitelist[path] {
+		return "", false
+	}
+	switch {
+	case item.envName != "":
+		return item.envName, true
+	case opts.EnvTransform != nil:
+		return opts.EnvTransform(path), true
+	case opts.EnvPrefix != "":
+		return EnvName(opts.EnvPrefix, path), true
+	}
+	return "", false
+}
+
+// envNames maps each path the environment reads to its variable. items is a
+// published map, read under no lock, since a transform may read the Config.
 func envNames(opts LoadOptions, items map[string]configItem) map[string]string {
-	names := make(map[string]string, len(items))
+	var names map[string]string
 	for path, item := range items {
-		if opts.EnvWhitelist != nil && !opts.EnvWhitelist[path] {
-			continue
-		}
-		switch {
-		case item.envName != "":
-			names[path] = item.envName
-		case opts.EnvTransform != nil:
-			names[path] = opts.EnvTransform(path)
-		case opts.EnvPrefix != "":
-			names[path] = EnvName(opts.EnvPrefix, path)
+		if name, read := envVariable(opts, path, item); read {
+			if names == nil {
+				names = make(map[string]string, len(items))
+			}
+			names[path] = name
 		}
 	}
 	return names
@@ -256,7 +281,23 @@ func envNames(opts LoadOptions, items map[string]configItem) map[string]string {
 // EnvName is the variable the default rule reads path from under prefix:
 // SERVER_LOG_LEVEL after the prefix for server.log-level
 func EnvName(prefix, path string) string {
-	return prefix + strings.ToUpper(strings.NewReplacer(".", "_", "-", "_").Replace(path))
+	var b strings.Builder
+	b.Grow(len(prefix) + len(path))
+	b.WriteString(prefix)
+	for i := 0; i < len(path); i++ {
+		switch c := path[i]; {
+		case c == '.' || c == '-':
+			b.WriteByte('_')
+		case 'a' <= c && c <= 'z':
+			b.WriteByte(c - 'a' + 'A')
+		case c < utf8.RuneSelf:
+			b.WriteByte(c)
+		default:
+			// Beyond ASCII a letter's capital may be longer than the letter
+			return prefix + strings.ToUpper(strings.NewReplacer(".", "_", "-", "_").Replace(path))
+		}
+	}
+	return b.String()
 }
 
 // lookupEnv takes an empty variable as unset, so a template may leave one blank
@@ -300,27 +341,40 @@ func (n *candidate) commandLine(values map[string]any, unknown, words []string) 
 }
 
 // replaceSource makes values the whole of source: a path they lack loses its
-// value. Of several refused values the first in path order is reported, every run.
+// value. Of several refused values the first in path order is reported, every
+// run, and a refusal leaves the candidate as it was.
 func (n *candidate) replaceSource(source Source, values map[string]any) error {
-	accepted := make(map[string]any, len(values))
-	for _, path := range slices.Sorted(maps.Keys(values)) {
+	type admitted struct {
+		path  string
+		value any
+	}
+	var refusal error
+	var at string // the path refused, the first in path order so far
+	accepted := make([]admitted, 0, len(values))
+	for path, value := range values {
 		item, ok := n.items[path]
 		if !ok {
 			continue // unregistered since the source was read
 		}
-		owned, err := admitValue(path, item, source, values[path])
-		if err != nil {
-			return err
+		owned, err := admitValue(path, item, source, value)
+		if err == nil {
+			accepted = append(accepted, admitted{path, owned})
+		} else if refusal == nil || path < at {
+			refusal, at = err, path
 		}
-		accepted[path] = owned
+	}
+	if refusal != nil {
+		return refusal
 	}
 	for path, item := range n.items {
-		value, set := accepted[path]
-		if _, held := item.held(source); set {
-			n.put(path, source, value)
-		} else if held {
-			n.put(path, source, nil)
+		if _, held := item.held(source); held {
+			if _, set := values[path]; !set {
+				n.put(path, source, nil)
+			}
 		}
+	}
+	for _, a := range accepted {
+		n.put(a.path, source, a.value)
 	}
 	return nil
 }
@@ -330,8 +384,6 @@ func (n *candidate) replaceSource(source Source, values map[string]any) error {
 // switch or a key no path takes never swallows one. What is no --key, and all
 // after "--", is a word.
 func (n *candidate) parseArgs(args []string) (values map[string]any, unknown, words []string, err error) {
-	values = make(map[string]any)
-	untaken := make(map[string]bool)
 	for i := 0; i < len(args); i++ {
 		key, isKey := strings.CutPrefix(args[i], "--")
 		if !isKey {
@@ -347,9 +399,14 @@ func (n *candidate) parseArgs(args []string) (values map[string]any, unknown, wo
 			return nil, nil, nil, placed("--"+nameText(key), err)
 		}
 		item, registered := n.items[key]
+		if !registered {
+			unknown = append(unknown, key)
+			continue
+		}
+		if values == nil {
+			values = make(map[string]any)
+		}
 		switch {
-		case !registered:
-			untaken[key] = true
 		case hasText:
 			values[key] = text
 		case !isSwitch(item) && i+1 < len(args) && !strings.HasPrefix(args[i+1], "--"):
@@ -359,13 +416,19 @@ func (n *candidate) parseArgs(args []string) (values map[string]any, unknown, wo
 			values[key] = true
 		}
 	}
-	// After the last repeat won: a bare key is the bool true, which only a switch takes
-	for _, key := range slices.Sorted(maps.Keys(values)) {
-		if values[key] == true && !isSwitch(n.items[key]) {
-			return nil, nil, nil, wrapError(ErrTypeMismatch, fmt.Errorf("--%s needs a value", key))
+	// After the last repeat won: a bare key is the bool true, which only a switch
+	// takes. Of several the first in key order is named.
+	bare := ""
+	for key, value := range values {
+		if value == true && (bare == "" || key < bare) && !isSwitch(n.items[key]) {
+			bare = key
 		}
 	}
-	return values, slices.Sorted(maps.Keys(untaken)), words, nil
+	if bare != "" {
+		return nil, nil, nil, wrapError(ErrTypeMismatch, fmt.Errorf("--%s needs a value", bare))
+	}
+	slices.Sort(unknown)
+	return values, slices.Compact(unknown), words, nil
 }
 
 // isSwitch reports a bool or *bool path, the kind a bare --key sets
