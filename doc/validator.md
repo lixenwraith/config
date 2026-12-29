@@ -62,8 +62,14 @@ func portRule(c *config.Config) error {
 
 ## Helpers
 
-Port, Positive, NonNegative, IPAddress, IPv4Address, IPv6Address, URLPath, OneOf,
-Range, Pattern and NonEmpty check one value. Pattern compiles its expression when
-made and panics on an invalid one. The address validators accept the empty and
-the unspecified address. An error quotes the string it echoes, control runes
-escaped.
+Port, Positive, NonNegative, URLPath, OneOf, Range and NonEmpty check one value.
+Those that need more of the standard library are packages of their own, so
+that a program without them links none of it:
+
+- `config/address`: `address.IP`, `address.IPv4` and `address.IPv6`, which
+  accept the empty and the unspecified address (`address.IPv4Any`,
+  `address.IPv6Any`).
+- `config/pattern`: `pattern.Match(expr)`, which compiles its expression when
+  made and panics on an invalid one.
+
+An error of any of them quotes the string it echoes, control runes escaped.

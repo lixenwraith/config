@@ -78,22 +78,34 @@ call replaces the options whole, and a clone keeps them.
     dropped, or kept, as any key no path takes.
   - Where LoadUpgraded's publication refuses the renamed value, the refusal
     tells the line the store writes the old key on.
-  - A `[table]` bound for a table the document writes inline is not renamed:
-    toml adds no header there. The key is then one no registration takes, and
-    the change that tells what became of it carries the reason in `Err`.
+  - A table bound for a table the document writes inline is written into it,
+    `limits = { rate = 1, labels.a = "1" }`, an array of tables under it as an
+    array of inline tables. Its comments, as those of a key that moves into
+    such a table, become lines above that table's line, and stay there if the
+    value is then reset.
+  - Where toml refuses a rename the key is one no registration takes, and the
+    change that tells what became of it carries toml's reason in `Err`
+    (`ErrFileFormat`). It refuses a result it would not read: a value as deep
+    as it reads, 1000 levels, bound for an inline table, or one table more
+    than the 65536 a document may hold.
+  - A key in the tables of a list (`[[old]]`, each with `addr`) is
+    `old[0].addr`, not `old.addr`: no rename names it, and it goes or stays
+    with `old`.
 - A rename is checked when the options are set, at Build too: its path is
   registered (`ErrPathNotRegistered`); its key is a path that is not
   registered, lies under none, holds none and is renamed to no other
   (`ErrInvalidPath`). One refused sets nothing.
-- A rename is charged, of the edit budget, two parses of the text and one for
-  each key under the renamed key.
+- A rename is charged, of the edit budget, seven parses of the text, the text
+  the rename leaves where that is longer: toml parses what it writes once,
+  whatever moves, and writing it costs up to five parses more where a table
+  the document writes inline is written again.
 
 ### Open tables
 
 `WithOpenTable(path, key)` marks a map an open table, upgraded key by key. Its
 effective value stays the document's whole table. A table also marked
-[overlay](access.md#marks) is laid over its default by its keys as spelled: the
-key function is not asked there.
+[overlay](access.md#marks) is laid over its default by the names the key
+function gives, so two spellings of a key are one there too.
 
 - `key(k)` names the key the spelling k stands for, so two spellings are one, and
   returns false for a key the table does not take; nil takes each as spelled. A
@@ -120,7 +132,8 @@ key function is not asked there.
   the template, else as the values alone.
 - A table marked [overlay](access.md#marks) is written as the document's own
   keys with the runtime's laid over them, never the default's, so a start from
-  the store reads the same table.
+  the store reads the same table. Under an open table's key function the
+  document's other spellings of a key written go with it.
 - One value the file wrote at a path marked [single](access.md#marks) stays as
   written while it reads the same; a value that must be written is a list.
 - The document's values over the defaults must pass the types and the validators,

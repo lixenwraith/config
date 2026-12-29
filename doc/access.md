@@ -16,6 +16,7 @@
 - `AsStruct()`: a new copy of the target type
 - `GetRegisteredPaths`, `GetRegisteredPathsWithDefaults`, `GetPrecedence`: the
   schema and the order
+- `Marked(path)`: whether the path is [marked](#marks) single, and overlay
 - `Dump()` writes the effective values to stdout as TOML; `Debug()` lists every
   source's values, unredacted
 
@@ -39,9 +40,9 @@ state kept ([validation](validator.md)).
   recompute every value; a name that is no source is an error. `NewWithOptions`,
   having no error to return, panics on one.
 - `Register`, `RegisterStruct`, `RegisterRequired`, `RegisterWithEnv`,
-  `Unregister`, `SetSingle`, `SetOverlay`: the schema and its [marks](#marks). A
-  path registered after a load does not receive what that load held until the
-  next one.
+  `Unregister`, `SetSingle`, `SetOverlay`, `Unmark`: the schema and its
+  [marks](#marks). A path registered after a load does not receive what that
+  load held until the next one.
 - An accepted runtime value is owed to the store until `Persist` writes it.
   `Clone()` copies paths, values, options and validators, and owes nothing.
 
@@ -51,16 +52,18 @@ A mark changes how one registered path takes or gives its value. A struct
 field's tag sets it, or the call for a path registered without a struct. Both
 refuse a type that does not take the mark (`ErrTypeMismatch`), the call a path
 that is not registered too (`ErrPathNotRegistered`), and mark nothing where one
-is refused. A mark stays until a registration gives its path a type that does
-not take it; `RegisterStruct` over a path sets its marks to the field's tags.
+is refused. A mark stays until `Unmark(paths...)` takes it off or a registration
+gives its path a type that does not take it; `RegisterStruct` over a path sets
+its marks to the field's tags.
 
 - `single:"true"`, `SetSingle(paths...)`, on a list (a slice or an array, not a
   `net.IP`) or a map of lists: one value reads as the list of that one, in a
   file, a template and a store's document as in a `Set`, at the path or at a
   key of the map. `copy = "ctrl+c"` reads as `copy = ["ctrl+c"]`.
   - A source keeps the value as written, which `Get`, `GetSource` and
-    `GetSources` give. `Scan`, `ScanSource`, `AsStruct`, a typed validator and
-    `GetTyped` of a type that is no scalar give the list, `ExportEnv` its text.
+    `GetSources` give. Every typed read gives the list (`Scan`, `ScanSource`,
+    `AsStruct`, a typed validator, `GetTyped`), and a type that takes no list
+    is refused there as at any list. `ExportEnv` gives the list's text.
     A default is the path's type: one value given for it is held as the list.
   - A table is no value there (`copy: takes a list`), and a path not marked
     refuses one value as before.
@@ -73,7 +76,20 @@ not take it; `RegisterStruct` over a path sets its marks to the field's tags.
     `GetSources` give each source its own keys, `SourceOf` the highest source
     that holds any.
   - No source takes a key away: an empty value is the program's to read as none.
+  - At an [open table](document.md#open-tables) whose key function names its
+    keys, a key is laid over the key of the same name: the table keeps the
+    spelling of the highest source that holds the name, of two spellings in
+    one table the last in key order, and a key the function refuses as it is
+    spelled. The default alone, no source holding a table, is the default as
+    registered.
 - Both on a map of lists: each key's value is one value or a list.
+
+`Unmark(paths...)` takes both marks off its paths in one publication; a path
+keeps its registration, its variable and whether it is required. A value a
+source holds must then be one its load takes at the path not marked, the
+file's by its TOML type: one value held for a list refuses the unmark
+(`ports: takes a list`, `ErrTypeMismatch`), and none of the paths loses a mark.
+A table no longer laid over is its highest source's whole.
 
 ## Conversion
 
@@ -88,7 +104,8 @@ clears its destination.
 
 Numbers, floats, booleans, strings, slices, arrays, string-keyed maps, structs
 and pointers convert. Durations, time.Time, net.IP, net.IPNet and url.URL are
-single values, pointer forms included, taken as their native types or as text.
+single values, pointer forms included, taken as their native types or as text;
+net's and net/url's are told by their names, so config imports neither.
 No integer is truncated and none loses precision as a float; float narrowing may
 round within range; NaN, Inf and unsupported object graphs are refused. A failed
 decode leaves the destination unchanged and matches `ErrDecode`.

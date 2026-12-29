@@ -24,13 +24,14 @@ An error has one kind, the one that says what failed.
   document past the edit budget
 - `ErrDecode`: TOML that does not parse, and a read's conversion: a `Scan`,
   `ScanMap`, `AsStruct` or `GetTyped` destination that cannot take the stored value
-- `ErrTypeMismatch`: a value refused at a path on its way in, and a mark for a
-  path whose type does not take it; `ErrValueSize` matches too for a string over
+- `ErrTypeMismatch`: a value refused at a path on its way in, a mark for a path
+  whose type does not take it, and an `Unmark` of a path a source holds one
+  value for; `ErrValueSize` matches too for a string over
   MaxValueSize (1 MiB)
 - `ErrValidation`: a validator's refusal, a required path no source sets, a key
   StrictKeys refuses
 - The call's own mistakes: `ErrPathNotRegistered` (Set, SetSingle, SetOverlay,
-  Unregister, a whitelist, a flag's mapping, a template's key, a rename's path),
+  Unmark, Unregister, a whitelist, a flag's mapping, a template's key, a rename's path),
   `ErrPathNotFound` (a typed read),
   `ErrInvalidPath` (key syntax, an overlap), `ErrNotConfigured` (a setup that is
   lacking or contradicts itself: AsStruct or a typed validator without a target, a

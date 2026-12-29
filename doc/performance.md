@@ -1,7 +1,8 @@
 # Performance
 
 What config costs a program, and what is left of each cost and why. The figures
-compare v0.9.1 on toml v0.16.0 with v0.8.1 on toml v0.13.0.
+compare v0.10.0 on toml v0.17.0 with v0.8.1 on toml v0.13.0, and with v0.9.1
+where it is named.
 
 ## How it is measured
 
@@ -13,66 +14,64 @@ compare v0.9.1 on toml v0.16.0 with v0.8.1 on toml v0.13.0.
   adds to a stripped binary (`internal/bench/probe`, one program per build tag),
   what runs before `main`, a start, a store's system calls and a watcher's minute
   at rest.
-- The readings below are of linux/amd64 and Go 1.27 on one pinned core: medians
-  of five rounds rotated among v0.8.1, a second copy of v0.8.1 and v0.9.1. The
-  two copies of v0.8.1 read 0.5% apart at the median, 1.8% at most. The times
-  were taken before the release's last additions (the marks, a refusal's place,
-  the upgrade options, the watcher's check); taken again on the final tree in
-  eight rounds on a noisier machine, the bytes and allocations are those below
-  and each time, set against v0.8.1's in the same rounds, is within 4% of the
-  table's ratio or under it.
+- The readings below are of linux/amd64 and Go 1.27 on one pinned core of a
+  shared machine: medians of three rounds rotated among v0.8.1, a second copy of
+  v0.8.1 and v0.10.0. The two copies of v0.8.1 read 4.1% apart at the median and
+  26% at most (`Document/Save`, which waits for the disk). Where they part by
+  more than 5% the table gives a ratio in place of two times: v0.10.0's over
+  theirs, which is 1. Bytes and allocations are exact.
 
 ## Time, bytes and allocations
 
 ```
-                              v0.8.1      bytes  allocs      v0.9.1      bytes  allocs
-Toml/terminal                32.8 us     10,168     202     23.5 us     10,024     105
-Toml/paths=10                10.7 us      3,728      48      8.6 us      3,712      33
-Toml/paths=40                30.0 us     10,072     162     21.9 us      9,944      98
-Toml/paths=200                137 us     48,936     782     98.1 us     47,976     446
-Toml/paths=1000               661 us    238,267   3,830      471 us    233,162   2,140
-Build/terminal/none           170 us     61,000     610     18.3 us     10,152     129
-Build/terminal/file           308 us    106,440   1,466     61.2 us     24,617     257
-Build/terminal/env            223 us     90,224     953     36.8 us     16,216     193
-Build/terminal/args           182 us     64,288     676     21.6 us     11,384     147
-Build/paths=10/none          32.2 us     18,384     199      6.2 us      4,376      48
-Build/paths=10/file          65.9 us     30,832     425     20.8 us     10,102      95
-Build/paths=10/env           51.9 us     30,104     326     18.5 us      9,336      78
-Build/paths=10/args          38.5 us     20,928     254      8.5 us      5,384      63
-Build/paths=40/none           162 us     70,536     619     18.1 us     11,320     141
-Build/paths=40/file           280 us    114,560   1,419     56.5 us     25,772     268
-Build/paths=40/env            225 us    107,360   1,100     45.0 us     24,203     251
-Build/paths=40/args           191 us     82,936     827     28.2 us     16,128     192
-Build/paths=200/none         1.70 ms    317,624   2,791     81.2 us     44,835     642
-Build/paths=200/file         2.24 ms    527,594   6,630      257 us    110,104   1,202
-Build/paths=200/env          1.97 ms    482,768   5,105      181 us     90,679   1,120
-Build/paths=200/args         1.87 ms    381,608   3,761      129 us     67,819     865
-Build/paths=1000/none        28.0 ms  1,979,811  13,559      413 us    284,585   3,128
-Build/paths=1000/file        32.3 ms  3,102,292  32,468     1.30 ms    601,766   5,804
-Build/paths=1000/env         30.1 ms  2,795,044  25,003      880 us    473,719   5,414
-Build/paths=1000/args        28.4 ms  2,276,565  18,297      632 us    389,285   4,195
-Take                          317 us    119,577   1,818     60.8 us     32,640     276
-LoadUpgraded                 1.10 ms    404,765   6,755      198 us     83,283     591
-Read/Get/int                   92 ns         16       2       29 ns          0       0
-Read/Get/string               128 ns         32       2       29 ns          0       0
-Read/Get/list                 1.9 us        584      28      265 ns        152       2
-Read/Get/map                  1.8 us        728      27      422 ns        336       2
-Read/GetTyped/int             304 ns         40       5       42 ns          0       0
-Read/GetTyped/string          287 ns         64       4       46 ns          0       0
-Read/GetTyped/duration        294 ns         48       4       75 ns          0       0
-Read/Scan                    23.1 us      7,208      99      6.0 us      1,480      14
-Read/AsStruct                14.3 us      3,560     109      3.6 us      1,464      12
+                              v0.8.1      bytes  allocs     v0.10.0      bytes  allocs
+Toml/terminal                32.1 us     10,168     202     22.5 us     10,024     105
+Toml/paths=10                10.8 us      3,728      48      8.0 us      3,712      33
+Toml/paths=40                      1     10,072     162        0.67      9,944      98
+Toml/paths=200                139 us     48,936     782     93.0 us     47,976     446
+Toml/paths=1000               653 us    238,270   3,830      462 us    233,164   2,140
+Build/terminal/none           166 us     61,000     610     17.1 us     10,152     129
+Build/terminal/file           315 us    106,440   1,466     57.0 us     23,506     238
+Build/terminal/env                 1     90,224     953        0.16     16,216     193
+Build/terminal/args           176 us     64,288     676     19.8 us     11,384     147
+Build/paths=10/none                1     18,384     199        0.19      4,376      48
+Build/paths=10/file                1     30,832     425        0.29      9,678      89
+Build/paths=10/env           54.3 us     30,104     326     17.8 us      9,976      78
+Build/paths=10/args                1     20,928     254        0.22      5,384      63
+Build/paths=40/none                1     70,536     619        0.10     11,320     141
+Build/paths=40/file                1    114,560   1,419        0.17     24,005     241
+Build/paths=40/env                 1    107,360   1,100        0.18     24,203     251
+Build/paths=40/args                1     82,936     827        0.14     16,128     192
+Build/paths=200/none               1    317,624   2,791        0.05     44,835     642
+Build/paths=200/file         2.16 ms    527,594   6,630      228 us    101,176   1,063
+Build/paths=200/env          1.85 ms    482,768   5,105      175 us     90,679   1,120
+Build/paths=200/args         1.73 ms    381,608   3,761      121 us     67,819     865
+Build/paths=1000/none        26.6 ms  1,979,811  13,559      385 us    284,602   3,128
+Build/paths=1000/file        30.5 ms  3,102,292  32,468     1.13 ms    557,052   5,105
+Build/paths=1000/env         27.3 ms  2,795,045  25,003      805 us    473,718   5,414
+Build/paths=1000/args        25.8 ms  2,276,564  18,297      597 us    389,285   4,195
+Take                          304 us    119,577   1,818     60.7 us     32,640     276
+LoadUpgraded                 1.11 ms    404,770   6,755      188 us     79,865     525
+Read/Get/int                   78 ns         16       2       21 ns          0       0
+Read/Get/string                    1         32       2        0.18          0       0
+Read/Get/list                 1.8 us        584      28      241 ns        152       2
+Read/Get/map                  1.7 us        728      27      388 ns        336       2
+Read/GetTyped/int             260 ns         40       5       36 ns          0       0
+Read/GetTyped/string          259 ns         64       4       37 ns          0       0
+Read/GetTyped/duration        262 ns         48       4       57 ns          0       0
+Read/Scan                    23.3 us      7,208      99      5.5 us      1,480      14
+Read/AsStruct                13.7 us      3,560     109      3.2 us      1,464      12
 Set                           5.8 us      6,488      20      2.2 us      5,352       7
-LoadFile/1KB                  138 us     57,312     927     46.5 us     21,880     143
-LoadFile/64KB                2.98 ms  1,294,909  26,720      822 us    396,784   1,528
-LoadFile/1MiB                51.9 ms 20,264,686 408,501     14.4 ms  5,967,380  21,907
-Document/Upgrade              875 us    418,752   6,158      335 us    195,802   1,193
-Document/UpgradeClean         460 us    209,224   3,229     53.3 us     34,480     143
-Document/WriteUpgrade         886 us    422,080   6,161      338 us    199,132   1,196
-Document/Persist              253 us    127,424   1,720     82.9 us     56,328     289
-Document/Save                 937 us    189,901   3,089      579 us     63,874     554
-Poll                          8.0 us      3,556      22      5.7 us      2,252      16
-PollStat                           -          -       -      730 ns        272       2
+LoadFile/1KB                       1     57,312     927        0.34     21,880     143
+LoadFile/64KB                      1  1,294,909  26,720        0.28    396,784   1,528
+LoadFile/1MiB                      1 20,264,684 408,501        0.28  5,967,380  21,907
+Document/Upgrade              909 us    418,752   6,158      340 us    189,133   1,184
+Document/UpgradeClean         458 us    209,224   3,229     52.1 us     34,480     143
+Document/WriteUpgrade              1    422,080   6,161        0.36    192,458   1,187
+Document/Persist                   1    127,424   1,720        0.32     55,304     288
+Document/Save                      1    190,105   3,091        0.69     62,005     549
+Poll                          8.3 us      3,556      22      5.5 us      2,252      16
+PollStat                           -          -       -      641 ns        272       2
 ```
 
 `Poll` is a poll that reads (`CheckContent`), `PollStat` the default poll of a
@@ -86,77 +85,89 @@ The heap a built Config holds, its file loaded:
 ```
 Rest/terminal                 25,089 -> 14,513 bytes a Config
 Rest/paths=40                 25,252 -> 13,652 bytes a Config
-Rest/paths=1000              657,799 -> 360,516 bytes a Config
+Rest/paths=1000              657,796 -> 360,516 bytes a Config
 ```
 
 ## A Build of forty paths
 
-`Build/terminal/file` takes 2.6 times what toml alone takes to read and decode
-the same file, where v0.8.1 took 9.4 times. By part, from a CPU profile:
+`Build/terminal/file` takes 2.5 times what toml alone takes to read and decode
+the same file, where v0.8.1 took 9.8 times. By part, the shares of a CPU profile
+laid on the row's time:
 
 ```
-toml's parse of the document     16.7 us
-the file's read                   5.4 us  stat, open, fstat, two reads, fstat, close
-registration of the forty paths  12.4 us  a path, its default and its tables: what Get,
+toml's parse of the document     15.2 us
+the file's read                   6.1 us  stat, open, fstat, two reads, fstat, close
+registration of the forty paths  11.7 us  a path, its default and its tables: what Get,
                                           Set, the sources and precedence stand on
-the walk of the document's keys   6.9 us  every key matched to a path, the unknown named
-admission                         7.5 us  each value judged by its path's type
-the source's replacement          3.5 us  the values and each effective value written
-the judgment and the swap         1.0 us  required paths, validators, the state swapped
-the target's fill                 7.1 us  each effective value decoded into the struct
-Build's own                       2.0 us  options, an empty environment and command line
+the walk of the document's keys   4.9 us  every key matched to a path, the unknown named
+admission                         7.5 us  each value judged by its path's type, a list or
+                                          a table converted for the fill
+the source's replacement          4.1 us  the values and each effective value written
+the target's fill                 3.4 us  each effective value decoded or set
+the rest                          4.1 us  options, the judgment, the state swapped, an empty
+                                          environment and command line
 ```
 
-The parse and the read are toml's own cost too. Of the rest, the fill decodes
-again what admission converted to judge ([to do](todo.md)); every other part is
-work toml's decode does not do. Allocation is 18% of the whole and the
-collector's write barrier 9%.
+The parse and the read are toml's own cost too. Of the rest, a file's lists and
+tables are converted once: admission converts them into a struct of the target's
+type and the fill sets them. A scalar is converted again where it lands, which
+costs less than finding its field ([to do](todo.md)): the fill that is left is
+its walk, a lookup a field. Every other part is work toml's decode does not do.
+Allocation is 23% of the whole and the collector's write barrier 7%.
 
 ## The binary
 
 Stripped, bytes, the probes of `internal/bench/probe`:
 
 ```
-                                          v0.8.1      v0.9.1
-a program that reads the file          1,597,600   1,597,600
-and decodes it by toml                 1,781,920   1,794,208
-and builds a Config of it              2,568,352   2,379,936
-config over toml                         786,432     585,728
+                                          v0.8.1      v0.9.1     v0.10.0
+a program that reads the file          1,597,600   1,597,600   1,597,600
+and decodes it by toml                 1,781,920   1,794,208   1,794,208
+and builds a Config of it              2,568,352   2,379,936   2,191,520
+config over toml                         786,432     585,728     397,312
 config over toml, in a program that
-links net, flag, regexp and context      561,152     372,736
+links net, flag, regexp and context      561,152     372,736     380,928
 ```
 
-What the 586 KB are: 213 KB is `net`, `flag` and `context`, which the last row's
-program links anyway and config's exported names bind it to ([to do](todo.md)).
-Of the rest, by the symbols the linker keeps: config's own code (the typed paths
-that make a read allocate nothing; 8 KB for the marks, which a struct's tags
-reach; 24 KB for a refusal's element and line, toml's line finder with it, which
-lexes a document's bytes only when an error is built and needs none of toml's
-Document), and what config reaches of `time`, `runtime`, `slices`, `reflect`
-and the linker's type data. SHA-256 and
-the packages under it (152 KB) and `net/url` (20 KB) are no longer linked;
-discovery, a flag set's code and the template's (78 KB with what only they
-reached) and an upgrade's options are linked only by a program that uses them.
+v0.10.0 imports no `flag`, `regexp` or `net`: they and what they alone reached
+were 205 KB of v0.9.1's 586 KB, and what the release added after put 16 KB back.
+`config/flags`, `config/pattern` and `config/address` import them for the
+program that binds a flag set or validates by them, and `net.IP` and `net.IPNet`
+are told by name: written through their own `String`, read by 2 KB of config's
+own. A program that links the three packages anyway gains nothing by it, and
+carries the release's additions: 8 KB.
+
+What the 397 KB are, by the symbols the linker keeps over toml's probe: config's
+own code (147 KB: the typed paths that make a read allocate nothing; 8 KB for
+the marks; 24 KB for a refusal's element and line, toml's line finder with it,
+which lexes a document's bytes only when an error is built and needs none of
+toml's Document), and what config reaches of `time` (24 KB), `reflect` (13 KB),
+`slices` (9 KB), `strings`, `runtime` and the linker's type data (27 KB).
+`context` is the watcher's: 220 bytes. SHA-256 and the packages under it (152 KB)
+and `net/url` (20 KB) left in v0.9.0; discovery, a flag set's code and the
+template's (78 KB with what only they reached) and an upgrade's options are
+linked only by a program that uses them, and the system's reports only by one
+that names `SystemNotify`: 4 KB over a program that watches by polls.
 
 ## Before main
 
 ```
-                                  v0.8.1              v0.9.1
-packages initialized                  38                  25      (toml's probe: 15)
-allocations, bytes          110   10,584 B       74   8,008 B     (toml's probe: 23, 4,952 B)
-config's own                 20    1,136 B        0       0 B
+                                  v0.8.1              v0.9.1             v0.10.0
+packages initialized                  38                  25                  18      (toml's probe: 15)
+allocations, bytes          110   10,584 B       74   8,008 B       26   5,304 B      (toml's probe: 23, 4,952 B)
+config's own                 20    1,136 B        0       0 B        0       0 B
 a start, exec to exit,
-config's probe over toml's       0.64 ms             0.15 ms
+config's probe over toml's       0.85 ms             0.40 ms             0.36 ms
 ```
 
-What is left initializes for `net` (its own, `net/netip`, `internal/godebug` and
-a DNS table: 46 allocations), `flag` (2) and `context` (1). `regexp`, which the
-`Pattern` validator imports, initializes without allocating.
+The starts are medians of 200, each binary in turn; a second copy of v0.8.1's
+read 0.81 ms. What is left over toml's probe initializes for `context` (one
+allocation, 112 bytes: the watcher's), `path/filepath` and config itself (none).
 
 ## A store's system calls
 
 ```
-                     v0.8.1   v0.9.1
+                     v0.8.1  v0.10.0
 LoadFile, LoadStore       9        7    a sized read and one for its end, where four were made
 FileStore.Store          34       31
 Persist, Save            64       56
@@ -166,39 +177,45 @@ A store call asks the system who it runs as once: v0.8.1 asked at every check
 of an owner, once a name on the path for root and twice for another user (4
 times a `Store` and 8 a `Persist` here, 20 and 40 as another user on a path
 nine names deep). The lock, the pinned directory, the temporary file, the two
-syncs and the rename are the rest.
+syncs and the rename are the rest. Where a chown fails the same answer tells
+whose file it is, for which v0.9.1 asked again.
 
 ## The watcher at rest
 
 A minute of the default one-second poll over an untouched 1 KB file, beside a
-process that does nothing:
+process that does nothing: medians of three minutes, the five on one core at
+once.
 
 ```
-                        CPU     wake-ups   bytes read   calls to read
-v0.8.1              13.5 ms        267        61,255         294
-v0.9.1, by content  12.7 ms        268        61,284         182
-v0.9.1, by stat      6.0 ms        191         3,259          47
-idle                 0.1 ms          4            97           3
+                          CPU     wake-ups   bytes read   calls to read
+v0.8.1                17.4 ms          303       61,351             307
+v0.10.0, by content   16.9 ms          281       61,237             184
+v0.10.0, by stat       6.6 ms          197        4,280              49
+v0.10.0, woken         2.2 ms           93        4,177              19
+idle                   0.7 ms           51           97               3
 ```
 
 A poll by content (`CheckContent`) is a stat, an open, two fstats, a read of the
-whole file and one for its end, a close and a fingerprint of the bytes: 5.7 us
-and 16 allocations (v0.8.1: 8.0 us and 22). A poll by stat (`CheckStat`, the
-default) of a file at rest is the stat alone: 0.7 us and the two allocations
+whole file and one for its end, a close and a fingerprint of the bytes: 5.5 us
+and 16 allocations (v0.8.1: 8.3 us and 22). A poll by stat (`CheckStat`, the
+default) of a file at rest is the stat alone: 0.6 us and the two allocations
 `os.Stat` makes. The watcher reads a file it has not yet seen stand for two
-seconds, which is the 3 KB above: three reads after its start. What is left of
-the CPU is the sixty wake-ups themselves, which only the system's change
-notifications would spare ([to do](todo.md)); what a poll by stat no longer sees
-is in [live reconfiguration](reconfiguration.md).
+seconds, which is the 4 KB above: four reads after its start. What is left of a
+poll by stat's CPU is the sixty wake-ups themselves, which `Notify:
+config.SystemNotify` (woken, above) spares: the watcher reads the file after its
+start as it does without, then makes no system call until the system reports a
+change, but for a poll a minute beneath that. What a poll by stat, and a watcher
+the system wakes, no longer see is in [live reconfiguration](reconfiguration.md).
 
 ## Each cut and the rows it moved
 
-One commit a cut, in order, up to the last of them: what the release adds after
-(the marks, a refusal's place, the upgrade options, the watcher's check) is in
-the sections above. Of twenty rows, those a cut moved by more than 7% in time or
-5% in allocations: time, bytes and allocations before, then after. Medians of
-three rounds rotated among the commits on one pinned core. `binary` is config's
-probe over toml's, stripped.
+One commit a cut of v0.9.0, in order, up to the last of them: what the releases
+add after (the marks, a refusal's place, the upgrade options, the watcher's
+check and its reports) is in the sections above, and what v0.10.0 cut is last.
+Of twenty rows, those a cut moved by more than 7% in time or 5% in allocations:
+time, bytes and allocations before, then after. Medians of three rounds rotated
+among the commits on one pinned core. `binary` is config's probe over toml's,
+stripped.
 
 ```
 file: a document's fingerprint keyed in process, no crypto linked
@@ -331,10 +348,27 @@ value: a URL told by name, read by its methods: no net/url linked
   binary over toml 573,440 -> 552,960 bytes
 ```
 
+v0.10.0 whole against v0.9.1, bytes and allocations: `flag`, `regexp` and `net`
+out of the package, a file's lists and tables converted once. The rows not named
+hold no change of 4%: `Build/paths=10/env` reads 640 bytes over v0.9.1's figure
+of 9,336 because the process held more variables, and v0.9.1 reads the same here.
+
+```
+  binary over toml 585,728 -> 397,312 bytes
+  before main 25 -> 18 packages, 74 -> 26 allocations
+  Build/terminal/file                   24,617      257  ->                23,506      238
+  Build/paths=10/file                   10,102       95  ->                 9,678       89
+  Build/paths=40/file                   25,772      268  ->                24,005      241
+  Build/paths=200/file                 110,104    1,202  ->               101,176    1,063
+  Build/paths=1000/file                601,766    5,804  ->               557,052    5,105
+  LoadUpgraded                          83,283      591  ->                79,865      525
+```
+
 ## Two programs
 
 Read-only checks of two programs that take their settings through config,
-built on v0.8.1 and on v0.9.1, medians of 400 starts:
+built on v0.8.1 and on v0.9.1, medians of 400 starts, not taken again on
+v0.10.0:
 
 ```
                                                    before config    v0.8.1    v0.9.1

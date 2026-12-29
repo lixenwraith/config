@@ -11,10 +11,11 @@ and a file once loaded is followed whatever the precedence.
 
 - Options (`WatchOptions`, the `...WithOptions` variants): the poll interval
   (1 s, at least 100 ms), the debounce (500 ms), the subscriber limit (100), the
-  reload timeout (5 s), the mode check (on) and how a poll tells a change
-  (`Check`: `CheckStat`, or `CheckContent`). While a watcher runs, a further
-  call subscribes to it and its options are ignored: stop and start to change
-  them.
+  reload timeout (5 s), the mode check (on), how a poll tells a change (`Check`:
+  `CheckStat`, or `CheckContent`) and what wakes the watcher besides its poll
+  interval (`Notify`: nothing, `SystemNotify`, or a `Notifier` of the program's
+  own). While a watcher runs, a further call subscribes to it and its options
+  are ignored: stop and start to change them.
 - `Unwatch(ch)` ends and closes one subscription; `StopAutoUpdate` stops the
   watcher and closes them all, at once. A later `Watch` starts a new watcher.
   `IsWatching` and `WatcherCount` report the watcher and its subscriptions. A
@@ -39,10 +40,56 @@ for the debounce interval. The reload is then a publication like any other:
 types, required paths and validators judge it, and a refusal keeps the prior
 state.
 
+With `Notify` set the watcher is woken by reports of a change in place of the
+poll interval: `opts.Notify = config.SystemNotify` asks the system, on Linux,
+macOS and the BSDs, to report changes to the directory that holds the file (a
+name made, removed or renamed there, its attributes, the directory moved or
+gone) and to the file itself (its content and attributes, by whatever name
+they are changed). The watcher starts the Notifier anew before each poll, so it
+always watches what the path leads to then. While nothing is pending it waits
+for the report, and a report wakes it for a poll: the same poll, judged by
+`Check`, with the same debounce, events and mode check. One more poll follows
+a poll interval later, so a burst of reports costs two polls.
+
+While anything is pending (an observation not yet handled, a debounce, a timeout
+owed, under `CheckStat` the two seconds a new stat is watched) the watcher
+polls at the poll interval, which so keeps its meaning: a reported change is
+told at the first poll after its debounce, and a short poll interval, which
+costs nothing at rest, serves best. Some file systems report nothing (network
+mounts, some overlays), so a poll still runs at rest every
+`NotifyPollInterval`, a minute, or every poll interval where that is longer.
+Where the Notifier gives no reports (`SystemNotify` on another host, past the
+user's limit of watches, in a directory the program may not read) the watcher
+polls as with none, with no error and no event, and asks again at each poll.
+
 - `CheckStat` sees an edit that keeps the size and the times only at the file's
   next change: a writer that puts the modification time back on a host that
   tells no change time (Windows), or a file system's clock set back, which can
   date a later edit as an earlier one. `CheckContent` sees it at the next poll.
+- A watcher woken by `SystemNotify` sees only at the poll beneath, a minute
+  later at most, what the system does not report: a change on a file system
+  that reports none (one made on another host of a network mount, or beneath an
+  overlay), a write through a memory map, a directory above the file's renamed
+  or a link on the way pointed elsewhere, a file system mounted over the path,
+  and the file a link names when it is made in another directory where none
+  stood. What that poll tells is its check's to tell: by `CheckStat` an edit
+  that keeps the size and the times waits for the file's next change, reported
+  or not; by `CheckContent` the poll beneath reads the file.
+- Between two polls `SystemNotify` holds, on Linux, one of the user's
+  notification instances and two of its watches (the system's limits
+  `fs.inotify.max_user_instances` and `max_user_watches`); on macOS and the
+  BSDs five descriptors and a thread that waits in the system, among them the
+  directory and the file held open, which on the BSDs keeps their file system
+  from being unmounted meanwhile. A stop frees them all. On Linux only the
+  file's own name in its directory wakes the watcher (its ASCII letters in
+  either case); on macOS and the BSDs, where a directory tells no name, any
+  name made or removed there costs a poll, two a poll interval at most.
+- A `Notifier` of the program's own is given the path and a func to call at a
+  report, from any goroutine; it returns the func that stops it, or an error
+  where it has no reports to give. It is started anew before each poll, so it
+  need watch only what stands at the path when it starts, and one call is
+  enough; the one before is stopped as the next starts, and no poll waits for
+  that stop.
 - A file at rest is not judged again: a read that would now fail, or that
   `EnforceFileOwnership` would now refuse because the program changed its user,
   is told when the file next changes.
