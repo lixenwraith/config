@@ -1964,6 +1964,22 @@ func TestPersistLaysAnOverlayOverTheDocumentsOwnKeys(t *testing.T) {
 	if err := c.Persist(counts); err != nil || string(counts.data) != "[counts]\nk = 1\nj = 2\n" {
 		t.Errorf("a key with no value persisted as %q, %v", counts.data, err)
 	}
+	// Under an open table's key function, a key written takes the place of the
+	// document's other spelling of it, and a start reads back what the program set
+	lower := func(b *Builder) *Builder {
+		return b.WithOpenTable("names", func(k string) (string, bool) { return strings.ToLower(k), true })
+	}
+	named, spelled := markConfig(t, lower), holding("[names]\nB = \"mine\" # gone with its key\nC = \"C\"\n")
+	mustNoError(t, named.LoadStore(spelled))
+	mustNoError(t, named.Set("names", map[string]string{"b": "set"}))
+	mustNoError(t, named.Persist(spelled))
+	restarted := markConfig(t, lower)
+	mustNoError(t, restarted.LoadStore(spelled))
+	was, _ = GetTyped[map[string]string](named, "names")
+	now, _ = GetTyped[map[string]string](restarted, "names")
+	if want := map[string]string{"a": "A", "b": "set", "C": "C"}; !maps.Equal(was, want) || !maps.Equal(now, want) || string(spelled.data) != "[names]\nC = \"C\"\nb = \"set\"\n" {
+		t.Errorf("names read %v, and %v from the store, which holds\n%s", was, now, spelled.data)
+	}
 	old := "[names]\nb = 5\nc = \"C\"\n"
 	open := markConfig(t, func(b *Builder) *Builder { return b.WithOpenTable("names", nil) })
 	for name, tc := range map[string]struct {

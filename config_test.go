@@ -1031,6 +1031,22 @@ func TestAnOverlayLaysEachSourceOverItsDefault(t *testing.T) {
 	read(map[string]string{"a": "A", "b": "file", "c": "file"}, SourceFile)
 	mustNoError(t, c.Reset())
 	read(map[string]string{"a": "A", "b": "B"}, SourceDefault)
+	// An open table's key function names the keys laid over: a source's spelling
+	// takes the place of a lower one's, and of two in one table the last in key order
+	named := markConfig(t, func(b *Builder) *Builder {
+		return b.WithOpenTable("names", func(k string) (string, bool) { return strings.ToLower(k), k != "no" })
+	})
+	spelled := func(want map[string]string) {
+		t.Helper()
+		got, err := GetTyped[map[string]string](named, "names")
+		checkEqual(t, got, want, fmt.Sprint(err))
+	}
+	mustNoError(t, named.LoadStore(holding("[names]\nB = \"file\"\nC = \"upper\"\nc = \"lower\"\n")))
+	spelled(map[string]string{"a": "A", "B": "file", "c": "lower"})
+	mustNoError(t, named.Set("names", map[string]string{"b": "set", "no": "kept as spelled", "NO": "named no"}))
+	spelled(map[string]string{"a": "A", "b": "set", "c": "lower", "no": "kept as spelled", "NO": "named no"})
+	mustNoError(t, named.SetSource(SourceEnv, "names", map[string]any{"A": "env", "b": "env"}))
+	spelled(map[string]string{"A": "env", "b": "set", "c": "lower", "no": "kept as spelled", "NO": "named no"})
 	// One level deep, and from the mark on: a path marked after its values were set
 	mustNoError(t, c.Register("deep", map[string]map[string]int{"a": {"x": 1, "y": 2}, "b": {"x": 3}}))
 	mustNoError(t, c.Set("deep", map[string]map[string]int{"a": {"x": 9}}))
@@ -1054,7 +1070,8 @@ func TestAnOverlayLaysEachSourceOverItsDefault(t *testing.T) {
 // An overlay is the fold of its sources: as random tables are set, loaded and
 // taken away in every source and the default, the effective table is the
 // default's keys with each ranked source's laid over them, the lowest first,
-// under every precedence there is; a table not marked stays its highest source's
+// under every precedence there is; a table not marked stays its highest
+// source's, and an open table's keys are laid over by the names its function gives
 func TestAnOverlayIsTheFoldOfItsSources(t *testing.T) {
 	every := [][]Source{{}} // each selection of the sources in each order
 	for at := 0; at < len(every); at++ {
@@ -1064,14 +1081,18 @@ func TestAnOverlayIsTheFoldOfItsSources(t *testing.T) {
 			}
 		}
 	}
-	paths := []string{"over", "lists", "plain"}
-	for seed := range uint64(40) {
+	paths := []string{"over", "lists", "plain", "named"}
+	// named's keys are one in either case, and x is no key of it
+	keyOf := func(k string) (string, bool) { return strings.ToLower(k), k != "x" }
+	for seed := range uint64(60) {
 		r := rand.New(rand.NewPCG(seed, 9))
-		c := New()
+		c, err := NewBuilder().WithArgs(nil).WithOpenTable("named", keyOf).Build()
+		mustNoError(t, err)
 		mustNoError(t, c.Register("over", map[string]int{}))
 		mustNoError(t, c.Register("lists", map[string][]int{}))
 		mustNoError(t, c.Register("plain", map[string]int{}))
-		mustNoError(t, c.SetOverlay("over", "lists"))
+		mustNoError(t, c.Register("named", map[string]int{}))
+		mustNoError(t, c.SetOverlay("over", "lists", "named"))
 		mustNoError(t, c.SetSingle("lists"))
 		// held is the model: by path and source, the table held, each value a list
 		held := map[string]map[Source]map[string][]int{}
@@ -1083,6 +1104,9 @@ func TestAnOverlayIsTheFoldOfItsSources(t *testing.T) {
 			given, lists = map[string]any{}, map[string][]int{}
 			for range r.IntN(4) {
 				key, n := string(rune('a'+r.IntN(5))), r.IntN(10)
+				if path == "named" {
+					key = string("aAbBxX"[r.IntN(6)])
+				}
 				switch {
 				case path != "lists":
 					given[key], lists[key] = n, []int{n}
@@ -1100,11 +1124,27 @@ func TestAnOverlayIsTheFoldOfItsSources(t *testing.T) {
 			ranked := order[:slices.Index(order, SourceDefault)]
 			for _, path := range paths {
 				want, from := maps.Clone(held[path][SourceDefault]), SourceDefault
+				spelled := map[string]string{} // by name, the key of named laid last
+				lay := func(lists map[string][]int) {
+					for _, key := range slices.Sorted(maps.Keys(lists)) {
+						if name, takes := keyOf(key); takes && path == "named" {
+							if was, laid := spelled[name]; laid && was != key {
+								delete(want, was)
+							}
+							spelled[name] = key
+						}
+						want[key] = lists[key]
+					}
+				}
 				for _, source := range slices.Backward(ranked) {
 					if lists, holds := held[path][source]; holds && path == "plain" {
 						want, from = lists, source
 					} else if holds {
-						maps.Copy(want, lists)
+						if from == SourceDefault { // the default's keys are laid by name once a source lies over them
+							want = map[string][]int{}
+							lay(held[path][SourceDefault])
+						}
+						lay(lists)
 						from = source
 					}
 				}
@@ -1132,6 +1172,9 @@ func TestAnOverlayIsTheFoldOfItsSources(t *testing.T) {
 				for _, path := range paths {
 					if delete(held[path], SourceFile); r.IntN(3) > 0 {
 						values[path], held[path][SourceFile] = table(path)
+						if path == "named" { // a key the function refuses is no key of the file's table
+							delete(held[path][SourceFile], "x")
+						}
 					}
 				}
 				doc, _ = marshalSaved(values)

@@ -2267,7 +2267,7 @@ func (s *state) edit(old, start []byte, values map[string]any, over bool) ([]byt
 		have, held := heldAt(doc.Tree(), path)
 		want := values[path]
 		if over && overlaid(s.marks, path) {
-			want = laidOver(have, want)
+			want = laidOver(have, want, s.open[path])
 		}
 		if want == nil || held && s.reads(s.items[path], have, want) {
 			continue
@@ -2683,17 +2683,35 @@ func (s *state) reads(item configItem, have, want any) bool {
 }
 
 // laidOver is want, a table to write, over the keys of have, the table a
-// document holds: a key want lacks, or holds no value for, stays the document's
-func laidOver(have, want any) any {
+// document holds: a key want lacks, or holds no value for, stays the document's.
+// Under keyOf, an open table's, the document's other spellings of a name want
+// sets go, so the document reads the name as want holds it.
+func laidOver(have, want any, keyOf keyNames) any {
 	was, held := have.(map[string]any)
 	now, table := want.(map[string]any)
 	if !held || !table {
 		return want
 	}
 	out := maps.Clone(was)
+	var set map[string]bool // the names want sets
 	for k, v := range now {
-		if v != nil {
-			out[k] = v
+		if v == nil {
+			continue
+		}
+		if out[k] = v; keyOf != nil {
+			if name, takes := keyOf(k); takes {
+				if set == nil {
+					set = make(map[string]bool)
+				}
+				set[name] = true
+			}
+		}
+	}
+	for k := range was {
+		if len(set) > 0 && now[k] == nil {
+			if name, takes := keyOf(k); takes && set[name] {
+				delete(out, k)
+			}
 		}
 	}
 	return out

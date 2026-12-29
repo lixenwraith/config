@@ -274,7 +274,7 @@ func (n *candidate) rank() {
 	order, ranked := n.ranked()
 	for path, item := range n.items {
 		if item.currentValue = item.first(order[:ranked]); overlaid(n.marks, path) {
-			item.currentValue = item.laid(order[:ranked])
+			item.currentValue = item.laid(order[:ranked], n.open[path])
 		}
 		n.items[path] = item
 	}
@@ -658,7 +658,7 @@ func (s *state) supplier(item configItem) (Source, bool) {
 func (s *state) effective(item configItem) any {
 	order, n := s.ranked()
 	if overlaid(s.marks, item.path) {
-		return item.laid(order[:n])
+		return item.laid(order[:n], s.open[item.path])
 	}
 	return item.first(order[:n])
 }
@@ -677,25 +677,51 @@ func (item configItem) first(order []int) any {
 
 // laid is the effective value of a table marked overlay: the default's keys with
 // those of each source that holds a table over them, the last of order first, a
-// key's value whole and as its source holds it; the default where none holds one
-func (item configItem) laid(order []int) any {
+// key's value whole and as its source holds it; the default where none holds
+// one. Under keyOf, an open table's, a key lies over the one of its name.
+func (item configItem) laid(order []int, keyOf keyNames) any {
 	if item.values == nil {
 		return item.defaultValue
 	}
 	var out map[string]any
+	var named map[string]string
 	for i := len(order) - 1; i >= 0; i-- {
 		if value := item.values[order[i]]; value != nil {
 			if out == nil {
-				out = make(map[string]any)
-				lay(out, item.defaultValue)
+				if out = make(map[string]any); keyOf != nil {
+					named = make(map[string]string)
+				}
+				layNamed(out, item.defaultValue, keyOf, named)
 			}
-			lay(out, value)
+			layNamed(out, value, keyOf, named)
 		}
 	}
 	if out == nil {
 		return item.defaultValue
 	}
 	return out
+}
+
+// layNamed is lay where keyOf, unless nil, names the keys: a key takes the place
+// of the one out holds for its name, which named tells by name, so the highest
+// source's spelling stands, and of one table's the last in key order. A key
+// keyOf refuses is laid as it is spelled.
+func layNamed(out map[string]any, table any, keyOf keyNames, named map[string]string) {
+	if keyOf == nil {
+		lay(out, table)
+		return
+	}
+	held := make(map[string]any)
+	lay(held, table)
+	for _, key := range slices.Sorted(maps.Keys(held)) {
+		if name, takes := keyOf(key); takes {
+			if was, laid := named[name]; laid && was != key {
+				delete(out, was)
+			}
+			named[name] = key
+		}
+		out[key] = held[key]
+	}
 }
 
 // lay sets each key of table, a map with string keys, in out
