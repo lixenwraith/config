@@ -86,6 +86,12 @@ type state struct {
 	built    bool                // Build ran: every publication checks the required paths
 	singles  bool                // a path is, or was, marked single
 	held     uint8               // a bit per slot: clear, no item holds a value of that source, so no pass looks for one
+
+	// A candidate's own, here for the room, and clear in the state it starts from
+	ownTables bool  // tables is a map of its own
+	ownMarks  bool  // and so is marks
+	fileMoved bool  // the file source was replaced: a staged reload is stale
+	structs   uint8 // the structs still to fill of it: the typed validators', Build's target
 }
 
 // Config manages application configuration, read as a dynamic key-value store,
@@ -128,14 +134,24 @@ func NewWithOptions(opts LoadOptions) *Config {
 // candidate is the state one publication would make
 type candidate struct {
 	state
-	before    map[string]configItem // the published items it started from
-	ownTables bool                  // tables is a map of its own
-	ownMarks  bool                  // and so is marks
-	fileMoved bool                  // the file source was replaced: a staged reload is stale
-	owed      []string              // the paths given a runtime value, which a Persist owes its store
-	guard     func() error          // run under mutex before the swap; an error ends the publication
+	before map[string]configItem // the published items it started from
+	owed   []string              // the paths given a runtime value, which a Persist owes its store
+	guard  func() error          // run under mutex before the swap; an error ends the publication
 	// withLines gives the validators' refusal the lines of the document a load applied, which sets it
 	withLines func(*candidate, error) error
+	target    *structCache   // the type and prefix of the structs to fill of it, nil for none
+	judged    *reflect.Value // a struct of that type a load's admission converts into, made at the first value (place)
+}
+
+// start readies n, a candidate of a state of c's: its own flags cleared, which
+// that state may carry, and where typed validators judge, the file's admission
+// converting for their struct
+func (n *candidate) start(c *Config) *candidate {
+	n.ownTables, n.ownMarks, n.fileMoved, n.structs = false, false, false, 0
+	if len(c.typed) > 0 {
+		n.target, n.structs = c.structCache, 1
+	}
+	return n
 }
 
 // errDropped ends a publication that has nothing to publish; it is no failure
@@ -149,7 +165,7 @@ func (c *Config) publish(edit func(next *candidate) error) error {
 	c.pub.Lock()
 	defer c.pub.Unlock()
 	c.mutex.RLock()
-	next := &candidate{state: c.state, before: c.items}
+	next := (&candidate{state: c.state, before: c.items}).start(c)
 	c.mutex.RUnlock()
 	next.items = maps.Clone(next.items)
 	if err := edit(next); err != nil {
@@ -204,7 +220,8 @@ func (c *Config) check(next *candidate) error {
 	if len(c.typed) > 0 {
 		// Not AsStruct's snapshot: a validator may write through the pointer
 		target := reflect.New(c.structCache.targetType)
-		if err := next.decodeAt(c.structCache.prefix, target.Interface()); err != nil {
+		held := next.asTables()
+		if err := held.decodeAt(c.structCache.prefix, target.Interface()); err != nil {
 			return err
 		}
 		for _, validator := range c.typed {
@@ -458,9 +475,14 @@ func (n *candidate) set(source Source, path string, value any) error {
 		}
 		return nil
 	}
-	// Judged as a source's value is, then kept as the path's type, which a nil
-	// default leaves open
-	typed, err := n.typedValue(item, value, false)
+	return n.setDefault(path, item, value, false)
+}
+
+// setDefault makes value the default of item's path: judged as a source's value
+// is, a strict one as a document's, then kept as the path's type, which a nil
+// default leaves open
+func (n *candidate) setDefault(path string, item configItem, value any, strict bool) error {
+	typed, err := n.typedValue(item, value, strict)
 	if err == nil && item.defaultValue == nil {
 		typed, err = copyValue(value)
 	} else if err == nil {

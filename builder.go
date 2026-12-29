@@ -149,9 +149,13 @@ func (b *Builder) Build() (*Config, error) {
 		env, envErr = readEnv(opts, staged)
 	}
 
+	var built *candidate
 	err = cfg.publish(func(next *candidate) error {
 		// The store is kept even when its document is missing, so a watcher finds the file later
 		next.options, next.built, next.store = opts, true, store
+		if built = next; b.target != nil {
+			next.target, next.structs = cfg.structCache, next.structs+1
+		}
 		if b.discovery != nil {
 			next.envVar = b.discovery.EnvVar
 		}
@@ -200,7 +204,8 @@ func (b *Builder) Build() (*Config, error) {
 	}
 	if b.target != nil {
 		// In place: a field that is no setting stays as the caller set it
-		if err := cfg.Scan(b.target, b.prefix); err != nil {
+		held := built.asTables()
+		if err := held.scan(strings.TrimSuffix(b.prefix, "."), b.target); err != nil {
 			return nil, err
 		}
 	}

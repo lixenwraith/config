@@ -1232,6 +1232,7 @@ type keyWalk struct {
 	path   []byte          // the table read, as a path with its dot, none at the root
 	trail  []step          // the keys and indexes from the root to the value read
 	due    []string        // the keys still to read in order, the tables above's first
+	placed placing         // where load converted the value before to
 }
 
 // step is a key on the way to a value, or the nth element of a list from 1
@@ -1279,7 +1280,7 @@ func (w *keyWalk) table(table map[string]any) {
 // take keeps v as the value the document holds for item's path
 func (w *keyWalk) take(item configItem, v any) {
 	if w.load != nil {
-		w.load.take(item, v)
+		w.load.take(item, v, &w.placed)
 	} else {
 		w.values[item.path] = v
 	}
@@ -1425,7 +1426,7 @@ func (s state) alone() state {
 // judged is judge over alone, a state of defaults alone, whose items map it
 // writes; with no text held its refusal tells no line, and is as it was made
 func (c *Config) judged(alone state, read keysRead, data, held []byte, s Store) error {
-	next := &candidate{state: alone}
+	next := (&candidate{state: alone}).start(c)
 	err := read.refusal(false)
 	if err == nil {
 		err = next.replaceSource(SourceFile, read.values)
@@ -1465,9 +1466,7 @@ func (n *candidate) setTemplate(root map[string]any, doc []byte) error {
 	}
 	for _, path := range slices.Sorted(maps.Keys(read.values)) {
 		if err == nil { // a value keeps its TOML type, as a file's does
-			if _, err = n.admitValue(path, n.items[path], SourceFile, read.values[path], false); err == nil {
-				err = n.set(SourceDefault, path, read.values[path])
-			}
+			err = n.setDefault(path, n.items[path], read.values[path], true)
 		}
 	}
 	if err != nil {

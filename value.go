@@ -74,6 +74,7 @@ type shapeField struct {
 	overlay  bool // tagged so: a table laid over its default
 	valid    bool // key is a path's segment
 	inert    bool // a bool or an integer: nothing to judge, nothing to detach
+	handed   bool // a value converted for the field may be set in it: a list, a table or a pointer, nil until then, that a decode replaces whole
 	typ      reflect.Type
 	table    reflect.Type // the struct whose fields are paths under key, nil for a value
 }
@@ -115,6 +116,10 @@ func shapeOf(t reflect.Type) *shape {
 			if inner.Kind() == reflect.Struct {
 				x.table = inner
 			}
+		}
+		switch f.Type.Kind() {
+		case reflect.Slice, reflect.Map, reflect.Pointer:
+			x.handed = x.table == nil && !merges(f.Type)
 		}
 		s.fields = append(s.fields, x)
 	}

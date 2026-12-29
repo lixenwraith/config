@@ -252,6 +252,24 @@ func (s *state) admitValue(path string, item configItem, source Source, value an
 	return nil, refused(path, err)
 }
 
+// placed converts value, the file's for path, into the field into, as a fill
+// decodes it there at depth, and judges it as admitValue does; refused there,
+// the field is left zero and the value is admitValue's to judge alone, which
+// words a refusal and admits what only that depth refuses
+func (s *state) placed(path string, defaultValue, value any, into reflect.Value, depth int) bool {
+	listed := value
+	if single(s.marks, path) {
+		listed = oneList(defaultValue, value)
+	}
+	if decodeInto(listed, into, depth, true) == nil && copyInto(reflect.Value{}, into, 0) == nil {
+		if _, err := detach(value, 0, false); err == nil {
+			return true
+		}
+	}
+	into.SetZero()
+	return false
+}
+
 // typedValue converts value to the type of item's default, which an untyped nil
 // default leaves open, a strict one a TOML document's by its own type alone; its
 // error is the bare reason

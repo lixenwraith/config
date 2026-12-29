@@ -25,9 +25,14 @@ func (c *Config) unmarshal(source Source, target any, basePath ...string) error 
 	c.mutex.RLock()
 	held := sourceTables{items: c.items, tables: c.tables, marks: c.marks, source: source}
 	c.mutex.RUnlock()
-	value, at, table := held.find(path)
+	return held.scan(path, target)
+}
+
+// scan decodes what the tables hold under path into target, as Scan does
+func (t *sourceTables) scan(path string, target any) error {
+	value, at, table := t.find(path)
 	if table {
-		return held.fill(at, target)
+		return t.fill(at, target)
 	}
 	if value == nil {
 		value = map[string]any{}
@@ -41,11 +46,32 @@ func (c *Config) unmarshal(source Source, target any, basePath ...string) error 
 // decodeAt decodes the effective values under path into target, as a Scan does
 func (s *state) decodeAt(path string, target any) error {
 	held := sourceTables{items: s.items, tables: s.tables, marks: s.marks}
-	value, at, table := held.find(path)
+	return held.decodeAt(path, target)
+}
+
+func (t *sourceTables) decodeAt(path string, target any) error {
+	value, at, table := t.find(path)
 	if table {
-		return held.fill(at, target)
+		return t.fill(at, target)
 	}
 	return decodeConfig(value, target)
+}
+
+// asTables is the candidate's effective values as tables, for a struct filled of
+// them, with the values the file's admission converted for such a struct: the
+// last takes those themselves, one before it a copy of each
+func (n *candidate) asTables() sourceTables {
+	held := sourceTables{items: n.items, tables: n.tables, marks: n.marks}
+	if n.structs > 0 {
+		n.structs--
+	}
+	if n.judged != nil {
+		held.judged, held.copies = *n.judged, n.structs > 0
+		if held.order, held.ranked = n.ranked(); !held.copies {
+			n.judged = nil
+		}
+	}
+	return held
 }
 
 // sourceTables reads the settings source holds, "" naming the effective values,
@@ -57,6 +83,11 @@ type sourceTables struct {
 	marks  map[string]mark // a path marked single is read as oneList gives its value
 	source Source
 	above  map[string]bool // each table a setting the source holds lies in, made when first asked
+	judged reflect.Value   // for the struct decode fills, one whose fields not nil are the file's values of their paths, converted (place)
+	copies bool            // another struct takes those after this one, which takes a copy of each
+	few    bool            // judged or marks: what few fills have, asked once a field
+	order  [len(slots)]int // with judged, the slots in precedence order
+	ranked int             // and how many of them rank
 }
 
 // below yields each held setting under at, "" for all, by its path from there
@@ -202,12 +233,22 @@ func (t *sourceTables) fill(at string, target any) error {
 	if err != nil {
 		return err
 	}
+	if t.judged.IsValid() && t.judged.Type() != dst.Type() {
+		t.judged = reflect.Value{}
+	}
+	from := t.judged
+	t.few = from.IsValid() || len(t.marks) > 0
 	var buf [128]byte
-	return commitTarget(dst, live, t.decode(append(buf[:0], at...), dst, 0))
+	err = t.decode(append(buf[:0], at...), dst, 0)
+	if err == nil && from.IsValid() && !t.copies {
+		release(from) // what it held is the target's now
+	}
+	return commitTarget(dst, live, err)
 }
 
 // decode fills dst from the table at as decodeValue does from its tree, which
-// only a destination that is no struct needs built
+// only a destination that is no struct needs built. Where judged is a struct of
+// dst's type, it holds the file's values converted for its fields, which takes sets.
 func (t *sourceTables) decode(at []byte, dst reflect.Value, depth int) error {
 	if depth > maxValueDepth {
 		return fmt.Errorf("decode nesting exceeds %d", maxValueDepth)
@@ -260,19 +301,69 @@ func (t *sourceTables) decode(at []byte, dst reflect.Value, depth int) error {
 			if !held {
 				continue
 			}
-			// Looked up again: an item kept past the call above is copied for every field
-			if len(t.marks) > 0 && t.marks[string(at)].single {
-				value = oneList(t.items[string(at)].defaultValue, value)
+			if t.few {
+				if t.judged.IsValid() && f.handed && t.takes(at, dst.Field(f.index), t.judged.Field(f.index)) {
+					continue
+				}
+				// Looked up again: an item kept past the call above is copied for every field
+				if len(t.marks) > 0 && t.marks[string(at)].single {
+					value = oneList(t.items[string(at)].defaultValue, value)
+				}
 			}
 			err = decodeValue(reflect.ValueOf(value), dst.Field(f.index), depth+1, false)
 		} else if t.under(at) {
-			err = t.decode(at, dst.Field(f.index), depth+1)
+			if t.few && t.judged.IsValid() {
+				err = t.decodeUnder(at, dst.Field(f.index), depth+1, f)
+			} else {
+				err = t.decode(at, dst.Field(f.index), depth+1)
+			}
 		}
 		if err != nil {
 			return &inside{step{key: f.key}, err}
 		}
 	}
 	return fields.repeated()
+}
+
+// decodeUnder is decode of the table at the field f, judged being for the time
+// its struct for that table, where it holds one by value there, else none
+func (t *sourceTables) decodeUnder(at []byte, dst reflect.Value, depth int, f *shapeField) error {
+	from := t.judged
+	if t.judged = (reflect.Value{}); f.typ.Kind() == reflect.Struct {
+		t.judged = from.Field(f.index)
+	}
+	err := t.decode(at, dst, depth)
+	t.judged = from
+	return err
+}
+
+// takes sets field to judged, the value the file's admission converted for the
+// path at, or to its copy, and reports that it did: a nil one is no value
+// converted, and the path's value is the file's only where the file supplies it
+func (t *sourceTables) takes(at []byte, field, judged reflect.Value) bool {
+	if judged.IsNil() || !t.fileSupplies(t.items[string(at)].values) {
+		return false
+	}
+	if !t.copies {
+		field.Set(judged)
+		return true
+	}
+	field.SetZero()
+	return copyInto(field, judged, 0) == nil
+}
+
+// fileSupplies reports that the file source ranks and none before it holds one
+// of values, a path's
+func (t *sourceTables) fileSupplies(values *[len(slots)]any) bool {
+	for _, slot := range t.order[:t.ranked] {
+		if slots[slot] == SourceFile {
+			return true
+		}
+		if values != nil && values[slot] != nil {
+			return false
+		}
+	}
+	return false
 }
 
 // decodePlain fills dst, a map[string]any, from the table at: each setting held
@@ -349,12 +440,7 @@ func stageTarget(target any) (dst, live reflect.Value, err error) {
 	}
 	switch dst = rv.Elem(); dst.Kind() {
 	case reflect.Struct:
-		live = dst
-		if held := shapeOf(dst.Type()).staged.Get(); held != nil {
-			dst = reflect.ValueOf(held).Elem()
-		} else {
-			dst = reflect.New(dst.Type()).Elem()
-		}
+		live, dst = dst, zeroed(dst.Type())
 		dst.Set(live)
 	case reflect.Slice, reflect.Array:
 		live, dst = dst, reflect.New(dst.Type()).Elem()
@@ -371,11 +457,24 @@ func commitTarget(dst, live reflect.Value, err error) error {
 	}
 	if live.IsValid() {
 		if live.Set(dst); dst.Kind() == reflect.Struct {
-			dst.SetZero()
-			shapeOf(dst.Type()).staged.Put(dst.Addr().Interface())
+			release(dst)
 		}
 	}
 	return nil
+}
+
+// zeroed is a zero struct of type t to work in, one its type keeps if it has one
+func zeroed(t reflect.Type) reflect.Value {
+	if held := shapeOf(t).staged.Get(); held != nil {
+		return reflect.ValueOf(held).Elem()
+	}
+	return reflect.New(t).Elem()
+}
+
+// release zeroes v, a struct zeroed gave, and keeps it for the type's next use
+func release(v reflect.Value) {
+	v.SetZero()
+	shapeOf(v.Type()).staged.Put(v.Addr().Interface())
 }
 
 // decodeInto converts data into dst. A strict decode takes a TOML document's value
@@ -878,6 +977,15 @@ func takes(t reflect.Type) error {
 		what = "a " + t.String()
 	}
 	return errors.New("takes " + what)
+}
+
+// merges reports a type whose decode keeps what its destination held: behind
+// pointers, a struct that is no single value is filled field by field
+func merges(t reflect.Type) bool {
+	for t.Kind() == reflect.Pointer {
+		t = t.Elem()
+	}
+	return t.Kind() == reflect.Struct && !atomicType(t)
 }
 
 // listType reports a type that takes a list: an IP address takes text

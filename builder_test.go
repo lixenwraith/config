@@ -4,8 +4,11 @@ import (
 	"errors"
 	"flag"
 	"fmt"
+	"maps"
+	"math/rand/v2"
 	"os"
 	"path/filepath"
+	"reflect"
 	"slices"
 	"strings"
 	"testing"
@@ -668,4 +671,223 @@ func TestBuildFillsTheTargetInPlace(t *testing.T) {
 		t.Fatalf("err = %v", err)
 	}
 	checkEqual(t, target, fresh())
+}
+
+// filledTable and filledSettings stand for a target in the test of the structs
+// a publication fills: lists, tables and single values, by value and behind
+// pointers, a table filled into what it held, one read as written, and tables
+// of paths by value and behind a pointer
+type filledTable struct {
+	Names []string       `toml:"names"`
+	Pair  [2]int         `toml:"pair"`
+	Limit map[string]int `toml:"limit"`
+	At    time.Time      `toml:"at"`
+	Wait  time.Duration  `toml:"wait"`
+	N     int            `toml:"n"`
+}
+
+type filledSettings struct {
+	Names []string          `toml:"names"`
+	Tags  []string          `toml:"tags"`
+	One   []string          `toml:"one" single:"true"`
+	Over  map[string]string `toml:"over" overlay:"true"`
+	Lists map[string][]int  `toml:"lists"`
+	Hosts []filledTable     `toml:"hosts"`
+	Ptr   *[]string         `toml:"ptr"`
+	Deep  **filledTable     `toml:"deep"`
+	Any   any               `toml:"any"`
+	Raw   []any             `toml:"raw"`
+	Shut  []filledShut      `toml:"shut"`
+	Sub   filledTable       `toml:"sub"`
+	Last  []string          `toml:"last"`
+	Far   *filledTable      `toml:"far"`
+	Keep  string            `toml:"-"`
+}
+
+// filledShut holds what no setting is: no copy carries it, so no value is one
+type filledShut struct{ n int }
+
+func newFilledSettings() *filledSettings {
+	deep, ptr := &filledTable{Names: []string{"deep"}, N: 7}, []string{"p"}
+	return &filledSettings{
+		Tags: []string{"t"}, One: []string{"o"}, Over: map[string]string{"a": "A", "b": "B"}, Lists: map[string][]int{"l": {1}},
+		Hosts: []filledTable{{N: 1}}, Ptr: &ptr, Deep: &deep, Any: []string{"any"}, Raw: []any{},
+		Sub: filledTable{Names: []string{"s"}, Limit: map[string]int{"m": 1}, Wait: time.Second, N: 2},
+		Far: &filledTable{Names: []string{"f"}, N: 3}, Keep: "kept",
+	}
+}
+
+// The struct a publication fills, Build's target and a typed validator's, takes
+// the values admission converted. Under random sources in every precedence it
+// holds what a Scan of the state reads and shares nothing with the state or the
+// other struct; a value admitted that the fill refuses is refused in a Scan's words.
+func TestAFilledStructIsAScanOfTheState(t *testing.T) {
+	nested := func(levels int) string { return strings.Repeat("[", levels) + `"x"` + strings.Repeat("]", levels) }
+	// Each key's values as a file writes them, a variable's and an argument's,
+	// and those some source refuses, or the fill does (64 levels), drawn seldom
+	file := map[string][]string{
+		"names": {`["top"]`}, "tags": {`["a", "b"]`, `[]`}, "one": {`"solo"`, `["p", "q"]`}, "over": {`{ b = "file", c = "C" }`},
+		"lists": {`{ k = [1, 2], e = [] }`, `{}`}, "hosts": {`[{ names = ["h"], n = 4, wait = "2s" }, { pair = [5, 6] }]`, `[]`},
+		"shut": {`[]`}, "last": {`["l"]`, `[]`}, "ptr": {`["z"]`}, "deep": {`{ wait = "1s" }`}, "any": {`["v", "w"]`},
+		"raw": {nested(1), nested(63), `[1, "x", { k = [2] }]`}, "sub.names": {`["n"]`, `[]`}, "sub.pair": {`[7, 8]`}, "sub.limit": {`{ x = 9 }`},
+		"sub.at": {`"2024-01-02T03:04:05Z"`}, "sub.wait": {`"3s"`}, "sub.n": {`11`}, "far.names": {`["far"]`}, "far.limit": {`{ y = 2 }`}, "far.n": {`12`},
+	}
+	refused := map[string][]string{
+		"tags": {`"one"`}, "hosts": {`[{ n = 1, zz = ` + nested(64) + ` }]`}, "shut": {`[{}]`}, "any": {`[1, 2]`},
+		"raw": {nested(64), nested(65)}, "sub.pair": {`[7]`}, "sub.wait": {`3`},
+	}
+	env := map[string][]string{"TAGS": {"e1,e2"}, "ONE": {"lone"}, "PTR": {"ep"}, "SUB_NAMES": {"x,y"}, "SUB_N": {"5", "5", "5", "five"}, "SUB_PAIR": {"1,2"}, "FAR_NAMES": {"ef"}}
+	args := [][]string{{"--tags=c1,c2"}, {"--sub.wait=4s"}, {"--far.n", "13"}, {"--sub.names=cn"}, {"--ptr=cp"}, {"--lists=text"}}
+	keys, vars := slices.Sorted(maps.Keys(file)), slices.Sorted(maps.Keys(env))
+	text := func(err error) string {
+		if err == nil {
+			return ""
+		}
+		return err.Error()
+	}
+	built, loaded := 0, 0 // the seeds whose Build, and whose later load, no source refused
+	for seed := range uint64(400) {
+		r := rand.New(rand.NewPCG(seed, 21))
+		// Every other Config holds its paths under a prefix
+		prefix, under, upper := "", "", ""
+		if seed%2 == 1 {
+			prefix, under, upper = "app", "app.", "APP_"
+		}
+		var doc, tables strings.Builder
+		for _, key := range keys {
+			value := file[key][r.IntN(len(file[key]))]
+			if bad := refused[key]; len(bad) > 0 && r.IntN(12) == 0 {
+				value = bad[r.IntN(len(bad))]
+			}
+			if _, _, inTable := strings.Cut(under+key, "."); r.IntN(3) > 0 && !inTable {
+				fmt.Fprintf(&doc, "%s = %s\n", key, value)
+			} else if r.IntN(3) > 0 && inTable {
+				fmt.Fprintf(&tables, "%s%s = %s\n", under, key, value)
+			}
+		}
+		doc.WriteString(tables.String())
+		for _, name := range vars {
+			t.Setenv("ZZF_APP_"+name, "")
+			if t.Setenv("ZZF_"+name, ""); r.IntN(4) == 0 {
+				t.Setenv("ZZF_"+upper+name, env[name][r.IntN(len(env[name]))])
+			}
+		}
+		var line []string
+		for i, arg := range args {
+			if r.IntN(5) == 0 && (i < len(args)-1 || r.IntN(4) == 0) { // the last is refused: a table has no text
+				line = append(append(line, "--"+under+arg[0][2:]), arg[1:]...)
+			}
+		}
+		order := []Source{SourceFile, SourceEnv, SourceCLI}
+		r.Shuffle(len(order), func(i, j int) { order[i], order[j] = order[j], order[i] })
+		if seed%7 == 0 { // one in seven ranks no file: Build reads none, and one loaded later applies nowhere
+			order = slices.DeleteFunc(order, func(source Source) bool { return source == SourceFile })
+		}
+		build := func() *Builder {
+			return NewBuilder().WithPrefix(prefix).WithStore(holding(doc.String())).WithEnvPrefix("ZZF_").WithArgs(line).WithSources(order...)
+		}
+		// What a Scan of the same state reads, into the target's values and into none
+		want, bare := newFilledSettings(), new(filledSettings)
+		plain, err := build().WithDefaults(newFilledSettings()).Build()
+		if err == nil {
+			err = plain.Scan(want, prefix)
+			_ = plain.Scan(bare, prefix)
+		}
+		wanted := text(err)
+
+		target := newFilledSettings()
+		_, err = build().WithTarget(target).Build()
+		if text(err) != wanted || err == nil && !reflect.DeepEqual(target, want) {
+			t.Fatalf("seed %d, %v, %q\n%s\nthe target is %+v, %v\na Scan reads  %+v, %s", seed, order, line, doc.String(), target, err, want, wanted)
+		}
+
+		// With a typed validator, which keeps what it was given and writes all over it
+		var seen any
+		judged := newFilledSettings()
+		c, err := build().WithTarget(judged).WithTypedValidator(func(s *filledSettings) error {
+			seen, _ = copyValue(s)
+			scribble(reflect.ValueOf(s))
+			return nil
+		}).Build()
+		if text(err) != wanted || err == nil && !reflect.DeepEqual(judged, want) {
+			t.Fatalf("seed %d, %v, %q\n%s\nbeside a typed validator the target is %+v, %v\na Scan reads %+v, %s", seed, order, line, doc.String(), judged, err, want, wanted)
+		}
+		if err != nil {
+			continue
+		}
+		built++
+		checkEqual(t, seen, any(bare), fmt.Sprintf("seed %d: the typed validator's struct", seed))
+		// The state holds nothing of either struct: written all over, they change no read
+		scribble(reflect.ValueOf(judged))
+		after, again := newFilledSettings(), newFilledSettings()
+		mustNoError(t, c.Scan(after, prefix))
+		checkEqual(t, after, want, fmt.Sprintf("seed %d: a Scan after the target was written over", seed))
+		// A load fills the typed validator's struct alone, with the values themselves,
+		// beside a path that is no field of it and one of another type than its field
+		later := "zz = [\"z\"]\n" + doc.String()
+		mustNoError(t, plain.Register("zz", []string{}))
+		mustNoError(t, c.Register("zz", []string{}))
+		if retyped := plain.Register(under+"raw", []string{}); (retyped == nil) != (c.Register(under+"raw", []string{}) == nil) {
+			t.Fatalf("seed %d: raw registered again beside a typed validator, and without one %v", seed, retyped)
+		}
+		reread, alone := newFilledSettings(), new(filledSettings)
+		if err = plain.LoadStore(holding(later)); err == nil {
+			mustNoError(t, plain.Scan(reread, prefix))
+			mustNoError(t, plain.Scan(alone, prefix))
+		}
+		if failed := c.LoadStore(holding(later)); text(failed) != text(err) {
+			t.Fatalf("seed %d: the load of\n%s\nbeside a typed validator: %v, want %v", seed, later, failed, err)
+		} else if failed != nil {
+			continue
+		}
+		loaded++
+		mustNoError(t, c.Scan(again, prefix))
+		checkEqual(t, seen, any(alone), fmt.Sprintf("seed %d: the typed validator's struct at a load", seed))
+		checkEqual(t, again, reread, fmt.Sprintf("seed %d: a Scan after the load", seed))
+	}
+	if built < 200 || loaded < 150 {
+		t.Errorf("%d of the seeds built and %d loaded after: the sources refuse too much to tell", built, loaded)
+	}
+}
+
+// scribble writes over everything v reaches: each text, number, list and table
+func scribble(v reflect.Value) {
+	if v.Type() == reflect.TypeFor[time.Time]() {
+		return
+	}
+	switch v.Kind() {
+	case reflect.Pointer, reflect.Interface:
+		if !v.IsNil() {
+			scribble(v.Elem())
+		}
+	case reflect.Struct:
+		for i := range v.NumField() {
+			scribble(v.Field(i))
+		}
+	case reflect.Slice, reflect.Array:
+		for i := range v.Len() {
+			scribble(v.Index(i))
+		}
+	case reflect.Map:
+		if v.IsNil() {
+			return
+		}
+		for _, key := range v.MapKeys() {
+			scribble(v.MapIndex(key))
+			if elem := reflect.New(v.Type().Elem()).Elem(); elem.Kind() == reflect.String || elem.CanInt() {
+				v.SetMapIndex(key, elem)
+			}
+		}
+		if v.Type().Key().Kind() == reflect.String {
+			v.SetMapIndex(reflect.ValueOf("scribbled").Convert(v.Type().Key()), reflect.New(v.Type().Elem()).Elem())
+		}
+	case reflect.String:
+		if v.CanSet() {
+			v.SetString("scribbled")
+		}
+	case reflect.Int, reflect.Int64:
+		if v.CanSet() {
+			v.SetInt(-1)
+		}
+	}
 }

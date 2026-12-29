@@ -351,9 +351,10 @@ func (n *candidate) commandLine(values map[string]any, unknown, words []string) 
 // as it was.
 func (n *candidate) replaceSource(source Source, values map[string]any) error {
 	load := admission{n: n, source: source, accepted: make([]admitted, 0, len(values))}
+	var last placing
 	for path, value := range values {
 		if item, ok := n.items[path]; ok { // else unregistered since the source was read
-			load.take(item, value)
+			load.take(item, value, &last)
 		}
 	}
 	return load.replace()
@@ -374,14 +375,86 @@ type admitted struct {
 	value any
 }
 
-// take admits value, the load's own, for item's path
-func (a *admission) take(item configItem, value any) {
+// take admits value, the load's own, for item's path; last is where the value
+// before it was converted to, for place
+func (a *admission) take(item configItem, value any, last *placing) {
+	if a.n.structs > 0 && a.source == SourceFile {
+		if into, depth := a.n.place(item.path, item.defaultValue, last); into.IsValid() && a.n.placed(item.path, item.defaultValue, value, into, depth) {
+			a.accepted = append(a.accepted, admitted{item.path, value})
+			return
+		}
+	}
 	owned, err := a.n.admitValue(item.path, item, a.source, value, false)
 	if err == nil {
 		a.accepted = append(a.accepted, admitted{item.path, owned})
 	} else if a.refusal == nil || item.path < a.at {
 		a.refusal, a.at = err, item.path
 	}
+}
+
+// placing is the table place last found: a document's keys come table by table
+type placing struct {
+	table  string        // its path with its dot, none at the root
+	at     reflect.Value // the struct holding the fields of its paths, none where no table held by value leads there
+	fields *shape
+	depth  int
+	found  bool
+}
+
+// place is where the structs filled of the candidate take the value the file
+// holds for path, whose default is given: the field path names in a struct of
+// their type, to convert into, and the depth a fill decodes it at. A path has
+// one where the struct holds a field of its type, a list, a table or a pointer
+// that a decode replaces whole (handed), under tables held by value.
+func (n *candidate) place(path string, defaultValue any, last *placing) (field reflect.Value, depth int) {
+	t := reflect.TypeOf(defaultValue)
+	if t == nil || scalarKind(t.Kind()) || overlaid(n.marks, path) {
+		return field, 0
+	}
+	dot := strings.LastIndexByte(path, '.') + 1
+	if table := path[:dot]; !last.found || last.table != table {
+		last.table, last.found, last.fields = table, true, nil
+		if last.at, last.depth = n.structAt(table); last.at.IsValid() {
+			last.fields = shapeOf(last.at.Type())
+		}
+	}
+	if last.fields == nil {
+		return field, 0
+	}
+	if f := last.fields.field(path[dot:]); f != nil && f.handed && f.typ == t {
+		return last.at.Field(f.index), last.depth + 1
+	}
+	return field, 0
+}
+
+// structAt is the struct, in the one a load's admission converts into, made
+// here at the first asked, that holds the fields of the paths in table, a path
+// with its dot, and how deep it lies; none where the struct has no such table
+func (n *candidate) structAt(table string) (at reflect.Value, depth int) {
+	rest, prefix := strings.TrimSuffix(table, "."), n.target.prefix
+	switch {
+	case prefix == "":
+	case rest == prefix:
+		rest = ""
+	case below(rest, prefix):
+		rest = rest[len(prefix)+1:]
+	default:
+		return at, 0
+	}
+	if n.judged == nil {
+		into := zeroed(n.target.targetType)
+		n.judged = &into
+	}
+	for at = *n.judged; rest != ""; depth++ {
+		var key string
+		key, rest, _ = strings.Cut(rest, ".")
+		f := shapeOf(at.Type()).field(key)
+		if f == nil || f.table == nil || f.typ.Kind() != reflect.Struct {
+			return reflect.Value{}, 0
+		}
+		at = at.Field(f.index)
+	}
+	return at, depth
 }
 
 // replace makes what was taken the whole of the source, or returns the refusal
