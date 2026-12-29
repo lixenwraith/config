@@ -43,6 +43,45 @@ func (c *Config) SetOverlay(paths ...string) error {
 	return c.setMark(paths, tableType, "takes no table", func(m *mark) { m.overlay = true })
 }
 
+// Unmark takes both marks off each of paths, SetSingle's and SetOverlay's or
+// their tags', in one publication: a path that had none stays as it is. A value
+// a source holds must be one its load takes at the path not marked, the file's
+// by its TOML type: one value held for a list is refused, at its path, and
+// then no mark is taken off.
+func (c *Config) Unmark(paths ...string) error {
+	return c.publish(func(next *candidate) error {
+		for _, path := range paths {
+			item, registered := next.items[path]
+			if !registered {
+				return wrapError(ErrPathNotRegistered, fmt.Errorf("path %q is not registered", path))
+			}
+			m := next.marks[path]
+			m.single, m.overlay = false, false
+			next.mark(path, m) // first: a held value is judged as the path is marked now
+			for _, source := range slots {
+				if value, held := item.held(source); held {
+					if _, err := next.typedValue(item, value, source == SourceFile); err != nil {
+						return refused(path, err)
+					}
+				}
+			}
+			item.currentValue = next.effective(item)
+			next.items[path] = item
+		}
+		return nil
+	})
+}
+
+// Marked reports path's marks: that one value is its list (SetSingle, the tag
+// single) and that its table is laid over its default (SetOverlay, the tag
+// overlay); neither for a path that is not registered
+func (c *Config) Marked(path string) (single, overlay bool) {
+	c.mutex.RLock()
+	defer c.mutex.RUnlock()
+	m := c.marks[path]
+	return m.single, m.overlay
+}
+
 // setMark marks each of paths in one publication, refusing one that is not
 // registered and one whose type fits refuses, in why's words
 func (c *Config) setMark(paths []string, fits func(reflect.Type) bool, why string, set func(*mark)) error {

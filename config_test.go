@@ -904,6 +904,71 @@ func TestAMarkIsRefusedWhereItsTypeTakesNone(t *testing.T) {
 	}
 }
 
+// Unmark takes both marks off its paths in one publication, which Marked then
+// tells, and leaves a path required. A path not registered refuses it, and so
+// does one value a source holds for a list, judged as that source's load judges
+// it at a path not marked: then no path loses a mark.
+func TestUnmarkTakesBothMarksOffOrNone(t *testing.T) {
+	type marks [2]bool // single, overlay
+	for name, tc := range map[string]struct {
+		hold  func(c *Config) error
+		paths []string
+		kind  error
+		text  string
+	}{
+		"no value held": {func(*Config) error { return nil }, []string{"copy", "keys", "names", "tags"}, nil, ""},
+		"lists held": {func(c *Config) error {
+			return c.LoadStore(holding("copy = [\"a\"]\nports = [1]\n[keys]\nq = [\"q\"]\n"))
+		}, []string{"copy", "ports", "keys"}, nil, ""},
+		"a text set":               {func(c *Config) error { return c.Set("copy", "alt+c") }, []string{"copy"}, nil, ""}, // one entry of any list, set
+		"the file's one text":      {func(c *Config) error { return c.LoadStore(holding("copy = \"alt+c\"\n")) }, []string{"names", "copy"}, ErrTypeMismatch, "copy: takes a list"},
+		"a number set":             {func(c *Config) error { return c.Set("ports", 80) }, []string{"keys", "ports"}, ErrTypeMismatch, "ports: takes a list"},
+		"one value at a table key": {func(c *Config) error { return c.Set("keys", map[string]any{"q": 5}) }, []string{"keys"}, ErrTypeMismatch, "keys.q: takes a list"},
+		"a path not registered":    {func(*Config) error { return nil }, []string{"copy", "nope"}, ErrPathNotRegistered, `path "nope" is not registered`},
+	} {
+		c := markConfig(t)
+		mustNoError(t, tc.hold(c))
+		told := func() map[string]marks {
+			out := map[string]marks{}
+			for _, path := range []string{"copy", "ports", "keys", "names", "tags", "nope"} {
+				single, overlay := c.Marked(path)
+				out[path] = marks{single, overlay}
+			}
+			return out
+		}
+		want := map[string]marks{"copy": {true, false}, "ports": {true, false}, "keys": {true, true}, "names": {false, true}, "tags": {}, "nope": {}}
+		checkEqual(t, told(), want, name+": before")
+		err := c.Unmark(tc.paths...)
+		if tc.kind == nil {
+			for _, path := range tc.paths {
+				want[path] = marks{}
+			}
+		}
+		if !errors.Is(err, tc.kind) || tc.kind != nil && fmt.Sprint(err) != tc.text {
+			t.Errorf("%s: Unmark(%v) = %v, want %q", name, tc.paths, err, tc.text)
+		}
+		checkEqual(t, told(), want, name+": after")
+	}
+	// A table no longer laid over is its highest source's whole, and a path
+	// still marked, by its field's tag alone, gives its one value as written
+	c := markConfig(t)
+	mustNoError(t, c.Set("names", map[string]string{"c": "C"}))
+	mustNoError(t, c.Set("ports", 80))
+	mustNoError(t, c.Unmark("names"))
+	names, err := GetTyped[map[string]string](c, "names")
+	checkEqual(t, names, map[string]string{"c": "C"}, fmt.Sprint(err))
+	written, _ := c.Get("ports")
+	checkEqual(t, written, any(80), "Get of one value at a path a tag marks single")
+	// A path stays required, takes one value no more, and is marked again by the call that marks
+	plain := New()
+	mustNoError(t, plain.RegisterRequired("need", []int{}))
+	mustNoError(t, plain.SetSingle("need"))
+	mustNoError(t, plain.Unmark("need"))
+	if err := plain.Validate(); !errors.Is(err, ErrValidation) || plain.Set("need", 5) == nil || plain.SetSingle("need") != nil || plain.Set("need", 5) != nil {
+		t.Errorf("need, unmarked: Validate %v, and one value set or refused against its mark", err)
+	}
+}
+
 // At a path marked single, wherever its type takes a list, one value reads as
 // the list of that one: in a file and a Set, at the path or at a key of a table
 // of lists. Each source keeps the value as written, every typed read gives the
