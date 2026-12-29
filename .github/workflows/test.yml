@@ -17,8 +17,8 @@ jobs:
       - run: go test -run '^$' -fuzz '^FuzzConfigNumericConversions$' -fuzztime=10s -parallel=2
       - run: GOOS=windows GOARCH=amd64 go test -c -o /tmp/config-windows.test.exe .
       - run: GOOS=js GOARCH=wasm go build ./...
-      - name: imports none of crypto/tls, net/http, os/exec, os/signal
+      - name: imports none of crypto/tls, net/http, os/exec, os/signal, flag, regexp, net
         run: |
           for target in "" "GOOS=js GOARCH=wasm"; do
-            if env $target go list -deps . | grep -xE 'crypto/tls|net/http|os/exec|os/signal'; then exit 1; fi
+            if env $target go list -deps . | grep -xE 'crypto/tls|net/http|os/exec|os/signal|flag|regexp|regexp/syntax|net|net/netip|net/url'; then exit 1; fi
           done
