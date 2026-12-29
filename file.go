@@ -710,9 +710,9 @@ func (f FileStore) refuses(dir string, held fs.FileInfo, who *writer) error {
 	return err
 }
 
-// destination is target under every refusal Store makes before it writes
-func (f FileStore) destination(make bool) (*place, error) {
-	who := new(writer)
+// destination is target under every refusal Store makes before it writes, each
+// judged as who
+func (f FileStore) destination(make bool, who *writer) (*place, error) {
 	p, err := f.target(make, who)
 	if err == nil {
 		err = f.refuses(p.path, p.held, who)
@@ -726,7 +726,7 @@ func (f FileStore) destination(make bool) (*place, error) {
 
 // Writable reports what Store would refuse before it writes, and writes nothing
 func (f FileStore) Writable() error {
-	p, err := f.destination(false)
+	p, err := f.destination(false, new(writer))
 	p.close()
 	return err
 }
@@ -739,7 +739,7 @@ func (f FileStore) Lock() (unlock func(), err error) {
 	if wait <= 0 {
 		wait = time.Second
 	}
-	p, err := f.destination(true)
+	p, err := f.destination(true, new(writer))
 	if err != nil {
 		return func() {}, nil // Load and Store say what is wrong with the path
 	}
@@ -760,13 +760,14 @@ func (f FileStore) store(data []byte, loaded *fs.FileInfo) error {
 		return wrapError(ErrFileAccess, fmt.Errorf("exceeds maximum size %d", limit))
 	}
 	for try := 0; ; try++ {
-		p, err := f.destination(true)
+		who := new(writer)
+		p, err := f.destination(true, who)
 		switch {
 		case err != nil:
 		case loaded != nil && !(p.held == nil && *loaded == nil || os.SameFile(p.held, *loaded)):
 			err = ErrStoreChanged
 		default:
-			err = f.replace(p, data)
+			err = f.replace(p, data, who)
 		}
 		p.close()
 		// What stands there may move between the check and the write: checked again, twice
@@ -777,8 +778,9 @@ func (f FileStore) store(data []byte, loaded *fs.FileInfo) error {
 }
 
 // replace writes data beside p's file and renames it over p.held, which must
-// still be what stands there, all in the directory the walk checked and opened
-func (f FileStore) replace(p *place, data []byte) error {
+// still be what stands there, all in the directory the walk checked and opened,
+// as who, the user the walk judged it as
+func (f FileStore) replace(p *place, data []byte, who *writer) error {
 	dir, name, held := p.root, p.file, p.held
 	now, err := dir.Lstat(name)
 	mode := f.Mode.Perm()
@@ -817,7 +819,7 @@ func (f FileStore) replace(p *place, data []byte) error {
 	}()
 	_, err = tmp.Write(data)
 	if err == nil && held != nil {
-		err = keepOwner(tmp, held)
+		err = keepOwner(tmp, held, who)
 	}
 	if err == nil {
 		err = tmp.Chmod(mode)
