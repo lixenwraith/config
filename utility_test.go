@@ -124,37 +124,6 @@ func TestFlagGeneration(t *testing.T) {
 	cfg.Register("name", "app")
 	cfg.Register("complex", map[string]any{"key": "value"})
 
-	t.Run("GenerateFlags", func(t *testing.T) {
-		fs := cfg.GenerateFlags()
-		if got := fs; got == nil {
-			t.Fatalf("got %v, want non-nil", got)
-		}
-
-		hostFlag := fs.Lookup("server.host")
-		if got := hostFlag; got == nil {
-			t.Fatalf("got %v, want non-nil", got)
-		}
-		checkEqual(t, hostFlag.DefValue, "localhost")
-
-		portFlag := fs.Lookup("server.port")
-		if got := portFlag; got == nil {
-			t.Fatalf("got %v, want non-nil", got)
-		}
-		checkEqual(t, portFlag.DefValue, "8080")
-
-		debugFlag := fs.Lookup("debug.enabled")
-		if got := debugFlag; got == nil {
-			t.Fatalf("got %v, want non-nil", got)
-		}
-		checkEqual(t, debugFlag.DefValue, "false")
-
-		timeoutFlag := fs.Lookup("timeout")
-		if got := timeoutFlag; got == nil {
-			t.Fatalf("got %v, want non-nil", got)
-		}
-		checkEqual(t, timeoutFlag.DefValue, "30.5")
-	})
-
 	t.Run("BindFlags", func(t *testing.T) {
 		fs := flag.NewFlagSet("test", flag.ContinueOnError)
 		fs.String("server.host", "default", "")
@@ -164,7 +133,7 @@ func TestFlagGeneration(t *testing.T) {
 		err := fs.Parse([]string{"-server.host=flaghost", "-server.port=5555", "-debug.enabled"})
 		mustNoError(t, err)
 
-		err = cfg.BindFlags(fs, nil)
+		err = cfg.BindFlags(flagSet{fs}, nil)
 		mustNoError(t, err)
 
 		host, _ := cfg.Get("server.host")

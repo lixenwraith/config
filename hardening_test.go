@@ -630,18 +630,17 @@ func TestErrorsQuoteWhatTheyEcho(t *testing.T) {
 	build := func(b *Builder) error { _, err := b.Build(); return err }
 	for _, err := range []error{
 		build(NewBuilder().WithFileDiscovery(FileDiscoveryOptions{CLIFlag: "-c\x1b[2J"})),
-		build(NewBuilder().WithFlags(fs, nil).WithFileDiscovery(FileDiscoveryOptions{CLIFlag: "-c\x1b[2J"})),
+		build(NewBuilder().WithFlags(flagSet{fs}, nil).WithFileDiscovery(FileDiscoveryOptions{CLIFlag: "-c\x1b[2J"})),
 		build(NewBuilder().WithArgs([]string{"--c\x1b[2J"}).WithFileDiscovery(FileDiscoveryOptions{CLIFlag: "--c\x1b[2J"})),
 		c.LoadFile(path),
 		c.LoadFile(filepath.Join(path, "\x1b[2J")),
 		env.LoadEnv(""),
 		both.LoadEnv(""),
-		c.BindFlags(flag.NewFlagSet("", flag.ContinueOnError), map[string]string{"\x1b[2J": "labels"}),
-		c.BindFlags(fs, map[string]string{"\x1b[2J": "nothing"}),
-		c.BindFlags(fs, map[string]string{"\x1b[2J": "labels", "\x1b[3J": "labels"}),
-		env.BindFlags(fs, map[string]string{"\x1b[2J": "port"}),
+		c.BindFlags(flagSet{flag.NewFlagSet("", flag.ContinueOnError)}, map[string]string{"\x1b[2J": "labels"}),
+		c.BindFlags(flagSet{fs}, map[string]string{"\x1b[2J": "nothing"}),
+		c.BindFlags(flagSet{fs}, map[string]string{"\x1b[2J": "labels", "\x1b[3J": "labels"}),
+		env.BindFlags(flagSet{fs}, map[string]string{"\x1b[2J": "port"}),
 		c.Set("\x1b[2J", 1),
-		IPAddress("\x1b[2J"),
 		OneOf("a", "b")("\x1b[2J"),
 	} {
 		if err == nil || strings.ContainsRune(err.Error(), 0x1b) {
@@ -1031,14 +1030,14 @@ func TestTextSourceErrorsNameWhatTheUserWrote(t *testing.T) {
 
 // parsedFlags is a flag set of the string flags port, name, other and alias and
 // the switch check, after it parsed args
-func parsedFlags(t *testing.T, args ...string) *flag.FlagSet {
+func parsedFlags(t *testing.T, args ...string) Flags {
 	fs := flag.NewFlagSet("test", flag.ContinueOnError)
 	for _, name := range []string{"port", "name", "other", "alias"} {
 		fs.String(name, "", "")
 	}
 	fs.Bool("check", false, "")
 	mustNoError(t, fs.Parse(args))
-	return fs
+	return flagSet{fs}
 }
 
 // The flags a flag set parsed become the command-line source: a flag sets the
@@ -1073,10 +1072,25 @@ func TestBindFlagsMapsFlagNamesToPaths(t *testing.T) {
 		{c.BindFlags(parsedFlags(t), map[string]string{"check": "nope"}), ErrPathNotRegistered, `flag -check: path "nope" is not registered`},
 		{c.BindFlags(parsedFlags(t, "-other=a"), map[string]string{"othre": "port"}), ErrNotConfigured, "flag -othre: no such flag"},
 		{c.BindFlags(nil, nil), ErrNotConfigured, "nil flag set"},
+		{c.BindFlags(listedFlags{{"other", "a"}, {"alias", "b"}}, names), ErrTypeMismatch, "flag -other: flag -alias gives server.host another value"},
 	} {
 		if !errors.Is(tc.err, ErrCLIParse) || !errors.Is(tc.err, tc.kind) || fmt.Sprint(tc.err) != tc.text || bound() != "h 9 false [rest -port=1] []" {
 			t.Errorf("err = %v, want %q; bound %s", tc.err, tc.text, bound())
 		}
+	}
+}
+
+// listedFlags is a set of the program's own, its flags given in the order
+// written: they are bound by name, as a flag set gives them
+type listedFlags [][2]string
+
+func (l listedFlags) Defined(name string) bool {
+	return slices.ContainsFunc(l, func(f [2]string) bool { return f[0] == name })
+}
+func (l listedFlags) Args() []string { return nil }
+func (l listedFlags) Each(set func(name, value string)) {
+	for _, f := range l {
+		set(f[0], f[1])
 	}
 }
 

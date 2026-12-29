@@ -2,7 +2,6 @@ package config
 
 import (
 	"errors"
-	"flag"
 	"fmt"
 	"maps"
 	"os"
@@ -23,7 +22,7 @@ type Builder struct {
 	discovery       *FileDiscoveryOptions
 	template        []byte
 	args            []string
-	flags           *flag.FlagSet // read in place of args
+	flags           Flags // read in place of args
 	flagNames       map[string]string
 	err             error
 	validators      []ValidatorFunc
@@ -35,7 +34,7 @@ type Builder struct {
 	setTemplate func(*candidate, map[string]any, []byte) error
 	upgrade     func(*candidate) error
 	discover    func(*Builder, []string, *flagsRead) (string, []string, error)
-	readFlags   func(*flag.FlagSet) flagsRead
+	readFlags   func(Flags, map[string]string) flagsRead
 	bindFlags   func(*candidate, *flagsRead, map[string]string) (func(string) string, error)
 }
 
@@ -109,7 +108,7 @@ func (b *Builder) Build() (*Config, error) {
 	}
 	var flags *flagsRead // made only for a flag set: a func value's argument is the heap's
 	if b.flags != nil {
-		read := b.readFlags(b.flags)
+		read := b.readFlags(b.flags, b.flagNames)
 		flags = &read
 	}
 	if b.discovery != nil {
@@ -150,9 +149,13 @@ func (b *Builder) Build() (*Config, error) {
 		env, envErr = readEnv(opts, staged)
 	}
 
+	var built *candidate
 	err = cfg.publish(func(next *candidate) error {
 		// The store is kept even when its document is missing, so a watcher finds the file later
 		next.options, next.built, next.store = opts, true, store
+		if built = next; b.target != nil {
+			next.target, next.structs = cfg.structCache, next.structs+1
+		}
 		if b.discovery != nil {
 			next.envVar = b.discovery.EnvVar
 		}
@@ -201,7 +204,8 @@ func (b *Builder) Build() (*Config, error) {
 	}
 	if b.target != nil {
 		// In place: a field that is no setting stays as the caller set it
-		if err := cfg.Scan(b.target, b.prefix); err != nil {
+		held := built.asTables()
+		if err := held.scan(strings.TrimSuffix(b.prefix, "."), b.target); err != nil {
 			return nil, err
 		}
 	}
@@ -283,9 +287,8 @@ func (b *Builder) WithArgs(args []string) *Builder {
 }
 
 // WithFlags makes the flags fs has parsed by Build the command-line source, in
-// place of the arguments and as BindFlags binds them, each the text its Value's
-// String gives, inside Build's one state
-func (b *Builder) WithFlags(fs *flag.FlagSet, names map[string]string) *Builder {
+// place of the arguments and as BindFlags binds them, inside Build's one state
+func (b *Builder) WithFlags(fs Flags, names map[string]string) *Builder {
 	if fs == nil {
 		b.err = errNoFlags
 		return b
@@ -381,7 +384,7 @@ func discover(b *Builder, args []string, flags *flagsRead) (path string, rest []
 	if name := strings.TrimLeft(opts.CLIFlag, "-"); name != "" {
 		place, given := "flag -"+name, false
 		if b.flags != nil {
-			if !flags.defined[name] {
+			if !b.flags.Defined(name) {
 				return "", nil, wrapError(ErrNotConfigured, fmt.Errorf("WithFileDiscovery: the flag set defines no %s", nameText(place)))
 			}
 			path, given = flags.take(name)

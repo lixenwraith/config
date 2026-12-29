@@ -2,7 +2,6 @@ package config
 
 import (
 	"errors"
-	"flag"
 	"fmt"
 	"maps"
 	"os"
@@ -29,52 +28,32 @@ func MustQuick(structDefaults any, envPrefix, configFile string) *Config {
 	return NewBuilder().WithDefaults(structDefaults).WithEnvPrefix(envPrefix).WithFile(configFile).MustBuild()
 }
 
-// GenerateFlags returns a flag set with a flag per registered path, its default the path's
-func (c *Config) GenerateFlags() *flag.FlagSet {
-	fs := flag.NewFlagSet("config", flag.ContinueOnError)
-
-	c.mutex.RLock()
-	defer c.mutex.RUnlock()
-
-	for path, item := range c.items {
-		switch v := item.defaultValue.(type) {
-		case bool:
-			fs.Bool(path, v, fmt.Sprintf("Config: %s", path))
-		case int64:
-			fs.Int64(path, v, fmt.Sprintf("Config: %s", path))
-		case int:
-			fs.Int(path, v, fmt.Sprintf("Config: %s", path))
-		case float64:
-			fs.Float64(path, v, fmt.Sprintf("Config: %s", path))
-		case string:
-			fs.String(path, v, fmt.Sprintf("Config: %s", path))
-		default:
-			fs.String(path, fmt.Sprintf("%v", v), fmt.Sprintf("Config: %s", path))
-		}
-	}
-
-	return fs
+// Flags is a parsed flag set as config reads one; config/flags gives the
+// standard library's
+type Flags interface {
+	Defined(name string) bool          // the set defines the flag
+	Each(set func(name, value string)) // each flag the command line set, its value as text
+	Args() []string                    // the words the flags left
 }
 
-// BindFlags replaces the command-line source with the flags fs parsed, each the
-// text its Value's String gives: a flag.Func or BoolFunc gives none, and a list
-// flag's String must join its elements with commas. A flag sets the path names
+// BindFlags replaces the command-line source with the flags fs parsed, each by
+// its text, a list's elements joined with commas. A flag sets the path names
 // maps its name to, else the path of its own name; one that names no path is the
 // program's own and is left alone. Its errors match ErrCLIParse.
-func (c *Config) BindFlags(fs *flag.FlagSet, names map[string]string) error {
+func (c *Config) BindFlags(fs Flags, names map[string]string) error {
 	if fs == nil {
 		return errNoFlags
 	}
-	flags := readFlags(fs)
+	flags := readFlags(fs, names)
 	return sourced(ErrCLIParse, flags.name, c.publish(func(next *candidate) error { return next.bindFlags(&flags, names) }))
 }
 
 var errNoFlags = &failure{kind: ErrNotConfigured, origin: ErrCLIParse, err: errors.New("nil flag set")}
 
-// flagsRead is what a flag set parsed: each flag given, in name order, with its
-// text, the names it defines and the words it left
+// flagsRead is what a flag set parsed: each flag given with its text, which of
+// the names mapped it defines and the words it left
 type flagsRead struct {
-	given   [][2]string
+	given   map[string]string
 	defined map[string]bool
 	words   []string
 	by      map[string]string // by path, the flag that set it, once bound
@@ -84,21 +63,19 @@ func (f flagsRead) name(path string) string { return "flag -" + nameText(f.by[pa
 
 // take removes the flag name from those given and returns its text
 func (f *flagsRead) take(name string) (text string, given bool) {
-	i := slices.IndexFunc(f.given, func(g [2]string) bool { return g[0] == name })
-	if i < 0 {
-		return "", false
-	}
-	text = f.given[i][1]
-	f.given = slices.Delete(f.given, i, i+1)
-	return text, true
+	text, given = f.given[name]
+	delete(f.given, name)
+	return text, given
 }
 
-// readFlags reads fs before any publication starts: a flag's String is the
+// readFlags reads fs before any publication starts: a set's methods are the
 // program's code
-func readFlags(fs *flag.FlagSet) flagsRead {
-	flags := flagsRead{defined: make(map[string]bool), words: slices.Clone(fs.Args()), by: make(map[string]string), given: make([][2]string, 0, fs.NFlag())}
-	fs.Visit(func(f *flag.Flag) { flags.given = append(flags.given, [2]string{f.Name, f.Value.String()}) })
-	fs.VisitAll(func(f *flag.Flag) { flags.defined[f.Name] = true })
+func readFlags(fs Flags, names map[string]string) flagsRead {
+	flags := flagsRead{given: make(map[string]string), defined: make(map[string]bool, len(names)), words: slices.Clone(fs.Args()), by: make(map[string]string)}
+	fs.Each(func(name, value string) { flags.given[name] = value })
+	for name := range names {
+		flags.defined[name] = fs.Defined(name)
+	}
 	return flags
 }
 
@@ -117,8 +94,8 @@ func (n *candidate) bindFlags(flags *flagsRead, names map[string]string) error {
 		}
 	}
 	var values map[string]any
-	for _, given := range flags.given {
-		name, text := given[0], given[1]
+	for _, name := range slices.Sorted(maps.Keys(flags.given)) {
+		text := flags.given[name]
 		path, mapped := names[name]
 		if !mapped {
 			path = name
@@ -183,15 +160,16 @@ func (s *state) missing(required ...string) error {
 // unredacted, their control and hiding runes escaped
 func (c *Config) Debug() string {
 	c.mutex.RLock()
-	defer c.mutex.RUnlock()
+	held := c.state // read under no lock: a value as written may ask a table's key function
+	c.mutex.RUnlock()
 
 	var b strings.Builder
 	b.WriteString("Configuration Debug Info:\n")
-	fmt.Fprintf(&b, "Precedence: %v\n", c.options.Sources)
+	fmt.Fprintf(&b, "Precedence: %v\n", held.options.Sources)
 	b.WriteString("Current values:\n")
-	for _, path := range slices.Sorted(maps.Keys(c.items)) {
-		item := c.items[path]
-		fmt.Fprintf(&b, "  %s:\n    Current: %s\n    Default: %s\n", path, debugText(item.currentValue), debugText(item.defaultValue))
+	for _, path := range slices.Sorted(maps.Keys(held.items)) {
+		item := held.items[path]
+		fmt.Fprintf(&b, "  %s:\n    Current: %s\n    Default: %s\n", path, debugText(held.written(item)), debugText(item.defaultValue))
 		for _, source := range []Source{SourceCLI, SourceEnv, SourceFile, SourceRuntime} {
 			if value, held := item.held(source); held {
 				fmt.Fprintf(&b, "    %s: %s\n", source, debugText(value))
@@ -270,7 +248,7 @@ func GetTyped[T any](c *Config, path string) (T, error) {
 		return scalar, nil
 	}
 	var target T
-	if err := decodeConfig(c.listed(path, raw), &target); err != nil {
+	if err := decodeConfig(raw, &target); err != nil {
 		return zero, err
 	}
 	return target, nil
@@ -305,7 +283,7 @@ func GetTypedWithDefault[T any](c *Config, path string, defaultValue T) (T, erro
 		return scalar, err
 	}
 	var result T
-	err := decodeConfig(c.listed(path, raw), &result)
+	err := decodeConfig(raw, &result)
 	return result, err
 }
 

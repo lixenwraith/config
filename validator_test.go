@@ -53,20 +53,6 @@ func TestNonNegativeValidator(t *testing.T) {
 	})
 }
 
-func TestIPAddressValidators(t *testing.T) {
-	for _, tc := range []struct {
-		name           string
-		validate       func(string) error
-		valid, invalid []string
-	}{
-		{"IPAddress", IPAddress, []string{"192.168.1.1", "2001:0db8:85a3:0000:0000:8a2e:0370:7334", "", "0.0.0.0", "::"}, []string{"not-an-ip", "192.168.1.256"}},
-		{"IPv4Address", IPv4Address, []string{"192.168.1.1", "", "0.0.0.0"}, []string{"::1", "not-an-ip"}},
-		{"IPv6Address", IPv6Address, []string{"2001:db8::1", "", "::"}, []string{"127.0.0.1", "not-an-ip"}},
-	} {
-		t.Run(tc.name, func(t *testing.T) { checkValidator(t, tc.validate, tc.valid, tc.invalid) })
-	}
-}
-
 func TestURLPathValidator(t *testing.T) {
 	checkValidator(t, URLPath, []string{"/api/v1", "/", ""}, []string{"api/v1", "no-slash"})
 }
@@ -87,11 +73,6 @@ func TestRangeValidator(t *testing.T) {
 	t.Run("Float64", func(t *testing.T) {
 		checkValidator(t, Range[float64](-1.5, 1.5), []float64{-1.5, 0, 1.5}, []float64{-1.51, 1.51})
 	})
-}
-
-func TestPatternValidator(t *testing.T) {
-	checkValidator(t, Pattern(`^[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}$`),
-		[]string{"test@example.com", "user.name+alias@domain.co.uk"}, []string{"not-an-email", "test@example"})
 }
 
 func TestNonEmptyValidator(t *testing.T) {

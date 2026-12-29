@@ -2,6 +2,7 @@ package config
 
 import (
 	"errors"
+	"flag"
 	"os"
 	"reflect"
 	"slices"
@@ -20,6 +21,15 @@ func checkEqual(t testing.TB, got, want any, context ...string) {
 		}
 		t.Errorf("%sgot %#v (%T), want %#v (%T)", prefix, got, got, want, want)
 	}
+}
+
+// flagSet is fs as config/flags gives it, which this package's tests cannot import
+type flagSet struct{ fs *flag.FlagSet }
+
+func (s flagSet) Defined(name string) bool { return s.fs.Lookup(name) != nil }
+func (s flagSet) Args() []string           { return s.fs.Args() }
+func (s flagSet) Each(set func(name, value string)) {
+	s.fs.Visit(func(f *flag.Flag) { set(f.Name, f.Value.String()) })
 }
 
 func mustNoError(t testing.TB, err error) {

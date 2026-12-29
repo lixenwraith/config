@@ -12,7 +12,6 @@ import (
 	"maps"
 	"math"
 	"math/rand/v2"
-	"net"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -711,9 +710,9 @@ func (f FileStore) refuses(dir string, held fs.FileInfo, who *writer) error {
 	return err
 }
 
-// destination is target under every refusal Store makes before it writes
-func (f FileStore) destination(make bool) (*place, error) {
-	who := new(writer)
+// destination is target under every refusal Store makes before it writes, each
+// judged as who
+func (f FileStore) destination(make bool, who *writer) (*place, error) {
 	p, err := f.target(make, who)
 	if err == nil {
 		err = f.refuses(p.path, p.held, who)
@@ -727,7 +726,7 @@ func (f FileStore) destination(make bool) (*place, error) {
 
 // Writable reports what Store would refuse before it writes, and writes nothing
 func (f FileStore) Writable() error {
-	p, err := f.destination(false)
+	p, err := f.destination(false, new(writer))
 	p.close()
 	return err
 }
@@ -740,7 +739,7 @@ func (f FileStore) Lock() (unlock func(), err error) {
 	if wait <= 0 {
 		wait = time.Second
 	}
-	p, err := f.destination(true)
+	p, err := f.destination(true, new(writer))
 	if err != nil {
 		return func() {}, nil // Load and Store say what is wrong with the path
 	}
@@ -761,13 +760,14 @@ func (f FileStore) store(data []byte, loaded *fs.FileInfo) error {
 		return wrapError(ErrFileAccess, fmt.Errorf("exceeds maximum size %d", limit))
 	}
 	for try := 0; ; try++ {
-		p, err := f.destination(true)
+		who := new(writer)
+		p, err := f.destination(true, who)
 		switch {
 		case err != nil:
 		case loaded != nil && !(p.held == nil && *loaded == nil || os.SameFile(p.held, *loaded)):
 			err = ErrStoreChanged
 		default:
-			err = f.replace(p, data)
+			err = f.replace(p, data, who)
 		}
 		p.close()
 		// What stands there may move between the check and the write: checked again, twice
@@ -778,8 +778,9 @@ func (f FileStore) store(data []byte, loaded *fs.FileInfo) error {
 }
 
 // replace writes data beside p's file and renames it over p.held, which must
-// still be what stands there, all in the directory the walk checked and opened
-func (f FileStore) replace(p *place, data []byte) error {
+// still be what stands there, all in the directory the walk checked and opened,
+// as who, the user the walk judged it as
+func (f FileStore) replace(p *place, data []byte, who *writer) error {
 	dir, name, held := p.root, p.file, p.held
 	now, err := dir.Lstat(name)
 	mode := f.Mode.Perm()
@@ -818,7 +819,7 @@ func (f FileStore) replace(p *place, data []byte) error {
 	}()
 	_, err = tmp.Write(data)
 	if err == nil && held != nil {
-		err = keepOwner(tmp, held)
+		err = keepOwner(tmp, held, who)
 	}
 	if err == nil {
 		err = tmp.Chmod(mode)
@@ -1231,6 +1232,7 @@ type keyWalk struct {
 	path   []byte          // the table read, as a path with its dot, none at the root
 	trail  []step          // the keys and indexes from the root to the value read
 	due    []string        // the keys still to read in order, the tables above's first
+	placed placing         // where load converted the value before to
 }
 
 // step is a key on the way to a value, or the nth element of a list from 1
@@ -1278,7 +1280,7 @@ func (w *keyWalk) table(table map[string]any) {
 // take keeps v as the value the document holds for item's path
 func (w *keyWalk) take(item configItem, v any) {
 	if w.load != nil {
-		w.load.take(item, v)
+		w.load.take(item, v, &w.placed)
 	} else {
 		w.values[item.path] = v
 	}
@@ -1424,7 +1426,7 @@ func (s state) alone() state {
 // judged is judge over alone, a state of defaults alone, whose items map it
 // writes; with no text held its refusal tells no line, and is as it was made
 func (c *Config) judged(alone state, read keysRead, data, held []byte, s Store) error {
-	next := &candidate{state: alone}
+	next := (&candidate{state: alone}).start(c)
 	err := read.refusal(false)
 	if err == nil {
 		err = next.replaceSource(SourceFile, read.values)
@@ -1464,9 +1466,7 @@ func (n *candidate) setTemplate(root map[string]any, doc []byte) error {
 	}
 	for _, path := range slices.Sorted(maps.Keys(read.values)) {
 		if err == nil { // a value keeps its TOML type, as a file's does
-			if _, err = n.admitValue(path, n.items[path], SourceFile, read.values[path], false); err == nil {
-				err = n.set(SourceDefault, path, read.values[path])
-			}
+			err = n.setDefault(path, n.items[path], read.values[path], true)
 		}
 	}
 	if err != nil {
@@ -1605,15 +1605,20 @@ func renameKeys(run *renaming) error {
 	}
 	edited := len(run.back) > 0
 	for _, r := range s.upgrades.renames {
-		held, set := heldAt(doc.Tree(), r[0])
+		_, set := heldAt(doc.Tree(), r[0])
 		if _, taken := heldAt(doc.Tree(), r[1]); !set || taken {
 			continue
 		}
-		// toml parses the text for the key where it stands, again where it moves, and once more for each key under it that does
-		if err := run.left.spend((2 + keysUnder(held)) * int64(len(doc.Bytes()))); err != nil {
+		// Charged as the text stands, before toml is asked, then by what the rename added to it
+		size := int64(len(doc.Bytes()))
+		if err := run.left.spend(renameCost * size); err != nil {
 			return err
 		}
-		switch made, err := doc.Rename(strings.Split(r[0], "."), strings.Split(r[1], ".")); {
+		made, err := doc.Rename(strings.Split(r[0], "."), strings.Split(r[1], "."))
+		if err := run.left.spend(renameCost * max(0, int64(len(doc.Bytes()))-size)); err != nil {
+			return err
+		}
+		switch {
 		case made:
 			run.renamed, edited = append(run.renamed, Change{Kind: ChangeRenamed, Path: r[1], From: r[0]}), true
 			delete(run.refused, r[0])
@@ -1669,21 +1674,15 @@ func keptKeys(unknown []string) []Change {
 	return kept
 }
 
-// keysUnder counts the keys v holds down its tables, one for a value
-func keysUnder(v any) (n int64) {
-	table, ok := v.(map[string]any)
-	if !ok || len(table) == 0 {
-		return 1
-	}
-	for _, under := range table {
-		n += keysUnder(under)
-	}
-	return n
-}
-
 // editBudget is the bytes an Upgrade, a Persist or a Save may make toml parse
 // again, which it does whole at every edit
 const editBudget = 64 << 20
+
+// renameCost is what a rename is charged, in parses of the text. toml parses
+// what it writes once, whatever moves, and its passes beside take up to five
+// parses' time more by measure: the most where an inline table is written
+// again, token by token, which costs several times what reading it does.
+const renameCost = 7
 
 type budget int64
 
@@ -2267,7 +2266,7 @@ func (s *state) edit(old, start []byte, values map[string]any, over bool) ([]byt
 		have, held := heldAt(doc.Tree(), path)
 		want := values[path]
 		if over && overlaid(s.marks, path) {
-			want = laidOver(have, want)
+			want = laidOver(have, want, s.open[path])
 		}
 		if want == nil || held && s.reads(s.items[path], have, want) {
 			continue
@@ -2683,17 +2682,35 @@ func (s *state) reads(item configItem, have, want any) bool {
 }
 
 // laidOver is want, a table to write, over the keys of have, the table a
-// document holds: a key want lacks, or holds no value for, stays the document's
-func laidOver(have, want any) any {
+// document holds: a key want lacks, or holds no value for, stays the document's.
+// Under keyOf, an open table's, the document's other spellings of a name want
+// sets go, so the document reads the name as want holds it.
+func laidOver(have, want any, keyOf keyNames) any {
 	was, held := have.(map[string]any)
 	now, table := want.(map[string]any)
 	if !held || !table {
 		return want
 	}
 	out := maps.Clone(was)
+	var set map[string]bool // the names want sets
 	for k, v := range now {
-		if v != nil {
-			out[k] = v
+		if v == nil {
+			continue
+		}
+		if out[k] = v; keyOf != nil {
+			if name, takes := keyOf(k); takes {
+				if set == nil {
+					set = make(map[string]bool)
+				}
+				set[name] = true
+			}
+		}
+	}
+	for k := range was {
+		if len(set) > 0 && now[k] == nil {
+			if name, takes := keyOf(k); takes && set[name] {
+				delete(out, k)
+			}
 		}
 	}
 	return out
@@ -2827,21 +2844,13 @@ func fileValue(v reflect.Value, depth int) (any, error) {
 		return time.Duration(v.Int()).String(), nil
 	case timeType:
 		return v.Interface().(time.Time).Format(time.RFC3339Nano), nil
-	case ipType:
-		ip := v.Interface().(net.IP)
-		if len(ip) == 0 {
+	}
+	if t := v.Type(); atomicType(t) {
+		// No address has no TOML form: String's "<nil>" is none a load takes
+		if v.Kind() == reflect.Slice && v.Len() == 0 || netNamed(t, "IPNet") && v.Field(0).Len() == 0 {
 			return nil, nil
 		}
-		return ip.String(), nil
-	case ipNetType:
-		network := v.Interface().(net.IPNet)
-		if len(network.IP) == 0 {
-			return nil, nil // String's "<nil>" is no CIDR a load takes
-		}
-		return network.String(), nil
-	}
-	if urlNamed(v.Type(), "URL") {
-		u := reflect.New(v.Type()) // its String is the pointer's
+		u := reflect.New(t) // a URL's and a network's String is the pointer's
 		u.Elem().Set(v)
 		return u.Interface().(fmt.Stringer).String(), nil
 	}

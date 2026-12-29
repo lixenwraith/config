@@ -987,10 +987,12 @@ func TestKeepUnknownBesideStrictKeysIsRefused(t *testing.T) {
 // took its place, its value's spelling and its comments kept, before the drop,
 // the judgment and the fill: the value is judged as the path's. A document that
 // sets the path too keeps it, the key then one no registration takes, as it is
-// where toml cannot make the rename. The changes come renamed first, by path.
+// where toml refuses the rename. The changes come renamed first, by path.
 func TestUpgradeRenamesAKeyToThePathThatTookItsPlace(t *testing.T) {
 	drops, keeps := upgradeConfig(t, UpgradeOptions{Renames: upgradeRenames}), upgradeConfig(t, UpgradeOptions{Renames: upgradeRenames, KeepUnknown: true})
-	const inlined = `edit refused: cannot extend inline table "limits" at line 4` // toml's own sentence
+	// A value as deep as toml reads is one level deeper in an inline table: toml's own sentence
+	const tooDeep = "edit refused: value nesting exceeds 1000 at line 1"
+	deepest := "[tags]\na = " + strings.Repeat("[", 1000) + strings.Repeat("]", 1000) + "\n"
 	for name, tc := range map[string]struct {
 		doc, want, changes string
 		kept               string // the result and the changes under KeepUnknown, where they differ
@@ -1042,12 +1044,17 @@ func TestUpgradeRenamesAKeyToThePathThatTookItsPlace(t *testing.T) {
 			want:    "[limits]\nrate = 3\n",
 			changes: "renamed limits.rate from rate; reset limits (takes a table); ",
 		},
-		"a table toml cannot write inline": { // not renamed, and told why
-			doc:         "limits = { rate = 1 }\n\n[tags]\na = \"1\"\n",
+		"a table into a table written inline": { // its comments above that table's line
+			doc:     "# rates\nlimits = { rate = 1 } # all\n\n# old labels\n[tags]\na = \"\\u0031\" # one\n",
+			want:    "# rates\n# old labels\n# one\nlimits = { rate = 1, labels.a = \"\\u0031\" } # all\n",
+			changes: "renamed limits.labels from tags; ",
+		},
+		"a table toml would write too deep": { // not renamed, and told why
+			doc:         "limits = { rate = 1 }\n\n" + deepest,
 			want:        "limits = { rate = 1 }\n",
-			changes:     "dropped tags (" + inlined + "); ",
-			kept:        "limits = { rate = 1 }\n\n[tags]\na = \"1\"\n",
-			keptChanges: "kept tags (" + inlined + "); ",
+			changes:     "dropped tags (" + tooDeep + "); ",
+			kept:        "limits = { rate = 1 }\n\n" + deepest,
+			keptChanges: "kept tags (" + tooDeep + "); ",
 		},
 		"neither is set": {doc: "[limits]\nrate = 1\n", want: "[limits]\nrate = 1\n"},
 	} {
@@ -1071,44 +1078,107 @@ func TestUpgradeRenamesAKeyToThePathThatTookItsPlace(t *testing.T) {
 	}
 	// The reason matches ErrFileFormat, and is the table's where the key went with one
 	under := upgradeConfig(t, UpgradeOptions{Renames: map[string]string{"old.labels": "limits.labels"}})
-	out, changes, err := under.Upgrade([]byte("limits = { rate = 1 }\n\n[old.labels]\na = \"1\"\n"))
+	out, changes, err := under.Upgrade([]byte("limits = { rate = 1 }\n\n" + strings.Replace(deepest, "[tags]", "[old.labels]", 1)))
 	if err != nil || string(out) != "limits = { rate = 1 }\n" || len(changes) != 1 || changes[0].Kind != ChangeDropped || changes[0].Path != "old" ||
-		!errors.Is(changes[0].Err, ErrFileFormat) || !strings.HasPrefix(fmt.Sprint(changes[0].Err), "edit refused: cannot extend inline table") {
+		!errors.Is(changes[0].Err, ErrFileFormat) || fmt.Sprint(changes[0].Err) != tooDeep {
 		t.Errorf("a key toml would not rename, dropped with its table, %v: %s\n%s", err, said(changes), out)
 	}
-	// A rename is charged what toml parses for it: a table of 20000 keys is a parse apiece
+	// A rename is charged by the text, not by the keys it moves: a table of 20000
+	// keys goes into one written inline
 	var big strings.Builder
-	big.WriteString("[tags]\n")
+	big.WriteString("limits = { rate = 1 }\n\n[tags]\n")
 	for i := range 20000 {
 		fmt.Fprintf(&big, "k%d = \"v\"\n", i)
 	}
-	start := time.Now()
-	if _, _, err := drops.Upgrade([]byte(big.String())); !errors.Is(err, ErrFileFormat) || !strings.HasSuffix(fmt.Sprint(err), "the document needs more edits than its size allows") || time.Since(start) > time.Second {
-		t.Errorf("a rename past the budget: %v in %v", err, time.Since(start))
+	out, changes, err = drops.Upgrade([]byte(big.String()))
+	if err != nil || said(changes) != "renamed limits.labels from tags; " || !strings.HasSuffix(string(out), ", labels.k19999 = \"v\" }\n") {
+		t.Errorf("a table of 20000 keys into one written inline, %v: %s", err, said(changes))
+	}
+	// Seven parses of it, the most a rename was measured to cost: of 64 MiB a
+	// document of 1 MiB has nine renames, and a tenth is past the budget, told
+	// within the time a call that spends the budget whole is given
+	const spent = 3500 * time.Millisecond
+	many, renames, text := New(), make(map[string]string), strings.Repeat("# "+strings.Repeat("x", 1021)+"\n", 1<<10)
+	for i := range 10 {
+		mustNoError(t, many.Register(fmt.Sprint("known", i), 0))
+		renames[fmt.Sprint("old", i)] = fmt.Sprint("known", i)
+	}
+	mustNoError(t, many.SetUpgradeOptions(UpgradeOptions{Renames: renames}))
+	for i := range 10 {
+		if text += fmt.Sprintf("old%d = %d\n", i, i); i < 8 {
+			continue
+		}
+		start := time.Now()
+		_, changes, err := many.Upgrade([]byte(text))
+		past := errors.Is(err, ErrFileFormat) && strings.HasSuffix(fmt.Sprint(err), "the document needs more edits than its size allows") && time.Since(start) < spent
+		if i == 8 && (err != nil || len(changes) != 9) || i == 9 && !past {
+			t.Errorf("%d renames over 1 MiB: %d made, %v in %v", i+1, len(changes), err, time.Since(start))
+		}
+	}
+}
+
+// A rename is charged renameCost parses of the text: as it stands, before toml
+// is asked, then of what the rename added, so a text that grows is charged
+// whole and one that shrinks as it stood
+func TestARenameIsChargedTheTextItLeaves(t *testing.T) {
+	c := upgradeConfig(t, UpgradeOptions{Renames: upgradeRenames})
+	const text, longer = "tags.a = \"1\"\ntags.b = \"2\"\n", "limits.labels.a = \"1\"\nlimits.labels.b = \"2\"\n"
+	const list, shorter = "old.addr = [{ name = \"x\" }]\n", "hosts = [{ name = \"x\" }]\n"
+	for _, tc := range []struct {
+		text string
+		left int
+		past bool
+		held string
+	}{
+		{text, renameCost * len(longer), false, longer}, {text, renameCost*len(longer) - 1, true, longer}, {text, renameCost*len(text) - 1, true, text},
+		{list, renameCost * len(list), false, shorter}, {list, renameCost*len(list) - 1, true, list},
+	} {
+		doc, err := toml.ParseDocument([]byte(tc.text))
+		mustNoError(t, err)
+		run := &renaming{state: c.state, doc: doc, left: budget(tc.left)}
+		if err := renameKeys(run); errors.Is(err, ErrFileFormat) != tc.past || err == nil && run.left != 0 || string(doc.Bytes()) != tc.held {
+			t.Errorf("%q with %d bytes left of the budget: %v, %d left\n%s", tc.text, tc.left, err, run.left, doc.Bytes())
+		}
 	}
 }
 
 // A validator's refusal of a key an upgrade renamed tells the line the store
-// writes it on, where it still has its old name. The upgrade's own judgment,
-// of the document over the defaults, passes: the runtime's value refuses.
+// writes it on, where it still has its old name, a table that went into one
+// written inline at its header. The upgrade's own judgment, of the document
+// over the defaults, passes: the runtime's value refuses.
 func TestARenamedKeysRefusalTellsItsOldLine(t *testing.T) {
 	slow := &KeyError{Path: "limits.rate", Err: errors.New("at most 5 where all listen")}
+	labeled := &KeyError{Path: "limits.labels", Err: errors.New("no labels where all listen")}
 	valid := func(c *Config) error {
 		rate, _ := GetTyped[int](c, "limits.rate")
-		if listen, _ := GetTyped[string](c, "listen"); rate > 5 && listen == "all" {
+		labels, _ := GetTyped[map[string]string](c, "limits.labels")
+		switch listen, _ := GetTyped[string](c, "listen"); {
+		case listen != "all":
+		case rate > 5:
 			return slow
+		case len(labels) > 0:
+			return labeled
 		}
 		return nil
 	}
 	c, err := NewBuilder().WithTarget(&upgradeSettings{}).WithArgs(nil).WithUpgradeOptions(UpgradeOptions{Renames: upgradeRenames}).WithValidator(valid).Build()
 	mustNoError(t, err)
 	mustNoError(t, c.Set("listen", "all"))
-	m := &Memory{}
-	mustNoError(t, m.Store([]byte("# where\nbind = \"a\"\n\n# how fast\nrate = 9\n")))
-	_, err = c.LoadUpgraded(m)
-	told, ok := errors.AsType[*KeyError](err)
-	if !ok || !errors.Is(err, slow) || told.Key != "limits.rate" || told.Line != 5 {
-		t.Fatalf("LoadUpgraded: %v, told %+v; want limits.rate refused at line 5, where the store writes rate", err, told)
+	for _, tc := range []struct {
+		doc     string
+		refusal *KeyError
+		line    int
+	}{
+		{"# where\nbind = \"a\"\n\n# how fast\nrate = 9\n", slow, 5},
+		{"limits = { rate = 1 }\n\n# old\n[tags]\na = \"1\"\n", labeled, 4},
+	} {
+		m := &Memory{}
+		mustNoError(t, m.Store([]byte(tc.doc)))
+		_, err = c.LoadUpgraded(m)
+		told, ok := errors.AsType[*KeyError](err)
+		if !ok || !errors.Is(err, tc.refusal) || told.Key != tc.refusal.Path || told.Line != tc.line {
+			t.Fatalf("LoadUpgraded: %v, told %+v; want %s refused at line %d, where the store writes its old key", err, told, tc.refusal.Path, tc.line)
+		}
 	}
 }
 
@@ -1155,7 +1225,6 @@ type upgradeDocument struct {
 	text    string
 	unknown map[string][]string // by each key no path takes, as UnknownKeys names it, the lines that are its own
 	marks   map[string][]string // by each old key, the marks of the comments that are its own
-	inline  bool                // limits is written inline, where toml adds no table
 	refused bool                // a table of hosts holds a name its type refuses
 }
 
@@ -1212,7 +1281,6 @@ func generateUpgradeDocument(r *rand.Rand) upgradeDocument {
 	case 1:
 		write("limits = 5")
 	case 2:
-		d.inline = true
 		write("limits = { " + pick("", "rate = 1", "rate = true", `labels = { a = "1" }`) + " }")
 	default:
 		tables = append(tables, func() {
@@ -1319,8 +1387,8 @@ func TestUpgradeKeepsEveryLineOfAKeyItKeeps(t *testing.T) {
 		if err != nil || string(again) != string(out) || len(changes) != len(kept) {
 			t.Fatalf("seed %d: the result upgrades with %s, %v\n%s\nto\n%s", seed, said(changes), err, out, again)
 		}
-		for i, change := range changes { // only one toml would not rename is kept with a reason
-			if change.Kind != ChangeKept || change.Path != kept[i] || change.Err != nil && !(c == renaming && change.Path == "tags" && d.inline) {
+		for i, change := range changes { // toml refuses no rename of these: none is kept with a reason
+			if change.Kind != ChangeKept || change.Path != kept[i] || change.Err != nil {
 				t.Fatalf("seed %d: the result upgrades with %s, having kept %q", seed, said(changes), kept)
 			}
 		}
@@ -1328,9 +1396,9 @@ func TestUpgradeKeepsEveryLineOfAKeyItKeeps(t *testing.T) {
 }
 
 // A rename, over generated documents: a key the document sets, and whose path
-// it does not, is renamed unless it is a table bound for a table written
-// inline; the path then holds the key's value, with every comment that was the
-// key's own, unless its type refuses it; and upgrading the result changes nothing
+// it does not, is renamed, a table into a table written inline too; the path
+// then holds the key's value, with every comment that was the key's own, unless
+// its type refuses it; and upgrading the result changes nothing
 func TestARenameCarriesTheValueAndItsComments(t *testing.T) {
 	drops, keeps := upgradeConfig(t, UpgradeOptions{Renames: upgradeRenames}), upgradeConfig(t, UpgradeOptions{Renames: upgradeRenames, KeepUnknown: true})
 	renames := 0
@@ -1356,7 +1424,7 @@ func TestARenameCarriesTheValueAndItsComments(t *testing.T) {
 				}
 			}
 			// A key kept beside its path takes the path's place once that is reset
-			want := set && !(from == "tags" && d.inline) && (!taken || c == keeps && resets > 0)
+			want := set && (!taken || c == keeps && resets > 0)
 			if renamed := slices.Contains(changes, Change{Kind: ChangeRenamed, Path: to, From: from}); renamed != want {
 				t.Fatalf("seed %d: %s renamed to %s: %v, want %v\n%s\nupgraded with %s to\n%s", seed, from, to, renamed, want, d.text, said(changes), out)
 			}
@@ -1963,6 +2031,22 @@ func TestPersistLaysAnOverlayOverTheDocumentsOwnKeys(t *testing.T) {
 	mustNoError(t, c.Set("counts", map[string]*int{"k": nil, "j": &two}))
 	if err := c.Persist(counts); err != nil || string(counts.data) != "[counts]\nk = 1\nj = 2\n" {
 		t.Errorf("a key with no value persisted as %q, %v", counts.data, err)
+	}
+	// Under an open table's key function, a key written takes the place of the
+	// document's other spelling of it, and a start reads back what the program set
+	lower := func(b *Builder) *Builder {
+		return b.WithOpenTable("names", func(k string) (string, bool) { return strings.ToLower(k), true })
+	}
+	named, spelled := markConfig(t, lower), holding("[names]\nB = \"mine\" # gone with its key\nC = \"C\"\n")
+	mustNoError(t, named.LoadStore(spelled))
+	mustNoError(t, named.Set("names", map[string]string{"b": "set"}))
+	mustNoError(t, named.Persist(spelled))
+	restarted := markConfig(t, lower)
+	mustNoError(t, restarted.LoadStore(spelled))
+	was, _ = GetTyped[map[string]string](named, "names")
+	now, _ = GetTyped[map[string]string](restarted, "names")
+	if want := map[string]string{"a": "A", "b": "set", "C": "C"}; !maps.Equal(was, want) || !maps.Equal(now, want) || string(spelled.data) != "[names]\nC = \"C\"\nb = \"set\"\n" {
+		t.Errorf("names read %v, and %v from the store, which holds\n%s", was, now, spelled.data)
 	}
 	old := "[names]\nb = 5\nc = \"C\"\n"
 	open := markConfig(t, func(b *Builder) *Builder { return b.WithOpenTable("names", nil) })

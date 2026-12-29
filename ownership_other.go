@@ -30,7 +30,7 @@ func checkPerm(_, refuse fs.FileMode) error {
 
 // A host that tells no owner keeps none, tells no time an inode changed, and
 // says what it refuses when written to
-func owner(os.FileInfo) (uid, gid uint32, ok bool) { return 0, 0, false }
-func changedAt(os.FileInfo) time.Time              { return time.Time{} }
-func keepOwner(*os.File, os.FileInfo) error        { return nil }
-func dirWritable(string) error                     { return nil }
+func owner(os.FileInfo) (uid, gid uint32, ok bool)   { return 0, 0, false }
+func changedAt(os.FileInfo) time.Time                { return time.Time{} }
+func keepOwner(*os.File, os.FileInfo, *writer) error { return nil }
+func dirWritable(string) error                       { return nil }

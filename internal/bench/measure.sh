@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # What go test -bench cannot count: the bytes config adds to a stripped binary
 # and which packages make them, what runs before main, a start, a store's
-# system calls and a watcher's minute at rest. Linux, with strace for the calls.
+# system calls and a watcher's minute at rest by each of its ways. Linux, with
+# strace for the calls.
 #   measure.sh [size] [init] [symbols] [start] [calls] [watch]   (default: all)
 #   RUNS=200 starts timed, SECONDS_AT_REST=60, CPU=2 the core they are pinned to
 set -euo pipefail
@@ -22,6 +23,8 @@ done
 for kind in toml config; do
 	CGO_ENABLED=0 go build -trimpath -tags "probe_$kind,probe_host" -ldflags='-s -w' -o "$out/$kind.host" ./internal/bench/probe
 done
+CGO_ENABLED=0 go build -trimpath -tags probe_ops,probe_notify -ldflags='-s -w' -o "$out/notify" ./internal/bench/probe
+CGO_ENABLED=0 go build -trimpath -tags probe_ops,probe_notify -o "$out/notify.sym" ./internal/bench/probe
 "$out/ops" file >"$file"
 
 # by_package sums a binary's symbols by package: bytes, then the package
@@ -47,6 +50,12 @@ for step in $want; do
 		echo "-- in a program that links net, flag, regexp and context whatever reads its settings"
 		toml=$(stat -c %s "$out/toml.host") config=$(stat -c %s "$out/config.host")
 		printf '%-28s %9d\n' "toml alone" "$toml" "config" "$config" "config over toml" $((config - toml))
+		echo "-- a program that watches its file, and one the system wakes (SystemNotify), with the symbols of the reports in each"
+		ops=$(stat -c %s "$out/ops") notify=$(stat -c %s "$out/notify")
+		reports='inotify|kqueue|config\.SystemNotify|openReports|config\.\(\*reports\)'
+		printf '%-28s %9d %4d\n' "watches" "$ops" "$(go tool nm "$out/ops.sym" | grep -cE "$reports" || true)" \
+			"is woken" "$notify" "$(go tool nm "$out/notify.sym" | grep -cE "$reports" || true)"
+		printf '%-28s %9d\n' "the reports" $((notify - ops))
 		;;
 	init)
 		echo "== before main: packages initialized, clock and heap (GODEBUG=inittrace=1)"
@@ -101,9 +110,11 @@ for step in $want; do
 		done
 		;;
 	watch)
-		echo "== $rest s at rest: a watcher polling an untouched file, and none"
+		echo "== $rest s at rest: a watcher of an untouched file by content, by stat and woken by the system, and none"
 		cp "$file" "$out/op.toml"
-		pin "$out/ops" watch "$out/op.toml" "$rest" &
+		pin "$out/ops" watch "$out/op.toml" "$rest" content &
+		pin "$out/ops" watch "$out/op.toml" "$rest" stat &
+		pin "$out/notify" watch "$out/op.toml" "$rest" stat notify &
 		pin "$out/ops" idle "$out/op.toml" "$rest" &
 		wait
 		;;

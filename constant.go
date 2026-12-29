@@ -8,6 +8,7 @@ const (
 	DefaultDebounce      = 500 * time.Millisecond
 	DefaultPollInterval  = time.Second
 	DefaultReloadTimeout = 5 * time.Second
+	NotifyPollInterval   = time.Minute // the poll of a file at rest beneath a Notifier's reports
 )
 
 // Text lengths refused before an address, network or URL is parsed
@@ -37,12 +38,6 @@ const (
 	WatchChannelBuffer = 10
 	MaxValueSize       = 1 << 20  // bytes of one string value
 	DefaultMaxFileSize = 10 << 20 // bytes of a file read or saved, unless SecurityOptions set others
-)
-
-// Unspecified addresses the IP validators accept
-const (
-	IPv4Any = "0.0.0.0"
-	IPv6Any = "::"
 )
 
 // File discovery defaults: the extensions tried, and the system directories

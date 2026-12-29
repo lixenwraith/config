@@ -350,6 +350,28 @@ func TestStoreKeepsToOneOwner(t *testing.T) {
 	}
 }
 
+// Where the owner cannot be kept, a file is the writer's own, and its store
+// goes on, by the user the store call runs as: the process is not asked again
+func TestKeepOwnerJudgesByTheCallsUser(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "c.toml")
+	writeTestFile(t, path, nil, 0600)
+	info, err := os.Lstat(path)
+	mustNoError(t, err)
+	closed, err := os.Open(path)
+	mustNoError(t, err)
+	mustNoError(t, closed.Close()) // no chown of it succeeds, whoever runs the test
+	call := uint32(os.Geteuid()) + 7
+	who := &writer{uid: int(call), hasUser: true}
+	for name, tc := range map[string]struct {
+		file uint32
+		want error
+	}{"the call's user's file": {call, nil}, "the process's user's file": {call - 7, errOwnerLost}} {
+		if err := keepOwner(closed, ownedBy{info, tc.file, 0}, who); err != tc.want {
+			t.Errorf("%s: %v, want %v", name, err, tc.want)
+		}
+	}
+}
+
 // A store writes only in the directories it checked and over the file it
 // checked: a directory or a FIFO swapped in for one, and a file moved in after
 // the checks, or gone since, are found, and no open of them blocks. A climb from
@@ -392,14 +414,14 @@ func TestStoreWritesOnlyOverTheFileItChecked(t *testing.T) {
 		"a file where none was": {dirAt: at, file: "moved.toml"},
 		"none where a file was": {dirAt: at, file: "gone.toml", held: held},
 	} {
-		if err := (FileStore{}).replace(&tc, []byte("a = 3\n")); err != ErrStoreChanged || !errors.Is(err, ErrFileAccess) {
+		if err := (FileStore{}).replace(&tc, []byte("a = 3\n"), new(writer)); err != ErrStoreChanged || !errors.Is(err, ErrFileAccess) {
 			t.Errorf("%s: %v", name, err)
 		}
 	}
 	if got, _ := os.ReadFile(moved); string(got) != "a = 2\n" || listed(t, dir) != before {
 		t.Errorf("the file moved in holds %q; the directory%s", got, listed(t, dir))
 	}
-	mustNoError(t, FileStore{}.replace(&place{dirAt: at, file: "checked.toml", held: held}, []byte("a = 3\n")))
+	mustNoError(t, FileStore{}.replace(&place{dirAt: at, file: "checked.toml", held: held}, []byte("a = 3\n"), new(writer)))
 	if up, err := at.up(new(writer)); err != nil || up.root == nil {
 		t.Errorf("a climb from a directory held went by its path: %v", err)
 	} else {

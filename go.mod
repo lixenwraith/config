@@ -2,4 +2,4 @@ module github.com/lixenwraith/config
 
 go 1.27.1
 
-require github.com/lixenwraith/toml v0.16.0
+require github.com/lixenwraith/toml v0.17.0

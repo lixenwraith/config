@@ -399,6 +399,29 @@ func TestSetPrecedence(t *testing.T) {
 		}
 	})
 
+	// A path marked single is told by its value as written: the list it reads as may stand
+	t.Run("ASinglePathIsToldByItsValueAsWritten", func(t *testing.T) {
+		cfg := New()
+		mustNoError(t, cfg.Register("ports", []int{}))
+		mustNoError(t, cfg.Register("same", []int{}))
+		mustNoError(t, cfg.SetSingle("ports", "same"))
+		mustNoError(t, cfg.LoadStore(holding("ports = 80\nsame = 80\n")))
+		mustNoError(t, cfg.SetSource(SourceEnv, "ports", []any{int64(80)}))
+		mustNoError(t, cfg.SetSource(SourceEnv, "same", int64(80)))
+		var moved []string
+		mustNoError(t, cfg.publish(func(next *candidate) error {
+			was := next.options.Sources
+			next.options.Sources, _ = sourceOrder([]Source{SourceFile, SourceEnv})
+			next.rank()
+			moved = next.changedUnder(was)
+			return nil
+		}))
+		ports, err := GetTyped[[]int](cfg, "ports")
+		if !slices.Equal(moved, []string{"ports"}) || err != nil || !slices.Equal(ports, []int{80}) {
+			t.Errorf("under the file first, told %v; ports reads %v, %v", moved, ports, err)
+		}
+	})
+
 	t.Run("MultipleValuesAffected", func(t *testing.T) {
 		cfg := New()
 		paths := []string{"app.name", "app.version", "app.debug"}
@@ -904,6 +927,71 @@ func TestAMarkIsRefusedWhereItsTypeTakesNone(t *testing.T) {
 	}
 }
 
+// Unmark takes both marks off its paths in one publication, which Marked then
+// tells, and leaves a path required. A path not registered refuses it, and so
+// does one value a source holds for a list, judged as that source's load judges
+// it at a path not marked: then no path loses a mark.
+func TestUnmarkTakesBothMarksOffOrNone(t *testing.T) {
+	type marks [2]bool // single, overlay
+	for name, tc := range map[string]struct {
+		hold  func(c *Config) error
+		paths []string
+		kind  error
+		text  string
+	}{
+		"no value held": {func(*Config) error { return nil }, []string{"copy", "keys", "names", "tags"}, nil, ""},
+		"lists held": {func(c *Config) error {
+			return c.LoadStore(holding("copy = [\"a\"]\nports = [1]\n[keys]\nq = [\"q\"]\n"))
+		}, []string{"copy", "ports", "keys"}, nil, ""},
+		"a text set":               {func(c *Config) error { return c.Set("copy", "alt+c") }, []string{"copy"}, nil, ""}, // one entry of any list, set
+		"the file's one text":      {func(c *Config) error { return c.LoadStore(holding("copy = \"alt+c\"\n")) }, []string{"names", "copy"}, ErrTypeMismatch, "copy: takes a list"},
+		"a number set":             {func(c *Config) error { return c.Set("ports", 80) }, []string{"keys", "ports"}, ErrTypeMismatch, "ports: takes a list"},
+		"one value at a table key": {func(c *Config) error { return c.Set("keys", map[string]any{"q": 5}) }, []string{"keys"}, ErrTypeMismatch, "keys.q: takes a list"},
+		"a path not registered":    {func(*Config) error { return nil }, []string{"copy", "nope"}, ErrPathNotRegistered, `path "nope" is not registered`},
+	} {
+		c := markConfig(t)
+		mustNoError(t, tc.hold(c))
+		told := func() map[string]marks {
+			out := map[string]marks{}
+			for _, path := range []string{"copy", "ports", "keys", "names", "tags", "nope"} {
+				single, overlay := c.Marked(path)
+				out[path] = marks{single, overlay}
+			}
+			return out
+		}
+		want := map[string]marks{"copy": {true, false}, "ports": {true, false}, "keys": {true, true}, "names": {false, true}, "tags": {}, "nope": {}}
+		checkEqual(t, told(), want, name+": before")
+		err := c.Unmark(tc.paths...)
+		if tc.kind == nil {
+			for _, path := range tc.paths {
+				want[path] = marks{}
+			}
+		}
+		if !errors.Is(err, tc.kind) || tc.kind != nil && fmt.Sprint(err) != tc.text {
+			t.Errorf("%s: Unmark(%v) = %v, want %q", name, tc.paths, err, tc.text)
+		}
+		checkEqual(t, told(), want, name+": after")
+	}
+	// A table no longer laid over is its highest source's whole, and a path
+	// still marked, by its field's tag alone, gives its one value as written
+	c := markConfig(t)
+	mustNoError(t, c.Set("names", map[string]string{"c": "C"}))
+	mustNoError(t, c.Set("ports", 80))
+	mustNoError(t, c.Unmark("names"))
+	names, err := GetTyped[map[string]string](c, "names")
+	checkEqual(t, names, map[string]string{"c": "C"}, fmt.Sprint(err))
+	written, _ := c.Get("ports")
+	checkEqual(t, written, any(80), "Get of one value at a path a tag marks single")
+	// A path stays required, takes one value no more, and is marked again by the call that marks
+	plain := New()
+	mustNoError(t, plain.RegisterRequired("need", []int{}))
+	mustNoError(t, plain.SetSingle("need"))
+	mustNoError(t, plain.Unmark("need"))
+	if err := plain.Validate(); !errors.Is(err, ErrValidation) || plain.Set("need", 5) == nil || plain.SetSingle("need") != nil || plain.Set("need", 5) != nil {
+		t.Errorf("need, unmarked: Validate %v, and one value set or refused against its mark", err)
+	}
+}
+
 // At a path marked single, wherever its type takes a list, one value reads as
 // the list of that one: in a file and a Set, at the path or at a key of a table
 // of lists. Each source keeps the value as written, every typed read gives the
@@ -911,9 +999,19 @@ func TestAMarkIsRefusedWhereItsTypeTakesNone(t *testing.T) {
 func TestASinglePathTakesOneValueOrAList(t *testing.T) {
 	var judged markSettings
 	var read []int // what a validator's typed read of the state to publish gave
-	c := markConfig(t, func(b *Builder) *Builder {
+	var c *Config
+	underLock := 0 // the calls of keys' key function made while a reader held the Config's lock
+	c = markConfig(t, func(b *Builder) *Builder {
 		return b.WithTypedValidator(func(s *markSettings) error { judged = *s; return nil }).
-			WithValidator(func(c *Config) (err error) { read, err = GetTyped[[]int](c, "ports"); return err })
+			WithValidator(func(c *Config) (err error) { read, err = GetTyped[[]int](c, "ports"); return err }).
+			WithOpenTable("keys", func(k string) (string, bool) {
+				if c != nil && !c.mutex.TryLock() {
+					underLock++
+				} else if c != nil {
+					c.mutex.Unlock()
+				}
+				return k, true
+			})
 	})
 	mustNoError(t, c.LoadStore(holding("copy = \"alt+c\"\nports = 80\n[keys]\ncopy = \"alt+c\"\nquit = [\"q\", \"ctrl+q\"]\n")))
 	mustNoError(t, c.Set("keys", map[string]any{"paste": "p", "zoom": 5}))
@@ -927,9 +1025,13 @@ func TestASinglePathTakesOneValueOrAList(t *testing.T) {
 	held, _ := c.GetSource("ports", SourceFile)
 	keys, _ := c.GetSource("keys", SourceFile)
 	if raw != "alt+c" || held != int64(80) || !reflect.DeepEqual(keys, map[string]any{"copy": "alt+c", "quit": []any{"q", "ctrl+q"}}) ||
-		!reflect.DeepEqual(c.GetSources("keys")[SourceRuntime], map[string]any{"paste": "p", "zoom": 5}) {
-		t.Errorf("the sources hold %#v, %#v, %#v and %#v", raw, held, keys, c.GetSources("keys"))
+		!reflect.DeepEqual(c.GetSources("keys")[SourceRuntime], map[string]any{"paste": "p", "zoom": 5}) ||
+		!strings.Contains(c.Debug(), "  copy:\n    Current: alt+c\n") {
+		t.Errorf("the sources hold %#v, %#v, %#v and %#v; Debug\n%s", raw, held, keys, c.GetSources("keys"), c.Debug())
 	}
+	laid, _ := c.Get("keys") // each key as its source wrote it
+	checkEqual(t, laid, any(map[string]any{"copy": "alt+c", "paste": "p", "quit": []any{"q", "ctrl+q"}, "zoom": 5}), "Get of a table laid over")
+	checkEqual(t, underLock, 0, "calls of a key function under the Config's lock")
 	// As the list to every typed read
 	var scanned markSettings
 	var tree map[string]any
@@ -952,6 +1054,18 @@ func TestASinglePathTakesOneValueOrAList(t *testing.T) {
 	checkEqual(t, under, want.Keys, "Scan of the path")
 	checkEqual(t, set.Keys, map[string][]string{"paste": {"p"}, "zoom": {"5"}}, "ScanSource")
 	checkEqual(t, open, any([]any{"alt+c"}), "GetTyped[any]")
+	// One rule for every typed read: a type that takes no list is refused the path,
+	// as a field of that type is, whatever a source wrote
+	var field struct {
+		Ports int `toml:"ports"`
+	}
+	_, scalar := GetTyped[int](c, "ports")
+	_, text := GetTyped[string](c, "copy")
+	_, defaulted := GetTypedWithDefault(c, "ports", 1)
+	if scan := c.Scan(&field); !errors.Is(scalar, ErrDecode) || fmt.Sprint(scan) != "ports: "+fmt.Sprint(scalar) || fmt.Sprint(scalar) != wholeInt ||
+		fmt.Sprint(text) != "takes text" || fmt.Sprint(defaulted) != wholeInt {
+		t.Errorf("a scalar read of one value at a list: GetTyped %v, %v, with a default %v, a Scan %v", scalar, text, defaulted, scan)
+	}
 	cloned, _ := GetTyped[[]int](c.Clone(), "ports")
 	if err != nil || !slices.Equal(ports, []int{80}) || !slices.Equal(fallback, ports) || !slices.Equal(read, ports) || !slices.Equal(cloned, ports) ||
 		c.ExportEnv("ZZ_")["ZZ_PORTS"] != "80" {
@@ -1031,6 +1145,22 @@ func TestAnOverlayLaysEachSourceOverItsDefault(t *testing.T) {
 	read(map[string]string{"a": "A", "b": "file", "c": "file"}, SourceFile)
 	mustNoError(t, c.Reset())
 	read(map[string]string{"a": "A", "b": "B"}, SourceDefault)
+	// An open table's key function names the keys laid over: a source's spelling
+	// takes the place of a lower one's, and of two in one table the last in key order
+	named := markConfig(t, func(b *Builder) *Builder {
+		return b.WithOpenTable("names", func(k string) (string, bool) { return strings.ToLower(k), k != "no" })
+	})
+	spelled := func(want map[string]string) {
+		t.Helper()
+		got, err := GetTyped[map[string]string](named, "names")
+		checkEqual(t, got, want, fmt.Sprint(err))
+	}
+	mustNoError(t, named.LoadStore(holding("[names]\nB = \"file\"\nC = \"upper\"\nc = \"lower\"\n")))
+	spelled(map[string]string{"a": "A", "B": "file", "c": "lower"})
+	mustNoError(t, named.Set("names", map[string]string{"b": "set", "no": "kept as spelled", "NO": "named no"}))
+	spelled(map[string]string{"a": "A", "b": "set", "c": "lower", "no": "kept as spelled", "NO": "named no"})
+	mustNoError(t, named.SetSource(SourceEnv, "names", map[string]any{"A": "env", "b": "env"}))
+	spelled(map[string]string{"A": "env", "b": "set", "c": "lower", "no": "kept as spelled", "NO": "named no"})
 	// One level deep, and from the mark on: a path marked after its values were set
 	mustNoError(t, c.Register("deep", map[string]map[string]int{"a": {"x": 1, "y": 2}, "b": {"x": 3}}))
 	mustNoError(t, c.Set("deep", map[string]map[string]int{"a": {"x": 9}}))
@@ -1054,7 +1184,8 @@ func TestAnOverlayLaysEachSourceOverItsDefault(t *testing.T) {
 // An overlay is the fold of its sources: as random tables are set, loaded and
 // taken away in every source and the default, the effective table is the
 // default's keys with each ranked source's laid over them, the lowest first,
-// under every precedence there is; a table not marked stays its highest source's
+// under every precedence there is; a table not marked stays its highest
+// source's, and an open table's keys are laid over by the names its function gives
 func TestAnOverlayIsTheFoldOfItsSources(t *testing.T) {
 	every := [][]Source{{}} // each selection of the sources in each order
 	for at := 0; at < len(every); at++ {
@@ -1064,14 +1195,18 @@ func TestAnOverlayIsTheFoldOfItsSources(t *testing.T) {
 			}
 		}
 	}
-	paths := []string{"over", "lists", "plain"}
-	for seed := range uint64(40) {
+	paths := []string{"over", "lists", "plain", "named"}
+	// named's keys are one in either case, and x is no key of it
+	keyOf := func(k string) (string, bool) { return strings.ToLower(k), k != "x" }
+	for seed := range uint64(60) {
 		r := rand.New(rand.NewPCG(seed, 9))
-		c := New()
+		c, err := NewBuilder().WithArgs(nil).WithOpenTable("named", keyOf).Build()
+		mustNoError(t, err)
 		mustNoError(t, c.Register("over", map[string]int{}))
 		mustNoError(t, c.Register("lists", map[string][]int{}))
 		mustNoError(t, c.Register("plain", map[string]int{}))
-		mustNoError(t, c.SetOverlay("over", "lists"))
+		mustNoError(t, c.Register("named", map[string]int{}))
+		mustNoError(t, c.SetOverlay("over", "lists", "named"))
 		mustNoError(t, c.SetSingle("lists"))
 		// held is the model: by path and source, the table held, each value a list
 		held := map[string]map[Source]map[string][]int{}
@@ -1083,6 +1218,9 @@ func TestAnOverlayIsTheFoldOfItsSources(t *testing.T) {
 			given, lists = map[string]any{}, map[string][]int{}
 			for range r.IntN(4) {
 				key, n := string(rune('a'+r.IntN(5))), r.IntN(10)
+				if path == "named" {
+					key = string("aAbBxX"[r.IntN(6)])
+				}
 				switch {
 				case path != "lists":
 					given[key], lists[key] = n, []int{n}
@@ -1100,11 +1238,27 @@ func TestAnOverlayIsTheFoldOfItsSources(t *testing.T) {
 			ranked := order[:slices.Index(order, SourceDefault)]
 			for _, path := range paths {
 				want, from := maps.Clone(held[path][SourceDefault]), SourceDefault
+				spelled := map[string]string{} // by name, the key of named laid last
+				lay := func(lists map[string][]int) {
+					for _, key := range slices.Sorted(maps.Keys(lists)) {
+						if name, takes := keyOf(key); takes && path == "named" {
+							if was, laid := spelled[name]; laid && was != key {
+								delete(want, was)
+							}
+							spelled[name] = key
+						}
+						want[key] = lists[key]
+					}
+				}
 				for _, source := range slices.Backward(ranked) {
 					if lists, holds := held[path][source]; holds && path == "plain" {
 						want, from = lists, source
 					} else if holds {
-						maps.Copy(want, lists)
+						if from == SourceDefault { // the default's keys are laid by name once a source lies over them
+							want = map[string][]int{}
+							lay(held[path][SourceDefault])
+						}
+						lay(lists)
 						from = source
 					}
 				}
@@ -1132,6 +1286,9 @@ func TestAnOverlayIsTheFoldOfItsSources(t *testing.T) {
 				for _, path := range paths {
 					if delete(held[path], SourceFile); r.IntN(3) > 0 {
 						values[path], held[path][SourceFile] = table(path)
+						if path == "named" { // a key the function refuses is no key of the file's table
+							delete(held[path][SourceFile], "x")
+						}
 					}
 				}
 				doc, _ = marshalSaved(values)

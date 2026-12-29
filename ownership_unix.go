@@ -78,15 +78,15 @@ func changedAt(info os.FileInfo) time.Time {
 	return time.Unix(changeTime(stat))
 }
 
-// keepOwner gives f the owner and group of held, the file it replaces. Another
-// user's file the writer cannot leave theirs fails; its own keeps the group as
-// far as the writer may.
-func keepOwner(f *os.File, held os.FileInfo) error {
+// keepOwner gives f, which who made, the owner and group of held, the file it
+// replaces. Another user's file the writer cannot leave theirs fails; its own
+// keeps the group as far as the writer may.
+func keepOwner(f *os.File, held os.FileInfo, who *writer) error {
 	uid, gid, ok := owner(held)
 	if !ok {
 		return nil
 	}
-	if err := f.Chown(int(uid), int(gid)); err != nil && int(uid) != os.Geteuid() {
+	if err := f.Chown(int(uid), int(gid)); err != nil && int(uid) != who.euid() {
 		return errOwnerLost
 	}
 	return nil
