@@ -4,7 +4,9 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io/fs"
 	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -25,6 +27,13 @@ const (
 	CheckContent
 )
 
+// Notifier asks the host to report changes at the file path names: wake is
+// called for a report, from any goroutine and never blocking; stop ends it and
+// frees what it holds. An error says the host gives none there. The watcher
+// starts one anew before each poll, so what stands at path then is all it need
+// watch, and one report is enough.
+type Notifier func(path string, wake func()) (stop func(), err error)
+
 type WatchOptions struct {
 	PollInterval      time.Duration // Minimum 100ms.
 	Debounce          time.Duration // Quiet interval before publishing a value or error.
@@ -32,10 +41,11 @@ type WatchOptions struct {
 	ReloadTimeout     time.Duration // A reload that outlasts it, its validators included, does not publish.
 	VerifyPermissions bool          // A change of the group's or others' mode bits is told as permissions_changed.
 	Check             WatchCheck    // How a poll tells a change: CheckStat when zero.
+	Notify            Notifier      // Its reports wake the watcher, a poll every NotifyPollInterval beneath; nil for the poll interval alone.
 }
 
 func DefaultWatchOptions() WatchOptions {
-	return WatchOptions{DefaultPollInterval, DefaultDebounce, DefaultMaxWatchers, DefaultReloadTimeout, true, CheckStat}
+	return WatchOptions{DefaultPollInterval, DefaultDebounce, DefaultMaxWatchers, DefaultReloadTimeout, true, CheckStat, nil}
 }
 
 type watcher struct {
@@ -57,6 +67,7 @@ type watcher struct {
 	seenAt     time.Time   // when that read began
 	since      time.Time   // when a read first left the file so
 	read       func(FileStore, context.Context) (*fileSnapshot, error)
+	every      time.Duration // the poll beneath a Notifier's reports: NotifyPollInterval when zero
 }
 
 // settle is how long the watcher must have seen a stat stand before a poll rests
@@ -178,6 +189,10 @@ func (c *Config) WatcherCount() int {
 	return len(c.watcher.watchers)
 }
 func (w *watcher) watchLoop(c *Config) {
+	if w.opts.Notify != nil {
+		w.notified(c)
+		return
+	}
 	ticker := time.NewTicker(w.opts.PollInterval)
 	defer ticker.Stop()
 	for {
@@ -186,6 +201,60 @@ func (w *watcher) watchLoop(c *Config) {
 			return
 		case <-ticker.C:
 			w.checkAndReload(c)
+		}
+	}
+}
+
+// notified is the loop of a watcher with a Notifier. It starts one anew before
+// each poll, which then watches what the path leads to now, and whose report
+// alone wakes the watcher after; one that fails leaves the poll interval. Once
+// nothing is owed the loop waits for the report, a poll every NotifyPollInterval
+// beneath; a poll a report woke is followed by one at the poll interval.
+func (w *watcher) notified(c *Config) {
+	every := w.every
+	if every == 0 {
+		every = NotifyPollInterval
+	}
+	period := w.opts.PollInterval
+	ticker := time.NewTicker(period)
+	var stop func()        // of the Notifier the last poll started
+	var told chan struct{} // its report, listened for at rest alone
+	defer func() {
+		if ticker.Stop(); stop != nil {
+			stop()
+		}
+	}()
+	for {
+		reported := false
+		select {
+		case <-w.ctx.Done():
+			return
+		case <-ticker.C:
+		case <-told:
+			reported = true
+		}
+		if stop != nil {
+			stop()
+		}
+		heard := make(chan struct{}, 1)
+		ended, err := w.opts.Notify(w.path, func() {
+			select {
+			case heard <- struct{}{}:
+			default:
+			}
+		})
+		if stop = ended; err != nil {
+			stop = nil
+		}
+		w.checkAndReload(c)
+		next := w.opts.PollInterval
+		if told = nil; err == nil && !reported && w.idle() {
+			told, next = heard, max(every, next)
+		}
+		if next != period {
+			// A new ticker, where a Reset would be linked for this loop alone
+			ticker.Stop()
+			ticker, period = time.NewTicker(next), next
 		}
 	}
 }
@@ -341,11 +410,18 @@ func (w *watcher) saw(info os.FileInfo, ctx context.Context) {
 	w.seen, w.seenAt = info, deadline.Add(-w.opts.ReloadTimeout)
 }
 
-// rests reports a poll by stat with nothing to read: what was observed is handled,
-// which leaves no debounce and no retry owed, and the file is the one last read,
-// its stat unmoved since the watcher first saw it, settle or more before that read
+// idle says nothing is owed until the file next changes: what was observed is
+// handled, which leaves no debounce and no retry, and the stat a read left for
+// a poll by stat has stood since the watcher first saw it, settle or more
+// before that read
+func (w *watcher) idle() bool {
+	return w.observed == w.handled && (w.seen == nil || w.seenAt.Sub(w.since) >= settle)
+}
+
+// rests reports a poll by stat with nothing to read: nothing is owed, and the
+// file is the one last read, its stat unmoved
 func (w *watcher) rests() bool {
-	if w.opts.Check != CheckStat || w.seen == nil || w.observed != w.handled || w.seenAt.Sub(w.since) < settle {
+	if w.opts.Check != CheckStat || w.seen == nil || !w.idle() {
 		return false
 	}
 	now, err := os.Stat(w.path)
@@ -359,6 +435,35 @@ func unmoved(seen, now os.FileInfo) bool {
 	by, of, _ := owner(now)
 	return seen.Size() == now.Size() && seen.Mode() == now.Mode() && seen.ModTime().Equal(now.ModTime()) &&
 		owned == by && group == of && changedAt(seen).Equal(changedAt(now)) && os.SameFile(seen, now)
+}
+
+// SystemNotify is the Notifier of the system's own reports, of the file and of
+// the directory that holds it, where a replacement, a creation and a deletion
+// show: on Linux, macOS and the BSDs. It is an error elsewhere, and where the
+// reports cannot be had (the user's limit of them, a directory the program may
+// not read).
+func SystemNotify(path string, wake func()) (stop func(), err error) {
+	host, err := openReports(filepath.Base(path))
+	if err != nil {
+		return nil, err
+	}
+	if err = host.add(filepath.Dir(path), true); err == nil {
+		// A file not there is told by its name in the directory
+		if err = host.add(path, false); errors.Is(err, fs.ErrNotExist) {
+			err = nil
+		}
+	}
+	if err != nil {
+		host.stop()
+		host.wait() // which frees what the stop did not
+		return nil, err
+	}
+	go func() {
+		if host.wait() {
+			wake()
+		}
+	}()
+	return host.stop, nil
 }
 
 // lineBreaks are what ends a line in a terminal or a log, each made "; "

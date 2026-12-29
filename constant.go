@@ -8,6 +8,7 @@ const (
 	DefaultDebounce      = 500 * time.Millisecond
 	DefaultPollInterval  = time.Second
 	DefaultReloadTimeout = 5 * time.Second
+	NotifyPollInterval   = time.Minute // the poll of a file at rest beneath a Notifier's reports
 )
 
 // Text lengths refused before an address, network or URL is parsed
