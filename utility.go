@@ -160,15 +160,16 @@ func (s *state) missing(required ...string) error {
 // unredacted, their control and hiding runes escaped
 func (c *Config) Debug() string {
 	c.mutex.RLock()
-	defer c.mutex.RUnlock()
+	held := c.state // read under no lock: a value as written may ask a table's key function
+	c.mutex.RUnlock()
 
 	var b strings.Builder
 	b.WriteString("Configuration Debug Info:\n")
-	fmt.Fprintf(&b, "Precedence: %v\n", c.options.Sources)
+	fmt.Fprintf(&b, "Precedence: %v\n", held.options.Sources)
 	b.WriteString("Current values:\n")
-	for _, path := range slices.Sorted(maps.Keys(c.items)) {
-		item := c.items[path]
-		fmt.Fprintf(&b, "  %s:\n    Current: %s\n    Default: %s\n", path, debugText(item.currentValue), debugText(item.defaultValue))
+	for _, path := range slices.Sorted(maps.Keys(held.items)) {
+		item := held.items[path]
+		fmt.Fprintf(&b, "  %s:\n    Current: %s\n    Default: %s\n", path, debugText(held.written(item)), debugText(item.defaultValue))
 		for _, source := range []Source{SourceCLI, SourceEnv, SourceFile, SourceRuntime} {
 			if value, held := item.held(source); held {
 				fmt.Fprintf(&b, "    %s: %s\n", source, debugText(value))
@@ -247,7 +248,7 @@ func GetTyped[T any](c *Config, path string) (T, error) {
 		return scalar, nil
 	}
 	var target T
-	if err := decodeConfig(c.listed(path, raw), &target); err != nil {
+	if err := decodeConfig(raw, &target); err != nil {
 		return zero, err
 	}
 	return target, nil
@@ -282,7 +283,7 @@ func GetTypedWithDefault[T any](c *Config, path string, defaultValue T) (T, erro
 		return scalar, err
 	}
 	var result T
-	err := decodeConfig(c.listed(path, raw), &result)
+	err := decodeConfig(raw, &result)
 	return result, err
 }
 

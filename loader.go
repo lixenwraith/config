@@ -487,8 +487,8 @@ func (a *admission) replace() error {
 		}
 		values[slot] = taken.value
 		item.values = values
-		if item.currentValue = item.first(order[:ranked]); overlaid(n.marks, taken.path) {
-			item.currentValue = item.laid(order[:ranked], n.open[taken.path])
+		if item.currentValue = item.first(order[:ranked]); len(n.marks) > 0 {
+			item.currentValue = n.underMarks(item, order[:ranked], true)
 		}
 		n.items[taken.path] = item
 	}

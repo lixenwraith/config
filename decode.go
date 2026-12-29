@@ -1076,23 +1076,6 @@ func unlisted(err error, t reflect.Type, value any) error {
 	return err
 }
 
-// listed is raw, the effective value GetTyped read at path, as its decode of
-// what is no scalar takes it: at a path marked single, one value as the list of
-// that one. Only a Config with such a path asks its marks again, under the
-// lock: the scalar read before stays as it was, and another Config loads a flag.
-func (c *Config) listed(path string, raw any) any {
-	if !c.marked.Load() {
-		return raw
-	}
-	c.mutex.RLock()
-	items, marks := c.items, c.marks
-	c.mutex.RUnlock()
-	if single(marks, path) {
-		return oneList(items[path].defaultValue, raw)
-	}
-	return raw
-}
-
 // textList splits a string for a list path at commas: environment and
 // command-line values are text, where a comma is the only list syntax
 func textList(defaultValue, value any) any {

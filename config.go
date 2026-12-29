@@ -84,7 +84,7 @@ type state struct {
 	args     []string            // the command line's words that are no flag
 	envVar   string              // discovery's variable, which no environment load lists as unknown
 	built    bool                // Build ran: every publication checks the required paths
-	singles  bool                // a path is, or was, marked single
+	singles  bool                // a path is, or was, marked single: only then does Get ask how a value was written
 	held     uint8               // a bit per slot: clear, no item holds a value of that source, so no pass looks for one
 
 	// A candidate's own, here for the room, and clear in the state it starts from
@@ -108,7 +108,6 @@ type Config struct {
 	pending        map[string]bool // the paths given a runtime value no Persist has stored; one may hold none by now
 	writing        sync.Mutex      // one Persist or Save at a time, from the values it takes to its store
 	version        atomic.Int64
-	marked         atomic.Bool // the state's singles, for a typed read to ask under no lock
 	structCache    *structCache
 	watcher        *watcher
 	validators     []ValidatorFunc // Build installs both, and nothing writes them after
@@ -200,9 +199,6 @@ func (c *Config) publish(edit func(next *candidate) error) error {
 		c.pending[path] = true
 	}
 	c.state = next.state
-	if next.singles && !c.marked.Load() {
-		c.marked.Store(true)
-	}
 	c.version.Add(1)
 	return nil
 }
@@ -244,9 +240,6 @@ func (c *Config) check(next *candidate) error {
 // validators: what a validator is given, and where Clone starts
 func (c *Config) detached(s state) *Config {
 	d := &Config{state: s}
-	if s.singles {
-		d.marked.Store(true)
-	}
 	if c.structCache != nil {
 		d.structCache = &structCache{targetType: c.structCache.targetType, prefix: c.structCache.prefix}
 	}
@@ -273,18 +266,29 @@ func (n *candidate) put(path string, source Source, value any) {
 func (n *candidate) rank() {
 	order, ranked := n.ranked()
 	for path, item := range n.items {
-		if item.currentValue = item.first(order[:ranked]); overlaid(n.marks, path) {
-			item.currentValue = item.laid(order[:ranked], n.open[path])
+		if item.currentValue = item.first(order[:ranked]); len(n.marks) > 0 {
+			item.currentValue = n.underMarks(item, order[:ranked], true)
 		}
 		n.items[path] = item
 	}
 }
 
 // changed lists, in path order, the paths whose effective value the candidate moved
-func (n *candidate) changed() []string {
+func (n *candidate) changed() []string { return n.changedUnder(n.options.Sources) }
+
+// changedUnder is changed for a candidate that started under the precedence
+// was. A path marked single is told by its value as written, which the items
+// do not hold.
+func (n *candidate) changedUnder(was []Source) []string {
+	before := n.state
+	before.items, before.options.Sources = n.before, was
 	var paths []string
 	for path, item := range n.items {
-		if !reflect.DeepEqual(n.before[path].currentValue, item.currentValue) {
+		old, now := n.before[path].currentValue, item.currentValue
+		if n.singles {
+			old, now = before.written(n.before[path]), n.written(item)
+		}
+		if !reflect.DeepEqual(old, now) {
 			paths = append(paths, path)
 		}
 	}
@@ -319,11 +323,12 @@ func (c *Config) SetPrecedence(sources ...Source) error {
 		return err
 	}
 	var done *candidate
+	var was []Source
 	err = c.publish(func(next *candidate) error {
 		if slices.Equal(next.options.Sources, sources) {
 			return errDropped
 		}
-		done = next
+		done, was = next, next.options.Sources
 		next.options.Sources = sources
 		next.rank()
 		return nil
@@ -338,7 +343,7 @@ func (c *Config) SetPrecedence(sources ...Source) error {
 	w := c.watcher
 	c.mutex.RUnlock()
 	if w != nil {
-		for _, path := range done.changed() {
+		for _, path := range done.changedUnder(was) {
 			w.notifyWatchers(EventPrecedenceChanged + ":" + path)
 		}
 	}
@@ -390,14 +395,33 @@ func (c *Config) Document() []byte {
 // Get returns a copy of path's effective value and whether path is registered
 func (c *Config) Get(path string) (any, bool) {
 	c.mutex.RLock()
-	defer c.mutex.RUnlock()
-
 	item, registered := c.items[path]
+	value, singles := item.currentValue, c.singles
+	c.mutex.RUnlock()
 	if !registered {
 		return nil, false
 	}
+	if value == nil || scalarKind(reflect.TypeOf(value).Kind()) {
+		return value, true // as written too: a list made of one value is no scalar
+	}
+	if singles {
+		return c.getWritten(path)
+	}
+	return cloneHeld(value), true
+}
 
-	return cloneOwned(item.currentValue), true
+// getWritten is Get in a Config with a path marked single: the value as its
+// sources wrote it, worked out under no lock, where a table laid over asks its
+// key function, from a state read anew
+func (c *Config) getWritten(path string) (any, bool) {
+	c.mutex.RLock()
+	held := c.state
+	c.mutex.RUnlock()
+	item, registered := held.items[path]
+	if !registered {
+		return nil, false
+	}
+	return cloneOwned(held.written(item)), true
 }
 
 // GetSource returns a copy of path's value from source; SourceDefault gives the
@@ -653,14 +677,42 @@ func (s *state) supplier(item configItem) (Source, bool) {
 	return SourceDefault, false
 }
 
-// effective is item's value from the source that supplies it, else its default;
-// a table marked overlay is its sources' laid over that
+// effective is item's value as a typed read takes it: from the source that
+// supplies it, else its default, read by its path's marks
 func (s *state) effective(item configItem) any {
 	order, n := s.ranked()
-	if overlaid(s.marks, item.path) {
-		return item.laid(order[:n], s.open[item.path])
+	if len(s.marks) == 0 {
+		return item.first(order[:n])
 	}
-	return item.first(order[:n])
+	return s.underMarks(item, order[:n], true)
+}
+
+// underMarks is item's value under order, the slots that rank, by its path's
+// marks, which every writer of an effective value asks where there are any: a
+// table marked overlay is its sources' laid over its default; at a path marked
+// single one value is the list of that one when listed, else as written
+func (s *state) underMarks(item configItem, order []int, listed bool) any {
+	m := s.marks[item.path]
+	var value any
+	if m.overlay {
+		value = item.laid(order, s.open[item.path])
+	} else {
+		value = item.first(order)
+	}
+	if m.single && listed {
+		value = oneList(item.defaultValue, value)
+	}
+	return value
+}
+
+// written is item's effective value as its sources wrote it, which Get gives:
+// the item holds, at a path marked single, the list a typed read takes
+func (s *state) written(item configItem) any {
+	if !single(s.marks, item.path) {
+		return item.currentValue
+	}
+	order, n := s.ranked()
+	return s.underMarks(item, order[:n], false)
 }
 
 // first is item's value in the first of order's slots that holds one, else its default

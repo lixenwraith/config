@@ -399,6 +399,29 @@ func TestSetPrecedence(t *testing.T) {
 		}
 	})
 
+	// A path marked single is told by its value as written: the list it reads as may stand
+	t.Run("ASinglePathIsToldByItsValueAsWritten", func(t *testing.T) {
+		cfg := New()
+		mustNoError(t, cfg.Register("ports", []int{}))
+		mustNoError(t, cfg.Register("same", []int{}))
+		mustNoError(t, cfg.SetSingle("ports", "same"))
+		mustNoError(t, cfg.LoadStore(holding("ports = 80\nsame = 80\n")))
+		mustNoError(t, cfg.SetSource(SourceEnv, "ports", []any{int64(80)}))
+		mustNoError(t, cfg.SetSource(SourceEnv, "same", int64(80)))
+		var moved []string
+		mustNoError(t, cfg.publish(func(next *candidate) error {
+			was := next.options.Sources
+			next.options.Sources, _ = sourceOrder([]Source{SourceFile, SourceEnv})
+			next.rank()
+			moved = next.changedUnder(was)
+			return nil
+		}))
+		ports, err := GetTyped[[]int](cfg, "ports")
+		if !slices.Equal(moved, []string{"ports"}) || err != nil || !slices.Equal(ports, []int{80}) {
+			t.Errorf("under the file first, told %v; ports reads %v, %v", moved, ports, err)
+		}
+	})
+
 	t.Run("MultipleValuesAffected", func(t *testing.T) {
 		cfg := New()
 		paths := []string{"app.name", "app.version", "app.debug"}
@@ -976,9 +999,19 @@ func TestUnmarkTakesBothMarksOffOrNone(t *testing.T) {
 func TestASinglePathTakesOneValueOrAList(t *testing.T) {
 	var judged markSettings
 	var read []int // what a validator's typed read of the state to publish gave
-	c := markConfig(t, func(b *Builder) *Builder {
+	var c *Config
+	underLock := 0 // the calls of keys' key function made while a reader held the Config's lock
+	c = markConfig(t, func(b *Builder) *Builder {
 		return b.WithTypedValidator(func(s *markSettings) error { judged = *s; return nil }).
-			WithValidator(func(c *Config) (err error) { read, err = GetTyped[[]int](c, "ports"); return err })
+			WithValidator(func(c *Config) (err error) { read, err = GetTyped[[]int](c, "ports"); return err }).
+			WithOpenTable("keys", func(k string) (string, bool) {
+				if c != nil && !c.mutex.TryLock() {
+					underLock++
+				} else if c != nil {
+					c.mutex.Unlock()
+				}
+				return k, true
+			})
 	})
 	mustNoError(t, c.LoadStore(holding("copy = \"alt+c\"\nports = 80\n[keys]\ncopy = \"alt+c\"\nquit = [\"q\", \"ctrl+q\"]\n")))
 	mustNoError(t, c.Set("keys", map[string]any{"paste": "p", "zoom": 5}))
@@ -992,9 +1025,13 @@ func TestASinglePathTakesOneValueOrAList(t *testing.T) {
 	held, _ := c.GetSource("ports", SourceFile)
 	keys, _ := c.GetSource("keys", SourceFile)
 	if raw != "alt+c" || held != int64(80) || !reflect.DeepEqual(keys, map[string]any{"copy": "alt+c", "quit": []any{"q", "ctrl+q"}}) ||
-		!reflect.DeepEqual(c.GetSources("keys")[SourceRuntime], map[string]any{"paste": "p", "zoom": 5}) {
-		t.Errorf("the sources hold %#v, %#v, %#v and %#v", raw, held, keys, c.GetSources("keys"))
+		!reflect.DeepEqual(c.GetSources("keys")[SourceRuntime], map[string]any{"paste": "p", "zoom": 5}) ||
+		!strings.Contains(c.Debug(), "  copy:\n    Current: alt+c\n") {
+		t.Errorf("the sources hold %#v, %#v, %#v and %#v; Debug\n%s", raw, held, keys, c.GetSources("keys"), c.Debug())
 	}
+	laid, _ := c.Get("keys") // each key as its source wrote it
+	checkEqual(t, laid, any(map[string]any{"copy": "alt+c", "paste": "p", "quit": []any{"q", "ctrl+q"}, "zoom": 5}), "Get of a table laid over")
+	checkEqual(t, underLock, 0, "calls of a key function under the Config's lock")
 	// As the list to every typed read
 	var scanned markSettings
 	var tree map[string]any
@@ -1017,6 +1054,18 @@ func TestASinglePathTakesOneValueOrAList(t *testing.T) {
 	checkEqual(t, under, want.Keys, "Scan of the path")
 	checkEqual(t, set.Keys, map[string][]string{"paste": {"p"}, "zoom": {"5"}}, "ScanSource")
 	checkEqual(t, open, any([]any{"alt+c"}), "GetTyped[any]")
+	// One rule for every typed read: a type that takes no list is refused the path,
+	// as a field of that type is, whatever a source wrote
+	var field struct {
+		Ports int `toml:"ports"`
+	}
+	_, scalar := GetTyped[int](c, "ports")
+	_, text := GetTyped[string](c, "copy")
+	_, defaulted := GetTypedWithDefault(c, "ports", 1)
+	if scan := c.Scan(&field); !errors.Is(scalar, ErrDecode) || fmt.Sprint(scan) != "ports: "+fmt.Sprint(scalar) || fmt.Sprint(scalar) != wholeInt ||
+		fmt.Sprint(text) != "takes text" || fmt.Sprint(defaulted) != wholeInt {
+		t.Errorf("a scalar read of one value at a list: GetTyped %v, %v, with a default %v, a Scan %v", scalar, text, defaulted, scan)
+	}
 	cloned, _ := GetTyped[[]int](c.Clone(), "ports")
 	if err != nil || !slices.Equal(ports, []int{80}) || !slices.Equal(fallback, ports) || !slices.Equal(read, ports) || !slices.Equal(cloned, ports) ||
 		c.ExportEnv("ZZ_")["ZZ_PORTS"] != "80" {

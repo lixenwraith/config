@@ -642,6 +642,11 @@ func cloneOwned(v any) any {
 	if v == nil || scalarKind(reflect.TypeOf(v).Kind()) {
 		return v
 	}
+	return cloneHeld(v)
+}
+
+// cloneHeld is cloneOwned of what is no scalar
+func cloneHeld(v any) any {
 	out, err := copyValue(v)
 	if err != nil {
 		// A table laid over holds a typed table's value one level deeper than accepted
