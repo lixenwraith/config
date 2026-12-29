@@ -144,6 +144,24 @@ by 373 KB where the program links `net`, `flag`, `regexp` and `context` anyway.
 Nothing of config's own runs before `main`. A watcher's poll of a file at rest
 is one stat.
 
+## Moving from v0.9.1
+
+- `flag`, `regexp` and `net` are no longer imported. A flag set is read through
+  the `Flags` interface: `cfg.BindFlags(flags.Of(fs), names)`,
+  `builder.WithFlags(flags.Of(fs), names)`, and `GenerateFlags()` is
+  `flags.Generate(cfg)`, of `github.com/lixenwraith/config/flags`.
+- `Pattern(expr)` is `pattern.Match(expr)`; `IPAddress`, `IPv4Address`,
+  `IPv6Address`, `IPv4Any` and `IPv6Any` are `address.IP`, `address.IPv4`,
+  `address.IPv6`, `address.IPv4Any` and `address.IPv6Any`.
+- `WatchOptions.Notify = config.SystemNotify` wakes the watcher on the system's
+  reports (inotify, kqueue) in place of the poll at rest; `WatchOptions` no
+  longer compares with `==`. The kqueue side is compiled for its hosts and was
+  not run by this release's tests.
+- A typed read of a path marked `single` sees the list: `GetTyped` of a scalar
+  there is refused, as a `Scan` into such a field is.
+- New: `Unmark`, `Marked`. toml v0.17.0: an upgrade's rename into a table
+  written inline is made.
+
 ## Moving from v0.8.1
 
 - A refusal names what it refuses and where: `KeyError` gains `Key`, the
