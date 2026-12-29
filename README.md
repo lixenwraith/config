@@ -119,9 +119,12 @@ for event := range changes {
 ```
 
 The watcher polls the file, waits for a quiet debounce interval, then publishes
-the reload as any other change. An edit that fails to parse, a value or a state
-that is refused, a timeout and a deletion keep the last valid state and are told
-as events. `Unwatch` ends one subscription, `StopAutoUpdate` all of them.
+the reload as any other change. `WatchOptions.Notify = config.SystemNotify` has
+the system wake it in place of the poll interval ([live
+reconfiguration](doc/reconfiguration.md)). An edit that fails to parse, a value
+or a state that is refused, a timeout and a deletion keep the last valid state
+and are told as events. `Unwatch` ends one subscription, `StopAutoUpdate` all of
+them.
 
 ## Cost
 
@@ -131,18 +134,21 @@ left of each):
 
 ```
                            time      bytes   allocations
-Build with the file       61 us     24,617       257      toml alone, read and decode: 24 us, 105
-Build with no source      18 us     10,152       129
-Get of a number           29 ns          0         0      GetTyped: 42 ns, 0
-Scan into the struct     6.0 us      1,480        14      AsStruct: 3.6 us, 12
+Build with the file       57 us     23,506       238      toml alone, read and decode: 23 us, 105
+Build with no source      17 us     10,152       129
+Get of a number           21 ns          0         0      GetTyped: 36 ns, 0
+Scan into the struct     5.5 us      1,480        14      AsStruct: 3.2 us, 12
 Set                      2.2 us      5,352         7
 a Config at rest                    14,513
 ```
 
-A stripped binary grows by 586 KB over one that decodes the file by toml alone,
-by 373 KB where the program links `net`, `flag`, `regexp` and `context` anyway.
+A stripped binary grows by 397 KB over one that decodes the file by toml alone,
+by 381 KB where the program links `net`, `flag`, `regexp` and `context` anyway:
+config imports none of the first three, and a program gets them with
+`config/address`, `config/flags` and `config/pattern` when it uses those.
 Nothing of config's own runs before `main`. A watcher's poll of a file at rest
-is one stat.
+is one stat, and one the system wakes (`Notify: config.SystemNotify`) polls once
+a minute at rest.
 
 ## Moving from v0.9.1
 
@@ -159,6 +165,8 @@ is one stat.
   not run by this release's tests.
 - A typed read of a path marked `single` sees the list: `GetTyped` of a scalar
   there is refused, as a `Scan` into such a field is.
+- An open table marked `overlay` is laid over, and persisted, by the names its
+  key function gives, no longer by its keys as spelled.
 - New: `Unmark`, `Marked`. toml v0.17.0: an upgrade's rename into a table
   written inline is made.
 
@@ -265,7 +273,7 @@ is one stat.
 
 `go doc -all .` is the reference. Run `go test ./...` and `go vet ./...`; CI adds
 the race detector, the 386 suite, a Windows cross-compile, a js/wasm build, a
-check that crypto/tls, net/http, os/exec and os/signal stay out of the imports,
-and a fuzz target.
+check that crypto/tls, net/http, os/exec, os/signal, flag, regexp and net stay
+out of the package's imports, and a fuzz target.
 
 BSD-3-Clause; see LICENSE.
