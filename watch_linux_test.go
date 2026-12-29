@@ -64,16 +64,14 @@ func TestInotifyTellsTheFilesEventsAlone(t *testing.T) {
 func TestOtherNamesInTheDirectoryWakeNoPoll(t *testing.T) {
 	systemReports(t)
 	c, path := watcherFixture(t)
-	_, polls := notifiedWatcher(t, c, path, nil)
-	rested(t, polls)
-	before := polls.Load()
+	n := notifiedWatcher(t, c, path, nil)
+	n.rested(t)
+	before := n.polls.Load()
 	for i := range 20 {
 		other := filepath.Join(filepath.Dir(path), "other.toml")
 		writeTestFile(t, other, []byte{byte(i)}, 0600)
 		mustNoError(t, os.Rename(other, other+".moved"))
 		mustNoError(t, os.Remove(other+".moved"))
 	}
-	if rested(t, polls); polls.Load() != before {
-		t.Fatalf("other names cost %d polls", polls.Load()-before)
-	}
+	n.still(t, before, "other names")
 }

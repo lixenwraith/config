@@ -5,7 +5,7 @@ package config
 import (
 	"os"
 	"runtime"
-	"sync"
+	"sync/atomic"
 	"syscall"
 )
 
@@ -14,11 +14,9 @@ import (
 // pipe, closed, ends: closing a queue under a wait is not sure to.
 type reports struct {
 	queue int
-	pipe  [2]int     // the queue watches the read end
-	held  []*os.File // added before a wait or a stop
-	mu    sync.Mutex
-	ended bool // the pipe's write end is closed
-	freed bool // and all the rest
+	pipe  [2]int      // the queue watches the read end
+	held  []*os.File  // added before a wait or a stop
+	ended atomic.Bool // the pipe's write end is closed, by the stop or by the wait as it frees
 }
 
 // vnodeNotes are what a file or a directory tells of itself: written, extended,
@@ -87,8 +85,7 @@ func (r *reports) add(path string, dir bool) error {
 	return r.register(int(f.Fd()), syscall.EVFILT_VNODE, syscall.EV_ADD|syscall.EV_CLEAR, vnodeNotes)
 }
 
-// wait blocks until a report, true, or the stop, and frees the queue: the
-// stop alone ends the wait
+// wait blocks until a report, true, or the stop, and frees the queue
 func (r *reports) wait() bool {
 	var events [4]syscall.Kevent_t
 	n, err := 0, error(syscall.EINTR)
@@ -105,24 +102,16 @@ func (r *reports) wait() bool {
 	return told
 }
 
+// stop ends the wait, which frees the rest
 func (r *reports) stop() {
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	if !r.ended && r.pipe[1] >= 0 {
+	if r.ended.CompareAndSwap(false, true) && r.pipe[1] >= 0 {
 		syscall.Close(r.pipe[1])
 	}
-	r.ended = true
 }
 
-// free closes every descriptor, once: the wait's last act, or a failed open's
+// free closes every descriptor: the wait's last act, or a failed open's
 func (r *reports) free() {
 	r.stop()
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	if r.freed {
-		return
-	}
-	r.freed = true
 	for _, f := range r.held {
 		f.Close()
 	}

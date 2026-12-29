@@ -51,7 +51,8 @@ func (r *reports) wait() bool {
 	}
 }
 
-// stop ends the wait and frees the instance
+// stop ends the wait and frees the instance: the system takes some 15 ms over
+// one that holds a watch, which is why no poll of the watcher waits for a stop
 func (r *reports) stop() { r.file.Close() }
 
 // inotifyTells says events, as an inotify instance gives them, hold one that

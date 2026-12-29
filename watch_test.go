@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"runtime/debug"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -322,26 +323,102 @@ func TestStopAutoUpdate(t *testing.T) {
 // program may set, so that a watcher comes to rest in a few of them
 const notifyPoll = MinPollInterval / 10
 
-// notifiedWatcher starts a watcher of path woken by SystemNotify, or by the Notifier
-// set gives it before the loop runs, with no poll beneath the reports unless
-// set gives one. It returns the subscription and the count of the polls, each
-// of which starts the Notifier anew and finds its stat stood its window.
-func notifiedWatcher(t *testing.T, c *Config, path string, set func(*watcher)) (<-chan string, *atomic.Int64) {
+// notifyWait bounds every wait for what a watcher with a Notifier must come to:
+// generous, since a wait that is met spends none of it
+const notifyWait = 10 * testWatchTimeout
+
+// woken is a watcher under test with a Notifier: its subscription, the count of
+// its polls, each of which starts the Notifier anew, and whether its loop
+// rests, which the loop itself tells as it asks for the poll beneath
+type woken struct {
+	ch      <-chan string
+	polls   atomic.Int64
+	resting atomic.Bool
+}
+
+// notifiedWatcher starts a watcher of path woken by SystemNotify, or as set
+// leaves it before the loop runs, with no poll beneath the reports unless set
+// gives one. Every poll finds its stat stood its window.
+func notifiedWatcher(t *testing.T, c *Config, path string, set func(*watcher, *woken)) *woken {
 	t.Helper()
-	w, polls := manualWatcher(t, c, path), new(atomic.Int64)
-	w.opts.PollInterval, w.opts.VerifyPermissions, w.opts.Notify, w.every = notifyPoll, true, SystemNotify, time.Hour
+	w, n := manualWatcher(t, c, path), new(woken)
+	w.opts.PollInterval, w.opts.VerifyPermissions, w.opts.Notify = notifyPoll, true, SystemNotify
 	if set != nil {
-		set(w)
+		set(w, n)
 	}
-	notify := w.opts.Notify
+	notify, beneath := w.opts.Notify, w.beneath
 	w.opts.Notify = func(path string, wake func()) (func(), error) {
-		polls.Add(1)
+		n.resting.Store(false)
+		n.polls.Add(1)
 		stood(w, time.Hour)
 		return notify(path, wake)
 	}
-	ch := w.subscribe(1)
+	w.beneath = func() time.Duration {
+		if n.resting.Store(true); beneath != nil {
+			return beneath()
+		}
+		return time.Hour
+	}
+	n.ch = w.subscribe(1)
 	go w.watchLoop(c)
-	return ch, polls
+	return n
+}
+
+// await waits for what the watcher must come to, and fails without it
+func (n *woken) await(t *testing.T, what string, come func() bool) {
+	t.Helper()
+	for deadline := time.Now().Add(notifyWait); !come(); time.Sleep(notifyPoll / 10) {
+		if time.Now().After(deadline) {
+			t.Fatalf("%s: %d polls, at rest %v", what, n.polls.Load(), n.resting.Load())
+		}
+	}
+}
+
+// rested waits until the watcher's loop is at rest: it has said so since its last poll
+func (n *woken) rested(t *testing.T) {
+	t.Helper()
+	n.await(t, "the watcher does not come to rest", n.resting.Load)
+}
+
+// polled waits until the watcher rests after its poll numbered want, and fails
+// if it polled once more
+func (n *woken) polled(t *testing.T, want int64) {
+	t.Helper()
+	n.await(t, fmt.Sprintf("no rest after poll %d", want), func() bool { return n.polls.Load() >= want && n.resting.Load() })
+	if got := n.polls.Load(); got != want {
+		t.Fatalf("the watcher rests after poll %d, want after poll %d", got, want)
+	}
+}
+
+// polling waits until the watcher has polled three times more
+func (n *woken) polling(t *testing.T) {
+	t.Helper()
+	before := n.polls.Load()
+	n.await(t, "the watcher does not go on polling", func() bool { return n.polls.Load() >= before+3 })
+}
+
+// still fails if the watcher, at rest after the poll numbered at, polls within
+// five poll intervals
+func (n *woken) still(t *testing.T, at int64, what string) {
+	t.Helper()
+	if time.Sleep(5 * notifyPoll); n.polls.Load() != at || !n.resting.Load() {
+		t.Fatalf("%s: %d polls", what, n.polls.Load()-at)
+	}
+}
+
+// told is the watcher's next event, waited for
+func (n *woken) told(t *testing.T) string {
+	t.Helper()
+	select {
+	case event, open := <-n.ch:
+		if !open {
+			t.Fatal("the subscription closed before the event")
+		}
+		return event
+	case <-time.After(notifyWait):
+		t.Fatalf("no event: %d polls, at rest %v", n.polls.Load(), n.resting.Load())
+		return ""
+	}
 }
 
 // systemReports skips a test on a host that reports no change
@@ -373,7 +450,7 @@ func TestSystemNotifyTellsOfWhatItCanWatch(t *testing.T) {
 	writeTestFile(t, path, []byte("value=1\n"), 0600)
 	select {
 	case <-woke:
-	case <-time.After(testWatchTimeout):
+	case <-time.After(notifyWait):
 		t.Fatal("a file made where none was: no report")
 	}
 	stop()
@@ -393,32 +470,6 @@ func TestSystemNotifyTellsOfWhatItCanWatch(t *testing.T) {
 		if stop, err := SystemNotify(at, wake); err == nil {
 			stop()
 			t.Errorf("a file %s: reports", name)
-		}
-	}
-}
-
-// rested waits until the watcher has polled, and then not for three intervals:
-// it is at rest, or the test fails
-func rested(t *testing.T, polls *atomic.Int64) {
-	t.Helper()
-	for deadline := time.Now().Add(testWatchTimeout); ; {
-		before := polls.Load()
-		if time.Sleep(3 * notifyPoll); before > 0 && polls.Load() == before {
-			return
-		}
-		if time.Now().After(deadline) {
-			t.Fatalf("the watcher polls on: %d polls", polls.Load())
-		}
-	}
-}
-
-// polling fails unless the watcher goes on polling
-func polling(t *testing.T, polls *atomic.Int64) {
-	t.Helper()
-	before := polls.Load()
-	for deadline := time.Now().Add(testWatchTimeout); polls.Load() < before+3; time.Sleep(notifyPoll) {
-		if time.Now().After(deadline) {
-			t.Fatalf("the watcher rests: %d polls", polls.Load()-before)
 		}
 	}
 }
@@ -539,28 +590,28 @@ func TestAReportWakesAWatcherAtRest(t *testing.T) {
 			mustNoError(t, c.Register("value", uint8(0)))
 			mustNoError(t, c.LoadFile(path))
 			// The debounce holds what a poll reads between a write's truncation and its text
-			ch, polls := notifiedWatcher(t, c, path, func(w *watcher) { w.opts.Debounce = 2 * notifyPoll })
+			n := notifiedWatcher(t, c, path, func(w *watcher, _ *woken) { w.opts.Debounce = 2 * notifyPoll })
 			for i, step := range steps {
 				if step.user && os.Geteuid() == 0 {
 					t.Skip("root reads every directory")
 				}
 				if step.polling {
-					polling(t, polls)
+					n.polling(t)
 				} else {
-					rested(t, polls)
+					n.rested(t)
 				}
 				if step.do(t, dir, path); step.event == "" {
 					continue
 				}
-				event := receiveWatchEvent(t, ch)
+				event := n.told(t)
 				if event == EventFileDeleted && step.event != event {
-					event = receiveWatchEvent(t, ch) // seen between two renames, or a removal and a link
+					event = n.told(t) // seen between two renames, or a removal and a link
 				}
 				if event, _, _ = strings.Cut(event, ":"); event != step.event {
 					t.Fatalf("step %d: event %q, want %q", i, event, step.event)
 				}
 			}
-			rested(t, polls)
+			n.rested(t)
 		})
 	}
 }
@@ -571,7 +622,7 @@ func TestAReportWakesAWatcherAtRest(t *testing.T) {
 func TestAPollStandsForWhatWasReportedBeforeIt(t *testing.T) {
 	systemReports(t)
 	c, path := watcherFixture(t)
-	ch, polls := notifiedWatcher(t, c, path, func(w *watcher) {
+	n := notifiedWatcher(t, c, path, func(w *watcher, _ *woken) {
 		w.read = func(file FileStore, ctx context.Context) (*fileSnapshot, error) {
 			if data, _ := os.ReadFile(path); string(data) == "value=2\n" {
 				writeTestFile(t, path, []byte("value=3\n"), 0600)
@@ -579,29 +630,27 @@ func TestAPollStandsForWhatWasReportedBeforeIt(t *testing.T) {
 			return file.read(ctx)
 		}
 	})
-	rested(t, polls)
-	before := polls.Load()
+	n.rested(t)
+	before := n.polls.Load()
 	staged := filepath.Join(t.TempDir(), "staged.toml") // elsewhere: its making tells the directory nothing
 	writeTestFile(t, staged, []byte("value=2\n"), 0600)
 	mustNoError(t, os.Rename(staged, path))
-	if event := receiveWatchEvent(t, ch); event != "value" {
+	if event := n.told(t); event != "value" {
 		t.Fatalf("event %q", event)
 	}
-	rested(t, polls)
-	if value, _ := c.Get("value"); value != int64(3) || polls.Load() != before+2 {
-		t.Fatalf("value %v after %d polls, want 3 after the poll the replacement woke and the one after", value, polls.Load()-before)
+	n.polled(t, before+2) // the poll the replacement woke, and the one a poll interval after
+	if value, _ := c.Get("value"); value != int64(3) {
+		t.Fatalf("value %v, want what the poll read: 3", value)
 	}
 	mustNoError(t, os.Rename(path, path+".old"))
-	if event := receiveWatchEvent(t, ch); event != EventFileDeleted {
+	if event := n.told(t); event != EventFileDeleted {
 		t.Fatalf("event %q", event)
 	}
-	rested(t, polls)
-	before = polls.Load()
+	n.rested(t)
+	before = n.polls.Load()
 	writeTestFile(t, path+".old", []byte("value=4\n"), 0600)
 	mustNoError(t, os.Chmod(path+".old", 0640))
-	if rested(t, polls); polls.Load() != before {
-		t.Fatalf("the file moved away, written: %d polls", polls.Load()-before)
-	}
+	n.still(t, before, "the file moved away, written")
 }
 
 // Whatever a writer does to the file, a watcher woken by SystemNotify tells
@@ -625,14 +674,14 @@ func TestANotifiedWatcherTellsWhatAPollByContentTells(t *testing.T) {
 				mustNoError(t, configs[i].LoadFile(path))
 			}
 			// The debounce holds what a poll reads between a write's truncation and its text
-			ch, polls := notifiedWatcher(t, configs[0], path, func(w *watcher) { w.opts.Check, w.opts.Debounce = check, 2*notifyPoll })
+			n := notifiedWatcher(t, configs[0], path, func(w *watcher, _ *woken) { w.opts.Check, w.opts.Debounce = check, 2*notifyPoll })
 			byContent := manualWatcher(t, configs[1], path)
 			byContent.opts.Check, byContent.opts.VerifyPermissions = CheckContent, true
 			told := byContent.subscribe(1)
 			did := "nothing"
 			for step := range 12 {
-				if rested(t, polls); len(ch) != 0 {
-					t.Fatalf("step %d, after %s: told %q, which no poll by content tells", step, did, <-ch)
+				if n.rested(t); len(n.ch) != 0 {
+					t.Fatalf("step %d, after %s: told %q, which no poll by content tells", step, did, <-n.ch)
 				}
 				info, err := os.Stat(path)
 				text := texts[rng.IntN(len(texts))]
@@ -661,7 +710,7 @@ func TestANotifiedWatcherTellsWhatAPollByContentTells(t *testing.T) {
 					mustNoError(t, os.Chtimes(path, time.Now(), time.Now()))
 				}
 				for _, want := range polled(configs[1], byContent, told) {
-					if event := receiveWatchEvent(t, ch); event != want {
+					if event := n.told(t); event != want {
 						t.Fatalf("step %d, %s: told %q, by content %q", step, did, event, want)
 					}
 				}
@@ -670,7 +719,7 @@ func TestANotifiedWatcherTellsWhatAPollByContentTells(t *testing.T) {
 					t.Fatalf("step %d, %s: value %v, by content %v", step, did, got, want)
 				}
 			}
-			rested(t, polls)
+			n.rested(t)
 		})
 	}
 }
@@ -684,6 +733,7 @@ type scripted struct {
 	refusing       atomic.Bool
 	started, ended atomic.Int64
 	starting       atomic.Pointer[func()] // run as each starts, in the watcher's loop
+	held           chan struct{}          // every stop waits until it is closed, when there is one
 }
 
 func (s *scripted) notify(_ string, wake func()) (func(), error) {
@@ -696,7 +746,12 @@ func (s *scripted) notify(_ string, wake func()) (func(), error) {
 	if s.started.Add(1); s.starting.Load() != nil {
 		(*s.starting.Load())()
 	}
-	return func() { s.ended.Add(1) }, nil
+	return func() {
+		if s.held != nil {
+			<-s.held
+		}
+		s.ended.Add(1)
+	}, nil
 }
 
 func (s *scripted) report() { s.told(false) }
@@ -728,32 +783,37 @@ func TestABurstOfReportsCostsTwoPolls(t *testing.T) {
 		}
 	}
 	host.starting.Store(&burst)
-	_, polls := notifiedWatcher(t, c, path, func(w *watcher) { w.opts.Notify = host.notify })
-	rested(t, polls)
-	before := polls.Load()
+	n := notifiedWatcher(t, c, path, func(w *watcher, _ *woken) { w.opts.Notify = host.notify })
+	n.rested(t)
+	before := n.polls.Load()
 	more.Store(100)
 	for range 100 {
 		host.report()
 	}
-	rested(t, polls)
-	if polls.Load() != before+2 || host.started.Load() != host.ended.Load()+1 {
-		t.Fatalf("two hundred reports cost %d polls; %d Notifiers started, %d stopped", polls.Load()-before, host.started.Load(), host.ended.Load())
-	}
+	n.polled(t, before+2)
+	n.await(t, "at rest a Notifier before the last is not stopped", func() bool { return host.started.Load() == host.ended.Load()+1 })
 	host.told(true)
-	if rested(t, polls); polls.Load() != before+2 {
-		t.Fatalf("the report of a Notifier since stopped cost %d polls", polls.Load()-before-2)
-	}
+	n.still(t, before+2, "the report of a Notifier since stopped")
 	more.Store(1 << 40) // every Notifier started reports at once
 	host.report()
-	if time.Sleep(20 * notifyPoll); polls.Load() > before+60 {
-		t.Fatalf("reports without end cost %d polls in twenty poll intervals", polls.Load()-before)
+	if time.Sleep(20 * notifyPoll); n.polls.Load() > before+60 {
+		t.Fatalf("reports without end cost %d polls in twenty poll intervals", n.polls.Load()-before)
 	}
 	c.StopAutoUpdate()
-	for deadline := time.Now().Add(testWatchTimeout); host.started.Load() != host.ended.Load(); time.Sleep(notifyPoll) {
-		if time.Now().After(deadline) {
-			t.Fatalf("after a stop %d Notifiers started, %d stopped", host.started.Load(), host.ended.Load())
-		}
-	}
+	n.await(t, "after a stop a Notifier started is not stopped", func() bool { return host.started.Load() == host.ended.Load() })
+}
+
+// A poll waits for no Notifier's stop: while every stop is held the watcher
+// polls on, and each ends once it is let go
+func TestAPollWaitsForNoStop(t *testing.T) {
+	c, path := watcherFixture(t)
+	writeTestFile(t, path, []byte("value=2\n"), 0600) // never handled: every poll goes on to the next
+	host := &scripted{held: make(chan struct{})}
+	n := notifiedWatcher(t, c, path, func(w *watcher, _ *woken) { w.opts.Notify, w.opts.Debounce = host.notify, time.Hour })
+	n.polling(t)
+	close(host.held)
+	c.StopAutoUpdate()
+	n.await(t, "a Notifier started is not stopped", func() bool { return host.started.Load() == host.ended.Load() })
 }
 
 // The poll beneath the reports tells a change no report came of, in the poll
@@ -762,29 +822,28 @@ func TestABurstOfReportsCostsTwoPolls(t *testing.T) {
 func TestThePollBeneathTellsWhatNoReportDid(t *testing.T) {
 	c, path := watcherFixture(t)
 	host := new(scripted)
-	ch, polls := notifiedWatcher(t, c, path, func(w *watcher) {
-		w.opts.Notify, w.every = host.notify, 10*notifyPoll
+	var found atomic.Int64 // the poll that read the edit
+	n := notifiedWatcher(t, c, path, func(w *watcher, n *woken) {
+		w.opts.Notify, w.beneath = host.notify, func() time.Duration { return 10 * notifyPoll }
 		w.read = func(file FileStore, ctx context.Context) (*fileSnapshot, error) {
-			if data, _ := os.ReadFile(path); string(data) == "value=2\n" {
+			if data, _ := os.ReadFile(path); string(data) == "value=2\n" && found.CompareAndSwap(0, n.polls.Load()) {
 				host.report()
 			}
 			return file.read(ctx)
 		}
 	})
-	rested(t, polls)
+	n.rested(t)
 	writeTestFile(t, path, []byte("value=2\n"), 0600)
-	if event := receiveWatchEvent(t, ch); event != "value" {
+	if event := n.told(t); event != "value" {
 		t.Fatalf("event %q", event)
 	}
-	found := polls.Load()
-	time.Sleep(5 * notifyPoll)
-	if polls.Load() != found+1 {
-		t.Fatalf("%d polls after the one that found the edit", polls.Load()-found)
-	}
+	n.polled(t, found.Load()+1)
 	often, path := watcherFixture(t)
-	_, polls = notifiedWatcher(t, often, path, func(w *watcher) { w.opts.Notify, w.every = new(scripted).notify, notifyPoll/100 })
-	if time.Sleep(20 * notifyPoll); polls.Load() > 30 {
-		t.Fatalf("%d polls in twenty poll intervals", polls.Load())
+	n = notifiedWatcher(t, often, path, func(w *watcher, _ *woken) {
+		w.opts.Notify, w.beneath = new(scripted).notify, func() time.Duration { return notifyPoll / 100 }
+	})
+	if time.Sleep(20 * notifyPoll); n.polls.Load() > 30 {
+		t.Fatalf("%d polls in twenty poll intervals", n.polls.Load())
 	}
 }
 
@@ -794,16 +853,16 @@ func TestWithoutReportsAWatcherPolls(t *testing.T) {
 	c, path := watcherFixture(t)
 	host := new(scripted)
 	host.refusing.Store(true)
-	ch, polls := notifiedWatcher(t, c, path, func(w *watcher) { w.opts.Notify = host.notify })
-	polling(t, polls)
+	n := notifiedWatcher(t, c, path, func(w *watcher, _ *woken) { w.opts.Notify = host.notify })
+	n.polling(t)
 	writeTestFile(t, path, []byte("value=2\n"), 0600)
-	if event := receiveWatchEvent(t, ch); event != "value" || len(ch) != 0 {
-		t.Fatalf("an edit: event %q, and %d more", event, len(ch))
+	if event := n.told(t); event != "value" || len(n.ch) != 0 {
+		t.Fatalf("an edit: event %q, and %d more", event, len(n.ch))
 	}
-	polling(t, polls)
+	n.polling(t)
 	host.refusing.Store(false)
-	if rested(t, polls); len(ch) != 0 {
-		t.Fatalf("told %q", <-ch)
+	if n.rested(t); len(n.ch) != 0 {
+		t.Fatalf("told %q", <-n.ch)
 	}
 }
 
@@ -817,17 +876,17 @@ func descriptors() int {
 	return -1
 }
 
-// A hundred watchers woken by SystemNotify, each started, seen to open its
-// descriptors and stopped after polls that each start it anew, leave none open
-// and no goroutine behind
+// A hundred starts of SystemNotify that fail, and a hundred watchers woken by
+// it, each seen to open its descriptors and stopped after polls that each
+// start it anew, leave no descriptor open and no goroutine behind
 func TestStoppedWatchersLeaveNoDescriptor(t *testing.T) {
 	if systemReports(t); descriptors() < 0 {
 		t.Skip("the host lists no descriptors")
 	}
 	c, path := watcherFixture(t)
-	until := func(what string, cond func() bool) {
+	until := func(what string, come func() bool) {
 		t.Helper()
-		for deadline := time.Now().Add(testWatchTimeout); !cond(); time.Sleep(time.Millisecond / 10) {
+		for deadline := time.Now().Add(notifyWait); !come(); time.Sleep(time.Millisecond / 10) {
 			if time.Now().After(deadline) {
 				t.Fatalf("%s: %d descriptors, %d goroutines", what, descriptors(), runtime.NumGoroutine())
 			}
@@ -855,11 +914,11 @@ func TestStoppedWatchersLeaveNoDescriptor(t *testing.T) {
 	if mustNoError(t, probe.Close()); !listed {
 		t.Skip("the host lists its first descriptors alone")
 	}
-	for range 100 { // a start that fails, in no directory, frees at once what it opened
+	// No collection from here on: it would close a file left open, and hide it
+	defer debug.SetGCPercent(debug.SetGCPercent(-1))
+	for range 100 {
 		SystemNotify(filepath.Join(path, "none", "c.toml"), func() {})
-	}
-	if open := descriptors(); open > settled {
-		t.Fatalf("a hundred starts that failed left %d descriptors", open-settled)
+		until("a start that failed, in no directory, left a descriptor", func() bool { return descriptors() <= settled })
 	}
 	for range 100 {
 		before := descriptors()

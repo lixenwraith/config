@@ -31,7 +31,7 @@ const (
 // called for a report, from any goroutine and never blocking; stop ends it and
 // frees what it holds. An error says the host gives none there. The watcher
 // starts one anew before each poll, so what stands at path then is all it need
-// watch, and one report is enough.
+// watch and one report is enough, and waits for no stop.
 type Notifier func(path string, wake func()) (stop func(), err error)
 
 type WatchOptions struct {
@@ -67,7 +67,7 @@ type watcher struct {
 	seenAt     time.Time   // when that read began
 	since      time.Time   // when a read first left the file so
 	read       func(FileStore, context.Context) (*fileSnapshot, error)
-	every      time.Duration // the poll beneath a Notifier's reports: NotifyPollInterval when zero
+	beneath    func() time.Duration // asked as a loop comes to rest: the poll beneath a Notifier's reports, NotifyPollInterval when nil
 }
 
 // settle is how long the watcher must have seen a stat stand before a poll rests
@@ -211,10 +211,6 @@ func (w *watcher) watchLoop(c *Config) {
 // nothing is owed the loop waits for the report, a poll every NotifyPollInterval
 // beneath; a poll a report woke is followed by one at the poll interval.
 func (w *watcher) notified(c *Config) {
-	every := w.every
-	if every == 0 {
-		every = NotifyPollInterval
-	}
 	period := w.opts.PollInterval
 	ticker := time.NewTicker(period)
 	var stop func()        // of the Notifier the last poll started
@@ -234,7 +230,7 @@ func (w *watcher) notified(c *Config) {
 			reported = true
 		}
 		if stop != nil {
-			stop()
+			go stop() // unwaited: a host may take long to free what it held
 		}
 		heard := make(chan struct{}, 1)
 		ended, err := w.opts.Notify(w.path, func() {
@@ -249,6 +245,10 @@ func (w *watcher) notified(c *Config) {
 		w.checkAndReload(c)
 		next := w.opts.PollInterval
 		if told = nil; err == nil && !reported && w.idle() {
+			every := time.Duration(NotifyPollInterval)
+			if w.beneath != nil {
+				every = w.beneath()
+			}
 			told, next = heard, max(every, next)
 		}
 		if next != period {
@@ -454,8 +454,10 @@ func SystemNotify(path string, wake func()) (stop func(), err error) {
 		}
 	}
 	if err != nil {
-		host.stop()
-		host.wait() // which frees what the stop did not
+		go func() { // freed unwaited, as a stop is
+			host.stop()
+			host.wait()
+		}()
 		return nil, err
 	}
 	go func() {
