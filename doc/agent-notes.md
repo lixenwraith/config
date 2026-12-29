@@ -24,12 +24,20 @@ What earlier agents learned that neither `AGENTS.md` nor the docs state.
   not reentrant either.
 - toml's Document reparses the whole text per edit, so Upgrade, Persist and Save
   are quadratic in a hostile document; the edit budget (64 MiB of parsing) is the
-  bound, and a call that spends it whole takes 0.6 to 3.5 s. Count edits before
-  adding one to those paths.
+  bound, and a call that spends it whole takes 0.6 to 3.5 s over a document of
+  a megabyte (2.8 s on renames at the worst) and up to 4.5 s over one of 10 MiB
+  that is a single table. Count edits before adding one to those paths.
 - file.go's `align`, `kin`, `alike` and `work` mirror toml v0.14.0's pairing of a
   list's tables and what its edits cost; a toml bump re-checks them against its
   `align`, `kin`, `same`, `order`, `setTable` and `setTables`. `remove` charges
-  what its `Delete` costs: two parses for any number of keys. `covered` and
+  what its `Delete` costs: two parses for any number of keys. `renameKeys`
+  charges a rename `renameCost` parses of the text, seven: toml v0.17.0's
+  `Rename` parses what it writes once, and its passes beside take up to 5.3
+  parses more, the most where an inline table is written again. A toml bump that
+  touches `Rename` measures it again: a table of thousands of keys into an
+  inline table, and one key into an inline table that holds an array of a
+  million booleans. `heldAt` reads through tables alone: a key under an array of
+  tables is never asked of toml, which would rename it in each. `covered` and
   `keyPaths` mirror its Fill (`holds`, `fillInside`): an upgrade skips the fill
   only where Fill would add nothing. `work` charges a find a sixteenth of a
   parse, which v0.14.0 does in a fiftieth: high, never low.
@@ -76,20 +84,47 @@ What earlier agents learned that neither `AGENTS.md` nor the docs state.
   program. One reachable `strings.Replacer.Replace` links 20 KB. `net/url` is not
   imported: `urlNamed` tells its types by name, and a URL is parsed and written
   through `encoding.BinaryUnmarshaler` and `fmt.Stringer`, which the linker keeps
-  for a program that has the type. Check with `go tool nm` on the probes.
+  for a program that has the type. `net` is not imported either: `netNamed`
+  tells `net.IP` and `net.IPNet` by name, they are written through
+  `fmt.Stringer` and read by network.go's parser, which
+  TestNetTextIsReadAsNetReadsIt and FuzzNetText hold to `net.ParseIP` and
+  `net.ParseCIDR`. Reading an address through `encoding.TextUnmarshaler` would
+  be the package's first call of `UnmarshalText`, and the linker then keeps that
+  method of every type a program holds in an interface: 2.9 to 16 KB in every
+  program. `flag`, `regexp` and net's validators are imported by `flags`,
+  `pattern` and `address` alone, which the package's own tests cannot import (a
+  cycle): a test hands a flag set over through test_helpers_test.go's `flagSet`.
+  Check with `go tool nm` on the probes and with `go list -deps .`.
+- `flags.Generate` gives a path that starts with a dash no flag, where v0.9.1's
+  method of the Config panicked: package flag takes no such name.
 - An item's `currentValue` is set by whatever writes the item (`put`, `set`,
   `register`, `merge`, a struct's staging, `Reset`, `alone`, `setMark`), and
   `rank` sets all after a change of precedence: a new writer that skips it
   publishes a stale value, and one that takes `item.first` alone publishes a
-  table marked overlay as its top source's keys (`effective`, `rank` and
-  `admission.replace` lay it over). A state's `tables` and `marks` are copied on
-  a candidate's first write.
+  marked path's value as its top source wrote it: where a state has marks,
+  `underMarks` (asked by `effective`, `rank` and `admission.replace`) lays a
+  table marked overlay over, by its key function's names, and makes one value at
+  a path marked single the list. A state's `tables` and `marks` are copied on a
+  candidate's first write.
 - `admitValue`, `typedValue` and `converted` are the state's because they read
   the path's marks: a judgment that decodes a held value by another route
-  refuses a marked path's one value. A typed read wraps by `oneList` first.
-  `GetTyped`'s decode of what is no scalar asks `Config.marked`, an atomic that
-  mirrors the state's single marks, so its scalar read pays nothing: a new
+  refuses a marked path's one value. An item's effective value at a path marked
+  single is the list already, so `GetTyped` asks no mark and its scalar read
+  pays nothing; `Get`, `Debug` and the events of a reload read it as written
+  (`written`), and only where `state.singles` says a path is so marked: a new
   writer of marks goes through `candidate.mark`, or the flag misses it.
+- A file's list, table or pointer value is converted once: where a struct will
+  be filled of the candidate (a typed validator's, Build's target), admission
+  converts it into the field its path names in a struct of that type (`place`,
+  `placed`), at the depth a fill decodes that field, and the fill sets it
+  (`sourceTables.takes`): the last struct takes the value, one before it a copy.
+  What does not fit (a scalar, a text source's value, a table laid over, a type
+  with no nil, a field behind a pointer or of another type) is admitted and
+  decoded as before.
+- A whole item used after a map lookup is copied out of the map every time, even
+  where only a rare branch uses it. What a rare branch needs it looks up again
+  (`takes`, `getWritten`), and what few fills have is asked behind one flag
+  (`sourceTables.few`).
 - A place travels up from the decoder as `inside` (a key or an index), never
   as text; `keyError` spells it into `KeyError.Key` and keeps the chain, which
   Upgrade reads for an open table's key and for `Change.Err`, whose text must
@@ -123,3 +158,23 @@ What earlier agents learned that neither `AGENTS.md` nor the docs state.
   name elements and lines, its texts are compared as v0.8.1 worded them (an
   element back as `index n: ` and `key: `, lines off), and a declaration a
   version adds must be let through its pin of the exported names.
+- A timing on a shared machine reads 3% apart for one binary. Instructions do
+  not: `GODEBUG=asyncpreemptoff=1 GOGC=off GOMAXPROCS=1 valgrind --tool=callgrind
+  <test binary> -test.bench <row> -test.benchtime <n>x`, at two counts, the
+  difference over the difference; map order leaves 0.3%.
+- A watcher with a Notifier (`notified`, watch.go) starts it anew before every
+  poll and stops the one before: that is why a Notifier neither follows a
+  replaced file nor drains anything, and why a late report wakes nobody (each
+  instance has its own channel). The default loop is the one above it: keep new
+  work out of it, every watching program links it. The system's reports are
+  linked through `SystemNotify` alone (`internal/bench/measure.sh size` counts
+  their symbols). watch_kqueue.go was cross-compiled and vetted and never run.
+- Linux takes 12 to 24 ms to close an inotify instance that holds a watch (5 us
+  with none): nothing a poll, a stop or a caller waits for may close one, so the
+  loop hands every Notifier's stop to a goroutine. Run the watcher's tests with
+  `GOMAXPROCS=1` too: one P showed that wait every time where four hid it.
+- A test of the watcher waits for what must happen with a generous bound
+  (`notifyWait`) and never takes a quiet spell for a rest: the loop says when it
+  rests (`watcher.beneath`). Only "nothing happens" is timed. Tests count polls
+  in a wrapping Notifier (`notifiedWatcher`, `rested`) and script reports with
+  `scripted`.
