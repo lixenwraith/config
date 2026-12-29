@@ -64,7 +64,9 @@ load last refused; the watcher marks a read with either as handled. The
 fingerprint is 128 bits of `hash/maphash` under seeds drawn per process: it tells
 a changed document from an unchanged one and is no cryptographic digest. One
 watcher worker owns the fingerprint and debounce state, with no goroutine per
-subscriber or per reload.
+subscriber or per reload. With a Notifier the worker starts it before each poll
+and stops the one before; `SystemNotify` runs one goroutine an instance, which
+calls the worker's wake-up and touches nothing else.
 
 Document edits (Upgrade, Persist, Save) go through toml's Document, which
 reparses the text per edit: an edit budget bounds the work. An upgrade of a
@@ -86,15 +88,20 @@ pay, and the rule that replaced each:
   the paths it changes.
 - A read went through reflection and a tree built for it. A scalar read now
   allocates nothing, a list or a map only its copy, and `Scan`, `AsStruct` and a
-  typed validator decode from the items directly.
+  typed validator decode from the items directly, a file's lists and tables as
+  admission converted them where the struct is filled in the same publication.
 - A load walked its document several times and copied the tree it had parsed.
   It now reads the file in one sized read, walks the tree once and keeps it.
 - Code only an option needs (discovery, a flag set, a template, an upgrade's
-  renames and kept keys) was linked into
-  every program. `Build` reaches it through a func value the option sets, so the
-  linker drops it where the option is not used; `net/url` is told by its type's
-  name and read by its own methods, and is not imported.
+  renames and kept keys) was linked into every program. `Build` reaches it
+  through a func value the option sets, so the linker drops it where the option
+  is not used. `net/url` and `net` are not imported: their types are told by
+  name, written by their own `String`, a URL read by its own method and an
+  address and a network by a parser of config's own that is held to
+  `net.ParseIP` and `net.ParseCIDR` by test. `flag`, `regexp` and the address
+  validators live in `config/flags`, `config/pattern` and `config/address`,
+  which a program imports when it uses them.
 - Error values and a replacer were made before `main`, and the packages a
   SHA-256 fingerprint links initialized there. Nothing of config's own runs or
-  allocates there now; `flag`, `regexp` and `net`, which exported names bind
-  config to, still initialize ([to do](todo.md)).
+  allocates there now, and of what it imports beyond toml only `context`, the
+  watcher's, allocates there: once.

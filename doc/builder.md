@@ -30,7 +30,8 @@ Use it from one goroutine; a second Build on one builder is an error.
     [environment](env.md)'s names
   - `WithArgs(args)`: the [command line](cli.md), `os.Args[1:]` by default; nil
     reads none
-  - `WithFlags(fs, names)`: a parsed `flag.FlagSet` in place of the arguments
+  - `WithFlags(set, names)`: a parsed [flag set](cli.md#flags), `flags.Of` of a
+    `flag.FlagSet`, in place of the arguments
   - `WithSources(...)`: the precedence, first wins; `SourceRuntime` goes first and
     `SourceDefault` last when the list lacks them
   - `WithStrictKeys()`: an unknown file or command-line key fails Build and each

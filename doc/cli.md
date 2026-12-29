@@ -41,6 +41,7 @@ The registered paths decide how an argument is read.
 ## Flags
 
 For short flags, usage text or aliases, parse a `flag.FlagSet` and bind it.
+`config/flags` reads the set for config, which imports no `flag` itself.
 
 ```go
 fs := flag.NewFlagSet("app", flag.ContinueOnError)
@@ -49,13 +50,17 @@ verbose := fs.Bool("v", false, "the program's own flag, bound to no path")
 if err := fs.Parse(os.Args[1:]); err != nil {
 	return err
 }
-if err := cfg.BindFlags(fs, map[string]string{"p": "server.port"}); err != nil {
+if err := cfg.BindFlags(flags.Of(fs), map[string]string{"p": "server.port"}); err != nil {
 	return err
 }
 log.Print(*verbose, cfg.Args())
 ```
 
-- `BindFlags(fs, names)` replaces the command-line source with the flags fs
+- `flags.Of(fs)` is the set as config reads one, a `config.Flags`: whether it
+  defines a name, each flag given with its text, the words left. A nil set
+  gives nil, which is refused. A program with a parser of its own implements
+  the three methods.
+- `BindFlags(set, names)` replaces the command-line source with the flags the set
   parsed, those given alone. A flag sets the path `names` maps its name to, else
   the path of its own name; a flag that names no path is the program's own and is
   skipped.
@@ -67,6 +72,7 @@ log.Print(*verbose, cfg.Args())
   one path with different text. Errors match `ErrCLIParse` and, but for a nil set
   and a required path's or a validator's refusal, read `flag -p: ...`.
 - `Args()` is then the flag set's own; the flags have no unknown keys.
-- Builder `WithFlags(fs, names)` binds the set inside Build, in place of the
-  arguments; fs may be parsed any time before Build.
-- `GenerateFlags()` returns a flag set with a flag per registered path.
+- Builder `WithFlags(set, names)` binds the set inside Build, in place of the
+  arguments; it may be parsed any time before Build.
+- `flags.Generate(cfg)` returns a `flag.FlagSet` with a flag per registered
+  path, but one that starts with a dash, a name no flag can have.
