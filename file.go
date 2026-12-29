@@ -1605,15 +1605,20 @@ func renameKeys(run *renaming) error {
 	}
 	edited := len(run.back) > 0
 	for _, r := range s.upgrades.renames {
-		held, set := heldAt(doc.Tree(), r[0])
+		_, set := heldAt(doc.Tree(), r[0])
 		if _, taken := heldAt(doc.Tree(), r[1]); !set || taken {
 			continue
 		}
-		// toml parses the text for the key where it stands, again where it moves, and once more for each key under it that does
-		if err := run.left.spend((2 + keysUnder(held)) * int64(len(doc.Bytes()))); err != nil {
+		// Charged as the text stands, before toml is asked, then by what the rename added to it
+		size := int64(len(doc.Bytes()))
+		if err := run.left.spend(renameCost * size); err != nil {
 			return err
 		}
-		switch made, err := doc.Rename(strings.Split(r[0], "."), strings.Split(r[1], ".")); {
+		made, err := doc.Rename(strings.Split(r[0], "."), strings.Split(r[1], "."))
+		if err := run.left.spend(renameCost * max(0, int64(len(doc.Bytes()))-size)); err != nil {
+			return err
+		}
+		switch {
 		case made:
 			run.renamed, edited = append(run.renamed, Change{Kind: ChangeRenamed, Path: r[1], From: r[0]}), true
 			delete(run.refused, r[0])
@@ -1669,21 +1674,15 @@ func keptKeys(unknown []string) []Change {
 	return kept
 }
 
-// keysUnder counts the keys v holds down its tables, one for a value
-func keysUnder(v any) (n int64) {
-	table, ok := v.(map[string]any)
-	if !ok || len(table) == 0 {
-		return 1
-	}
-	for _, under := range table {
-		n += keysUnder(under)
-	}
-	return n
-}
-
 // editBudget is the bytes an Upgrade, a Persist or a Save may make toml parse
 // again, which it does whole at every edit
 const editBudget = 64 << 20
+
+// renameCost is what a rename is charged, in parses of the text. toml parses
+// what it writes once, whatever moves, and its passes beside take up to five
+// parses' time more by measure: the most where an inline table is written
+// again, token by token, which costs several times what reading it does.
+const renameCost = 7
 
 type budget int64
 

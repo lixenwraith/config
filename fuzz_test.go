@@ -24,7 +24,8 @@ type fuzzTarget struct {
 	IDs   []uint16          `toml:"ids"`
 	Meta  map[string]string `toml:"meta"`
 	Sub   struct {
-		Level string `toml:"level"`
+		Level string            `toml:"level"`
+		Notes map[string]string `toml:"notes"`
 	} `toml:"sub"`
 	Items []struct {
 		Name string `toml:"name"`
@@ -140,8 +141,9 @@ func fuzzRules(c *fuzzTarget) error {
 	return errors.Join(refused...)
 }
 
-// fuzzRenames are keys fuzzDocuments hold that no path takes, each to a path
-var fuzzRenames = map[string]string{"old": "port", "retired": "meta", "x.y": "ratio", "sub.levle": "sub.level", "extra": "on", "quit": "hosts"}
+// fuzzRenames are keys fuzzDocuments hold that no path takes, each to a path:
+// notes, a table, to one in sub, which a document may write inline
+var fuzzRenames = map[string]string{"old": "port", "retired": "meta", "x.y": "ratio", "sub.levle": "sub.level", "extra": "on", "quit": "hosts", "notes": "sub.notes"}
 
 // Upgrade never panics, refuses only what does not parse, and leaves a document
 // that loads under StrictKeys and upgrades to itself; one that loaded as it was
@@ -156,6 +158,8 @@ func FuzzUpgrade(f *testing.F) {
 	}
 	f.Add([]byte("[meta]\nK = \"v\"\nbad = \"x\"\nxa = \"1\"\nt = [1]\n\"a.b\" = \"2\"\n"))
 	f.Add([]byte("port = 70000\nold = 81 # was\nextra = \"no\"\nquit = \"h\"\n[sub]\nlevle = \"warn\"\n[retired]\nxq = \"1\"\nK = \"w\"\n"))
+	f.Add([]byte("# s\nsub = { level = \"a\" } # t\n\n# was\n[notes] # n\nk = \"v\" # c\n"))
+	f.Add([]byte("sub = { levle = \"a\" }\nnotes.a = \"1\"\n\n[[notes.l]]\nx = 1\n\n[[notes.l]]\ny = [{ z = 2 }]\n"))
 	build := func(strict bool, opts UpgradeOptions) *Config {
 		b := NewBuilder().WithTarget(&fuzzTarget{}).WithTemplate([]byte(fuzzTemplate)).WithTypedValidator(fuzzRules).WithArgs(nil).WithUpgradeOptions(opts).
 			WithOpenTable("meta", func(k string) (string, bool) { return strings.ToLower(k), !strings.HasPrefix(k, "x") })
